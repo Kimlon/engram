@@ -692,21 +692,20 @@ impl Database {
                 let doc_id: i64 =
                     get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
 
-                let title_tok = tokenizer.tokenize_for_fts(&s.title);
-                let tags_tok = tokenizer.tokenize_for_fts(&format!(
-                    "{} {}",
-                    s.tags.join(" "),
-                    s.entities.join(" ")
-                ));
-                let prompts_tok = tokenizer.tokenize_for_fts(&s.prompts.join("\n"));
+                let title_tok = safe_fts_tokens(tokenizer, &s.title);
+                let tags_tok = safe_fts_tokens(
+                    tokenizer,
+                    &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
+                );
+                let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
                 let conclusions_text: Vec<&str> =
                     s.conclusions.iter().map(|c| c.text.as_str()).collect();
-                let conclusions_tok = tokenizer.tokenize_for_fts(&conclusions_text.join("\n"));
+                let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
                 let artifacts_text: Vec<&str> =
                     s.artifacts.iter().map(|a| a.value.as_str()).collect();
-                let artifacts_tok = tokenizer.tokenize_for_fts(&artifacts_text.join(" "));
+                let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
                 let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
-                let body_tok = tokenizer.tokenize_for_fts(&body_joined);
+                let body_tok = safe_fts_tokens(tokenizer, &body_joined);
 
                 del_fts.execute(params![doc_id])?;
                 ins_fts.execute(params![
@@ -848,21 +847,20 @@ impl Database {
                 let doc_id: i64 =
                     get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
 
-                let title_tok = tokenizer.tokenize_for_fts(&s.title);
-                let tags_tok = tokenizer.tokenize_for_fts(&format!(
-                    "{} {}",
-                    s.tags.join(" "),
-                    s.entities.join(" ")
-                ));
-                let prompts_tok = tokenizer.tokenize_for_fts(&s.prompts.join("\n"));
+                let title_tok = safe_fts_tokens(tokenizer, &s.title);
+                let tags_tok = safe_fts_tokens(
+                    tokenizer,
+                    &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
+                );
+                let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
                 let conclusions_text: Vec<&str> =
                     s.conclusions.iter().map(|c| c.text.as_str()).collect();
-                let conclusions_tok = tokenizer.tokenize_for_fts(&conclusions_text.join("\n"));
+                let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
                 let artifacts_text: Vec<&str> =
                     s.artifacts.iter().map(|a| a.value.as_str()).collect();
-                let artifacts_tok = tokenizer.tokenize_for_fts(&artifacts_text.join(" "));
+                let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
                 let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
-                let body_tok = tokenizer.tokenize_for_fts(&body_joined);
+                let body_tok = safe_fts_tokens(tokenizer, &body_joined);
 
                 del_fts.execute(params![doc_id])?;
                 ins_fts.execute(params![
@@ -922,11 +920,10 @@ impl Database {
                     if let Some((title_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok)) =
                         existing
                     {
-                        let tags_tok = tokenizer.tokenize_for_fts(&format!(
-                            "{} {}",
-                            tags.join(" "),
-                            entities.join(" ")
-                        ));
+                        let tags_tok = safe_fts_tokens(
+                            tokenizer,
+                            &format!("{} {}", tags.join(" "), entities.join(" ")),
+                        );
                         del_fts.execute(params![doc_id])?;
                         ins_fts.execute(params![
                             doc_id,
@@ -1523,4 +1520,13 @@ fn head_and_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
     let head: String = s.chars().take(head_chars).collect();
     let tail: String = s.chars().skip(total - tail_chars).collect();
     format!("{head}\n...\n{tail}")
+}
+
+fn safe_fts_tokens(tokenizer: &Tokenizer, raw: &str) -> String {
+    let tok = tokenizer.tokenize_for_fts(raw);
+    if tok.is_empty() {
+        tok
+    } else {
+        Redactor::redact_inplace(&tok)
+    }
 }

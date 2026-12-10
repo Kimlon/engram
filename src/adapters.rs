@@ -451,7 +451,12 @@ pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
         let Some(content) = rec.get("content").and_then(|v| v.as_str()) else {
             return;
         };
-        let cleaned = clean_text(content);
+        let extracted = if rtype == "USER_INPUT" {
+            extract_antigravity_user_request(content)
+        } else {
+            content
+        };
+        let cleaned = clean_text(extracted);
         if cleaned.is_empty() || is_boilerplate(&cleaned) {
             return;
         }
@@ -485,6 +490,19 @@ pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
     ))
 }
 
+fn extract_antigravity_user_request(raw: &str) -> &str {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let rest = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = rest.find("</USER_REQUEST>") {
+            let inner = rest[..end].trim();
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    raw
+}
+
 // ---------------------------------------------------------------------------
 // 2. Codex CLI / Desktop JSONL (turn-aware dedup of event_msg + response_item)
 // ---------------------------------------------------------------------------
@@ -501,10 +519,15 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     let mut start = None;
     let mut end = None;
     let mut msgs = 0usize;
+    let mut seen_meta = false;
+    let mut is_subagent = false;
     // Tracks whether the current turn already recorded a user prompt via `event_msg` before any assistant reply
     let mut last_event_prompt_pending: Option<String> = None;
 
     for_each_lossy_line(path, |line| {
+        if is_subagent {
+            return;
+        }
         if !line.contains("\"response_item\"")
             && !line.contains("\"session_meta\"")
             && !line.contains("\"user_message\"")
@@ -521,18 +544,29 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
         };
         match t {
             "session_meta" => {
-                if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
-                    if !c.is_empty() {
-                        cwd = c.to_string();
+                if !seen_meta {
+                    seen_meta = true;
+                    if p.get("source")
+                        .and_then(|v| v.as_object())
+                        .map(|o| o.contains_key("subagent"))
+                        .unwrap_or(false)
+                    {
+                        is_subagent = true;
+                        return;
                     }
-                }
-                if let Some(id) = p
-                    .get("session_id")
-                    .or_else(|| p.get("id"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !id.is_empty() {
-                        sid = id.to_string();
+                    if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            cwd = c.to_string();
+                        }
+                    }
+                    if let Some(id) = p
+                        .get("session_id")
+                        .or_else(|| p.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !id.is_empty() {
+                            sid = id.to_string();
+                        }
                     }
                 }
             }
@@ -586,6 +620,10 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
             _ => {}
         }
     })?;
+
+    if is_subagent {
+        return Ok(None);
+    }
 
     Ok(make_session(
         path,
