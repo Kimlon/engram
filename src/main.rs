@@ -1,0 +1,1134 @@
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+use engram::adapters;
+use engram::builder::{self, BuildOptions, KbReadLock};
+use engram::config::{abs_path, Config, SourceConfig};
+use engram::db::Database;
+use engram::mcp;
+use engram::recall::{
+    self, check_gate, enforce_token_budget, format_search_report, load_gate, read_topic_page,
+    show_session, GateCheck, SearchOptions,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "engram",
+    version,
+    about = "Engram — Zero-LLM local conversation memory archive, SQLite FTS5 BM25 recall engine, and MCP server"
+)]
+struct Cli {
+    /// Path to config.json (default: ~/.engram/config.json)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Override knowledge base root directory (default from config: ~/engram-kb)
+    #[arg(long, global = true)]
+    kb: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize config, probe local AI clients, and build the archive
+    Init {
+        /// Skip initial build after writing config
+        #[arg(long)]
+        no_build: bool,
+        /// Emit machine-readable JSON only
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install embedded Skill + merge MCP server config directly into WorkBuddy / CodeBuddy
+    Install {
+        /// Target client: workbuddy | codebuddy | all
+        #[arg(default_value = "workbuddy")]
+        target: String,
+        /// Override home directory (useful for isolated testing)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Skip writing SKILL.md and references/
+        #[arg(long)]
+        no_skill: bool,
+        /// Skip merging mcp.json
+        #[arg(long)]
+        no_mcp: bool,
+        /// Skip initial archive build
+        #[arg(long)]
+        no_build: bool,
+        /// Preview planned changes without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Auto-discover local AI client transcripts without writing anything
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Incrementally build or refresh SQLite FTS5 index, wiki pages, and entity graph
+    Build {
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        quiet: bool,
+        /// Allow mass deletion (>30% of cached files) when sources were intentionally removed
+        #[arg(long)]
+        allow_prune: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search conversations via SQLite FTS5 BM25 + bilingual synonym expansion
+    Search {
+        /// Search query (leave empty to list recent sessions)
+        #[arg(default_value = "")]
+        query: String,
+        /// Time range filter e.g. 30d, 2w, 6m, 2026-01-01
+        #[arg(long)]
+        since: Option<String>,
+        /// Filter by client agent name
+        #[arg(long)]
+        agent: Option<String>,
+        /// Filter by workspace directory path segment
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Filter by exact topic or entity tag
+        #[arg(long)]
+        tag: Option<String>,
+        /// Maximum results (default 6, max 100)
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Estimated token budget for human-readable report (clamped 200..16000)
+        #[arg(long, default_value_t = 4000)]
+        max_tokens: usize,
+        /// Disable built-in bilingual synonym expansion
+        #[arg(long)]
+        no_synonyms: bool,
+        /// Bypass dormant gate check
+        #[arg(long)]
+        force_gate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a historical session with token budgeting and guaranteed redaction
+    Show {
+        session_id: String,
+        /// summary | conclusions | full
+        #[arg(long, default_value = "summary")]
+        mode: String,
+        /// Estimated token budget limit (default 1500, clamped 100..12000)
+        #[arg(long, default_value_t = 1500)]
+        max_tokens: usize,
+        /// Explicitly lift CLI token cap (human inspection only)
+        #[arg(long)]
+        unlimited: bool,
+        #[arg(long)]
+        force_gate: bool,
+    },
+    /// List generated multi-label topic pages and their read hints
+    Topics {
+        #[arg(long)]
+        archives: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a wiki topic page honoring its read_hint (page / either / grep)
+    ReadTopic {
+        topic: String,
+        #[arg(long, alias = "filter-query")]
+        filter: Option<String>,
+        #[arg(long)]
+        force_full: bool,
+        /// Estimated token budget limit (default 3000, clamped 200..12000)
+        #[arg(long, default_value_t = 3000)]
+        max_tokens: usize,
+        /// Explicitly lift CLI token cap (human inspection only)
+        #[arg(long)]
+        unlimited: bool,
+        #[arg(long)]
+        force_gate: bool,
+    },
+    /// Query the entity/topic co-occurrence graph
+    Related {
+        entity: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        force_gate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate concise audit report for human or LLM review
+    Report {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan all raw/, wiki/, JSON, and SQLite tables for credential leaks and structural errors
+    Lint {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show archive statistics and economic gate breakdown
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start JSON-RPC 2.0 stdio MCP server
+    Mcp,
+    /// Run a self-contained synthetic benchmark measuring cold build, incremental refresh, and FTS5 recall latency
+    Bench {
+        /// Number of synthetic multi-client sessions to generate
+        #[arg(long, default_value_t = 250)]
+        sessions: usize,
+    },
+}
+
+fn write_stdout(s: &str) -> Result<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match handle.write_all(s.as_bytes()).and_then(|_| handle.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn writeln_stdout(s: &str) -> Result<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match writeln!(handle, "{s}").and_then(|_| handle.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "[error] {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    // `bench` is 100% self-contained and must NOT depend on user config!
+    if let Commands::Bench { sessions } = cli.command {
+        return run_benchmark(sessions);
+    }
+
+    let is_init = matches!(cli.command, Commands::Init { .. } | Commands::Install { .. });
+    // Explicit missing `--config` fails on all commands EXCEPT `init` (prevents widening archive scope!)
+    let mut cfg = Config::load_with_mode(cli.config.as_deref(), is_init)?;
+    let kb_root = abs_path(&cfg.kb_dir(cli.kb.as_deref()));
+
+    match cli.command {
+        Commands::Bench { .. } => unreachable!(),
+
+        Commands::Init { no_build, json } => {
+            if cli.kb.is_some() {
+                cfg.kb_root = kb_root.to_string_lossy().to_string();
+            }
+            let saved = abs_path(&cfg.save(cli.config.as_deref())?);
+            let build_summary = if !no_build {
+                Some(builder::run_build(
+                    &cfg,
+                    &kb_root,
+                    &BuildOptions {
+                        force: false,
+                        quiet: json,
+                        allow_prune: false,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let exe = match std::env::current_exe() {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[warn] could not resolve absolute binary path ({e}); falling back to 'engram'"
+                    );
+                    "engram".to_string()
+                }
+            };
+            let mcp_args = vec![
+                "--config".to_string(),
+                saved.to_string_lossy().into_owned(),
+                "--kb".to_string(),
+                kb_root.to_string_lossy().into_owned(),
+                "mcp".to_string(),
+            ];
+            let mcp_snippet = serde_json::json!({
+                "mcpServers": {
+                    "engram": {
+                        "command": exe,
+                        "args": mcp_args
+                    }
+                }
+            });
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "config_path": saved,
+                    "kb_root": kb_root,
+                    "build": build_summary,
+                    "mcp_config": mcp_snippet
+                }))?)?;
+            } else {
+                writeln_stdout(&format!("配置已写入：{}", saved.display()))?;
+                writeln_stdout(&format!("知识库目录：{}", kb_root.display()))?;
+                if let Some(ref summary) = build_summary {
+                    print_build_summary(summary)?;
+                }
+                writeln_stdout("\nMCP 配置片段（保留了当前配置与知识库绝对路径，可直接接入 Antigravity / Claude Code / Codex / Cursor）：")?;
+                writeln_stdout(&serde_json::to_string_pretty(&mcp_snippet)?)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Install {
+            target,
+            home,
+            no_skill,
+            no_mcp,
+            no_build,
+            dry_run,
+            json,
+        } => {
+            if cli.kb.is_some() {
+                cfg.kb_root = kb_root.to_string_lossy().to_string();
+            }
+            let targets: Vec<&str> = match target.to_ascii_lowercase().as_str() {
+                "workbuddy" | "wb" => vec!["workbuddy"],
+                "codebuddy" | "cb" | "cbc" => vec!["codebuddy"],
+                "all" => vec!["workbuddy", "codebuddy"],
+                other => bail!("unsupported install target `{other}` (expected: workbuddy, codebuddy, or all)"),
+            };
+            let home_dir = match home {
+                Some(h) => abs_path(&h),
+                None => dirs::home_dir()
+                    .ok_or_else(|| anyhow::anyhow!("cannot determine user home directory"))?,
+            };
+            let cfg_path = match cli.config.as_deref() {
+                Some(p) => abs_path(&engram::config::expand_tilde(&p.to_string_lossy())),
+                None => abs_path(&Config::default_config_path()),
+            };
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "engram".to_string());
+            let mcp_entry = serde_json::json!({
+                "command": exe,
+                "args": [
+                    "--config",
+                    cfg_path.to_string_lossy(),
+                    "--kb",
+                    kb_root.to_string_lossy(),
+                    "mcp"
+                ]
+            });
+
+            if !dry_run && !cfg_path.exists() {
+                cfg.save(Some(&cfg_path))?;
+            }
+
+            let mut actions = Vec::new();
+            for t in &targets {
+                let dot_dir = if *t == "workbuddy" {
+                    home_dir.join(".workbuddy")
+                } else {
+                    home_dir.join(".codebuddy")
+                };
+                if !no_skill {
+                    let skill_dir = dot_dir.join("skills").join("engram");
+                    let refs_dir = skill_dir.join("references");
+                    if !dry_run {
+                        fs::create_dir_all(&refs_dir)?;
+                        atomic_write_file(&skill_dir.join("SKILL.md"), EMBEDDED_SKILL_MD)?;
+                        atomic_write_file(&refs_dir.join("clients.md"), EMBEDDED_CLIENTS_MD)?;
+                        atomic_write_file(&refs_dir.join("commands.md"), EMBEDDED_COMMANDS_MD)?;
+                    }
+                    actions.push(serde_json::json!({
+                        "target": t,
+                        "kind": "skill",
+                        "path": skill_dir,
+                        "applied": !dry_run
+                    }));
+                }
+                if !no_mcp {
+                    let mcp_path = dot_dir.join("mcp.json");
+                    let merged = merge_mcp_json(&mcp_path, "engram", &mcp_entry)?;
+                    if !dry_run {
+                        if let Some(parent) = mcp_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        if mcp_path.exists() {
+                            let bak = mcp_path.with_extension("json.bak");
+                            let _ = fs::copy(&mcp_path, &bak);
+                        }
+                        atomic_write_file(&mcp_path, &serde_json::to_string_pretty(&merged)?)?;
+                    }
+                    actions.push(serde_json::json!({
+                        "target": t,
+                        "kind": "mcp",
+                        "path": mcp_path,
+                        "applied": !dry_run
+                    }));
+                }
+            }
+
+            let build_summary = if !dry_run && !no_build {
+                Some(builder::run_build(
+                    &cfg,
+                    &kb_root,
+                    &BuildOptions {
+                        force: false,
+                        quiet: json,
+                        allow_prune: false,
+                    },
+                )?)
+            } else {
+                None
+            };
+
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": dry_run,
+                    "config_path": cfg_path,
+                    "kb_root": kb_root,
+                    "actions": actions,
+                    "mcp_entry": mcp_entry,
+                    "build": build_summary
+                }))?)?;
+            } else {
+                if dry_run {
+                    writeln_stdout("[dry-run] 预览安装计划（未写入任何文件）：")?;
+                } else {
+                    writeln_stdout("Engram 客户端集成已完成：")?;
+                }
+                for a in &actions {
+                    writeln_stdout(&format!(
+                        "- [{}] {} → {}",
+                        a["target"].as_str().unwrap_or(""),
+                        a["kind"].as_str().unwrap_or(""),
+                        a["path"].as_str().unwrap_or("")
+                    ))?;
+                }
+                if let Some(ref s) = build_summary {
+                    writeln_stdout("")?;
+                    print_build_summary(s)?;
+                }
+                writeln_stdout("\n提示：重启或刷新 WorkBuddy / CodeBuddy 后，即可自动加载 `engram` Skill 与 MCP 工具。")?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Probe { json } => {
+            let srcs = adapters::discover(&cfg.sources, !cfg.sources_only);
+            let mut rows = Vec::new();
+            let mut total_sessions = 0usize;
+            let mut parse_errors = 0usize;
+            for src in &srcs {
+                let mut n = 0usize;
+                for f in &src.files {
+                    match adapters::iter_sessions_checked(f, Some(&src.agent)) {
+                        Ok(batch) => n += batch.len(),
+                        Err(e) => {
+                            parse_errors += 1;
+                            if !json {
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "[warn] probe parse failed ({}): {e}",
+                                    f.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                total_sessions += n;
+                rows.push(serde_json::json!({
+                    "agent": src.agent,
+                    "files": src.files.len(),
+                    "sessions": n,
+                    "root": src.root
+                }));
+            }
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "total_sessions": total_sessions,
+                    "parse_errors": parse_errors,
+                    "sources": rows
+                }))?)?;
+            } else if srcs.is_empty() {
+                writeln_stdout("未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。")?;
+            } else {
+                writeln_stdout(&format!(
+                    "{:<12} {:>6} {:>8}  路径",
+                    "客户端", "文件", "会话"
+                ))?;
+                for r in &rows {
+                    writeln_stdout(&format!(
+                        "{:<12} {:>6} {:>8}  {}",
+                        r["agent"].as_str().unwrap_or(""),
+                        r["files"].as_u64().unwrap_or(0),
+                        r["sessions"].as_u64().unwrap_or(0),
+                        r["root"].as_str().unwrap_or("")
+                    ))?;
+                }
+                writeln_stdout(&format!(
+                    "\n合计 {} 个会话，来自 {} 个来源（解析失败 {} 文件）。",
+                    total_sessions,
+                    srcs.len(),
+                    parse_errors
+                ))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Build {
+            force,
+            quiet,
+            allow_prune,
+            json,
+        } => {
+            let summary = builder::run_build(
+                &cfg,
+                &kb_root,
+                &BuildOptions {
+                    force,
+                    quiet: quiet || json,
+                    allow_prune,
+                },
+            )?;
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&summary)?)?;
+            } else if !quiet {
+                print_build_summary(&summary)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Search {
+            query,
+            since,
+            agent,
+            cwd,
+            tag,
+            limit,
+            offset,
+            max_tokens,
+            no_synonyms,
+            force_gate,
+            json,
+        } => {
+            if limit == 0 {
+                bail!("--limit must be >= 1");
+            }
+            if max_tokens == 0 {
+                bail!("--max-tokens must be >= 1");
+            }
+            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
+                if json {
+                    writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "dormant",
+                        "reason": reason,
+                        "hits": []
+                    }))?)?;
+                } else {
+                    let _ = writeln!(io::stderr(), "[休眠] {reason}");
+                    let _ = writeln!(
+                        io::stderr(),
+                        "       语料攒够回本门槛后会自动启用；若用户明确要求强制查询可加 --force-gate。"
+                    );
+                }
+                return Ok(ExitCode::from(3));
+            }
+            let clamped_limit = limit.clamp(1, 100);
+            let clamped_tokens = max_tokens.clamp(200, 16_000);
+            let t0 = Instant::now();
+            let (hits, primary, synonyms) = recall::run_search(
+                &cfg,
+                &kb_root,
+                &SearchOptions {
+                    query,
+                    since,
+                    agent,
+                    cwd,
+                    tag,
+                    limit: clamped_limit,
+                    offset,
+                    use_synonyms: !no_synonyms,
+                    force_gate,
+                },
+            )?;
+            let elapsed = t0.elapsed().as_millis();
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "elapsed_ms": elapsed,
+                    "primary_terms": primary,
+                    "synonym_terms": synonyms,
+                    "hits": hits
+                }))?)?;
+            } else {
+                let report = format_search_report(&hits, &primary, &synonyms, elapsed);
+                write_stdout(&enforce_token_budget(&report, clamped_tokens))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Show {
+            session_id,
+            mode,
+            max_tokens,
+            unlimited,
+            force_gate,
+        } => {
+            if !matches!(mode.as_str(), "summary" | "conclusions" | "full") {
+                bail!("--mode must be one of: summary, conclusions, full (got `{mode}`)");
+            }
+            if !unlimited && max_tokens == 0 {
+                bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
+            }
+            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
+                let _ = writeln!(io::stderr(), "[休眠] {reason}");
+                return Ok(ExitCode::from(3));
+            }
+            let budget = if unlimited {
+                usize::MAX / 4
+            } else {
+                max_tokens.clamp(100, 12_000)
+            };
+            match show_session(&kb_root, &session_id, &mode, budget)? {
+                Some(body) => {
+                    write_stdout(&body)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => {
+                    let _ = writeln!(io::stderr(), "[!] 未找到会话：{session_id}");
+                    Ok(ExitCode::from(4))
+                }
+            }
+        }
+
+        Commands::Topics { archives, json } => {
+            let _read_lock = KbReadLock::acquire(&kb_root)?;
+            let db = Database::open_readonly(&kb_root)?;
+            let topics = db.load_topics(archives)?;
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&topics)?)?;
+            } else {
+                writeln_stdout(&format!(
+                    "{:<24} {:>6} {:>8} {:>10} {:<8} 文件",
+                    "主题", "会话", "页Tok", "覆盖Tok", "读法"
+                ))?;
+                for t in topics {
+                    writeln_stdout(&format!(
+                        "{:<24} {:>6} {:>8} {:>10} {:<8} {}",
+                        t.title,
+                        t.sessions.len(),
+                        t.payload_tokens,
+                        t.covered_tokens,
+                        t.read_hint,
+                        t.file_path
+                    ))?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::ReadTopic {
+            topic,
+            filter,
+            force_full,
+            max_tokens,
+            unlimited,
+            force_gate,
+        } => {
+            if !unlimited && max_tokens == 0 {
+                bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
+            }
+            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
+                let _ = writeln!(io::stderr(), "[休眠] {reason}");
+                return Ok(ExitCode::from(3));
+            }
+            let budget = if unlimited {
+                usize::MAX / 4
+            } else {
+                max_tokens.clamp(200, 12_000)
+            };
+            match read_topic_page(
+                &kb_root,
+                &topic,
+                filter.as_deref(),
+                force_full,
+                budget,
+            )? {
+                Some((_, content)) => {
+                    write_stdout(&content)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => {
+                    let _ = writeln!(io::stderr(), "[!] 未找到主题页：{topic}");
+                    Ok(ExitCode::from(4))
+                }
+            }
+        }
+
+        Commands::Related {
+            entity,
+            limit,
+            force_gate,
+            json,
+        } => {
+            if limit == 0 {
+                bail!("--limit must be >= 1");
+            }
+            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
+                if json {
+                    writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "dormant",
+                        "reason": reason,
+                        "edges": []
+                    }))?)?;
+                } else {
+                    let _ = writeln!(io::stderr(), "[休眠] {reason}");
+                }
+                return Ok(ExitCode::from(3));
+            }
+            let _read_lock = KbReadLock::acquire(&kb_root)?;
+            let db = Database::open_readonly(&kb_root)?;
+            let edges = db.related_entities(&entity, limit.clamp(1, 100))?;
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&edges)?)?;
+            } else if edges.is_empty() {
+                writeln_stdout(&format!("未找到与 `{entity}` 共现的关联实体。"))?;
+            } else {
+                writeln_stdout(&format!("与 `{entity}` 共现最多的实体/主题："))?;
+                for e in edges {
+                    writeln_stdout(&format!(
+                        "- {} ↔ {} （共现 {} 次，会话：{}）",
+                        e.source,
+                        e.target,
+                        e.weight,
+                        e.sessions
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Report { json } => {
+            let _read_lock = KbReadLock::acquire(&kb_root)?;
+            let db = Database::open_readonly(&kb_root)?;
+            let gate = load_gate(&kb_root);
+            let topics = db.load_topics(false)?;
+            let archives = db.load_topics(true)?;
+            let sessions = db.load_all_sessions()?;
+            let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
+            for s in &sessions {
+                *by_agent.entry(s.agent.clone()).or_insert(0) += 1;
+            }
+            let hint_page = topics.iter().filter(|t| t.read_hint == "page").count();
+            let hint_either = topics.iter().filter(|t| t.read_hint == "either").count();
+            let hint_grep = topics.iter().filter(|t| t.read_hint == "grep").count();
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "generated_at": builder::now_str(),
+                    "gate": gate,
+                    "sessions": sessions.len(),
+                    "by_agent": by_agent,
+                    "topic_pages": topics.len(),
+                    "archive_pages": archives.len().saturating_sub(topics.len()),
+                    "read_hints": {
+                        "page": hint_page,
+                        "either": hint_either,
+                        "grep": hint_grep
+                    }
+                }))?)?;
+            } else {
+                let mut agents_vec: Vec<(&String, &usize)> = by_agent.iter().collect();
+                agents_vec.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                let agents_str: Vec<String> = agents_vec
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}×{v}"))
+                    .collect();
+                writeln_stdout(&format!("Engram 审核报告 {}", builder::now_str()))?;
+                if let Some(g) = gate {
+                    writeln_stdout(&format!("自检：{} ｜ {}", g.status, g.reason))?;
+                    writeln_stdout(&format!(
+                        "压缩比：{:.1}:1（有效 {:.1}:1）｜ 回本比：{:.2}（2×{} ÷ ({}+{})）",
+                        g.compression,
+                        g.effective_compression,
+                        g.payoff,
+                        g.median_session_tokens,
+                        g.median_page_tokens,
+                        g.overhead_tokens
+                    ))?;
+                }
+                writeln_stdout(&format!(
+                    "总会话：{}（{}）｜ 主题页：{} ｜ 归档页：{}",
+                    sessions.len(),
+                    agents_str.join("、"),
+                    topics.len(),
+                    archives.len().saturating_sub(topics.len())
+                ))?;
+                writeln_stdout(&format!(
+                    "读法分布：page={hint_page} ｜ either={hint_either} ｜ grep={hint_grep}"
+                ))?;
+                if !topics.is_empty() {
+                    let sample: Vec<&str> = topics.iter().take(3).map(|t| t.title.as_str()).collect();
+                    writeln_stdout(&format!("抽查建议：{}", sample.join("、")))?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Lint { json } => {
+            let report = builder::run_lint(&kb_root)?;
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&report)?)?;
+            } else {
+                writeln_stdout(&format!(
+                    "校验 {} 个文件 + {} 条 DB 记录：凭据 {} 处，结构错误 {} 处，I/O 错误 {} 处。",
+                    report.files_checked,
+                    report.db_rows_checked,
+                    report.leak_count,
+                    report.structural_errors,
+                    report.io_errors
+                ))?;
+                for issue in &report.issues {
+                    writeln_stdout(&format!(
+                        "[{}] {}: {}",
+                        issue.severity, issue.file, issue.message
+                    ))?;
+                }
+            }
+            // Dedicated non-overlapping exit codes: 5 = credential leaks, 6 = structural/IO errors
+            if report.leak_count > 0 {
+                Ok(ExitCode::from(5))
+            } else if report.structural_errors > 0 || report.io_errors > 0 {
+                Ok(ExitCode::from(6))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Stats { json } => {
+            let _read_lock = KbReadLock::acquire(&kb_root)?;
+            let db = Database::open_readonly(&kb_root)?;
+            let sessions = db.load_all_sessions()?;
+            let topics = db.load_topics(true)?;
+            let gate = load_gate(&kb_root);
+            let db_bytes = fs::metadata(&db.path).map(|m| m.len()).unwrap_or(0);
+            let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
+            for s in &sessions {
+                *by_agent.entry(s.agent.clone()).or_insert(0) += 1;
+            }
+            let payload = serde_json::json!({
+                "kb_root": kb_root,
+                "db_bytes": db_bytes,
+                "sessions": sessions.len(),
+                "by_agent": by_agent,
+                "pages": topics.len(),
+                "gate": gate
+            });
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&payload)?)?;
+            } else {
+                writeln_stdout(&format!("知识库目录：{}", kb_root.display()))?;
+                writeln_stdout(&format!(
+                    "SQLite FTS5 数据库：{:.1} KB",
+                    db_bytes as f64 / 1024.0
+                ))?;
+                writeln_stdout(&format!(
+                    "会话数：{} ｜ 页面数：{}",
+                    sessions.len(),
+                    topics.len()
+                ))?;
+                if let Some(g) = gate {
+                    writeln_stdout(&format!(
+                        "门禁：{} ｜ 压缩比 {:.1}:1（有效 {:.1}:1）｜ 回本比 {:.2}",
+                        g.status, g.compression, g.effective_compression, g.payoff
+                    ))?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Mcp => {
+            mcp::serve_stdio(&cfg, &kb_root)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
+const EMBEDDED_CLIENTS_MD: &str = include_str!("../references/clients.md");
+const EMBEDDED_COMMANDS_MD: &str = include_str!("../references/commands.md");
+
+fn atomic_write_file(path: &PathBuf, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Safely merge a single entry into `<client>/mcp.json` under `mcpServers` without clobbering
+/// any existing MCP servers or other top-level fields.
+fn merge_mcp_json(
+    mcp_path: &PathBuf,
+    server_name: &str,
+    entry: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut root: serde_json::Value = if mcp_path.exists() {
+        let raw = fs::read_to_string(mcp_path)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(trimmed).map_err(|e| {
+                anyhow::anyhow!(
+                    "existing {} contains invalid JSON (refusing to overwrite): line {}, col {}",
+                    mcp_path.display(),
+                    e.line(),
+                    e.column()
+                )
+            })?
+        }
+    } else {
+        serde_json::json!({})
+    };
+    let Some(obj) = root.as_object_mut() else {
+        bail!("existing {} root must be a JSON object", mcp_path.display());
+    };
+    if !obj.contains_key("mcpServers") {
+        obj.insert("mcpServers".to_string(), serde_json::json!({}));
+    }
+    let Some(servers) = obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
+        bail!("existing {} `mcpServers` field must be a JSON object", mcp_path.display());
+    };
+    servers.insert(server_name.to_string(), entry.clone());
+    Ok(root)
+}
+
+fn print_build_summary(s: &engram::model::BuildSummary) -> Result<()> {
+    writeln_stdout(&format!(
+        "构建完成（{} ms）｜ 扫描 {} 文件（解析 {}，增量跳过 {}，失败 {}）",
+        s.elapsed_ms, s.files_total, s.files_parsed, s.files_skipped_cached, s.files_failed
+    ))?;
+    writeln_stdout(&format!(
+        "会话 {}（写入 {}，删除 {}）｜ 主题页 {} ｜ 月档 {} ｜ 图谱边 {} ｜ 拦截凭据 {}",
+        s.sessions_total,
+        s.sessions_upserted,
+        s.sessions_deleted,
+        s.topic_pages,
+        s.archive_pages,
+        s.graph_edges,
+        s.secrets_masked
+    ))?;
+    writeln_stdout(&format!(
+        "门禁：{} ｜ 压缩比 {:.1}:1（有效 {:.1}:1）｜ 回本比 {:.2}（{}）",
+        s.gate.status,
+        s.gate.compression,
+        s.gate.effective_compression,
+        s.gate.payoff,
+        s.gate.reason
+    ))?;
+    for w in &s.warnings {
+        let _ = writeln!(io::stderr(), "[warn] {w}");
+    }
+    Ok(())
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
+    if n_sessions == 0 {
+        bail!("--sessions must be >= 1");
+    }
+    let base = std::env::temp_dir().join(format!("engram-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let _cleanup = TempDirGuard(base.clone());
+    let src_dir = base.join("transcripts");
+    let kb_dir = base.join("kb");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&kb_dir)?;
+
+    let topics = [
+        ("rust", "sqlite", "fts5", "鉴权登录态优化与 SQLite FTS5 BM25 索引调优"),
+        ("docker", "nginx", "redis", "Docker Compose 部署 Nginx 反向代理与 Redis 缓存"),
+        ("react", "typescript", "vite", "React TypeScript 前端构建 Vite 打包性能优化"),
+        ("postgres", "oauth", "jwt", "PostgreSQL 连接池排查与 OAuth JWT 认证改造"),
+        ("kubernetes", "grafana", "prometheus", "Kubernetes Pod OOM 排查与 Prometheus 告警配置"),
+    ];
+
+    for i in 0..n_sessions {
+        let (t1, t2, t3, title) = topics[i % topics.len()];
+        let sid = format!("bench-sess-{i:04}");
+        let ts = 1_760_000_000i64 + (i as i64) * 3600;
+        let line1 = serde_json::json!({
+            "type": "session_meta",
+            "timestamp": ts,
+            "payload": { "session_id": sid, "cwd": format!("/workspace/{t1}-service") }
+        });
+        let line2 = serde_json::json!({
+            "type": "response_item",
+            "timestamp": ts + 10,
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": format!("请帮我排查 {title}，特别是 {t1} 和 {t2} 的 UserAuthMiddleware 延迟问题，以及 {t3} 配置。")
+            }
+        });
+        let padding = format!(
+            "详细排查过程：检查了 src/{t1}/handler.rs 与 /etc/{t2}/config.toml，测试版本 v2.4.{i}。\n"
+        )
+        .repeat(18);
+        let line3 = serde_json::json!({
+            "type": "response_item",
+            "timestamp": ts + 30,
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": format!(
+                    "{padding}根因定位：是 {t1} 连接未启用 WAL 且 UserAuthMiddleware 重复查询 {t2}。\n\
+                     最终决定：改用 {t3} 缓存并开启批处理，实测延迟从 420ms 降到 14ms。\n\
+                     踩坑注意：不要在热路径同步刷新索引。\n\
+                     cargo test --release\n\
+                     API_KEY=sk-bench1234567890abcdef"
+                )
+            }
+        });
+        let body = format!("{line1}\n{line2}\n{line3}\n");
+        fs::write(src_dir.join(format!("rollout-{sid}.jsonl")), body)?;
+    }
+
+    let cfg = Config {
+        kb_root: kb_dir.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src_dir.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+
+    let cold = builder::run_build(
+        &cfg,
+        &kb_dir,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: true,
+        },
+    )?;
+
+    let warm = builder::run_build(
+        &cfg,
+        &kb_dir,
+        &BuildOptions {
+            force: false,
+            quiet: true,
+            allow_prune: false,
+        },
+    )?;
+
+    let queries = [
+        "登录态",
+        "UserAuthMiddleware",
+        "docker redis",
+        "WAL 延迟",
+        "postgres oauth",
+    ];
+    let q0 = Instant::now();
+    let mut total_hits = 0usize;
+    for q in &queries {
+        let (hits, _, _) = recall::run_search(
+            &cfg,
+            &kb_dir,
+            &SearchOptions {
+                query: q.to_string(),
+                limit: 5,
+                force_gate: true,
+                ..SearchOptions::default()
+            },
+        )?;
+        total_hits += hits.len();
+    }
+    let avg_q_us = q0.elapsed().as_micros() / (queries.len() as u128);
+
+    let lint = builder::run_lint(&kb_dir)?;
+
+    writeln_stdout(&format!("=== Engram Benchmark ({n_sessions} sessions) ==="))?;
+    writeln_stdout(&format!(
+        "冷启动全量构建：{} ms（{} 原始 tok → {} 页 tok，压缩比 {:.1}:1，有效 {:.1}:1）",
+        cold.elapsed_ms,
+        cold.gate.raw_tokens,
+        cold.gate.page_tokens,
+        cold.gate.compression,
+        cold.gate.effective_compression
+    ))?;
+    writeln_stdout(&format!(
+        "增量零变更刷新：{} ms（跳过缓存文件 {}/{}）",
+        warm.elapsed_ms, warm.files_skipped_cached, warm.files_total
+    ))?;
+    writeln_stdout(&format!(
+        "FTS5 BM25 + 同义词召回平均延迟：{:.2} ms（{} 组查询共命中 {} 条）",
+        avg_q_us as f64 / 1000.0,
+        queries.len(),
+        total_hits
+    ))?;
+    writeln_stdout(&format!(
+        "多标签主题页：{} ｜ 实体图谱边：{} ｜ 拦截密钥：{} ｜ Lint 泄漏：{}（校验 {} 文件 + {} DB 行）",
+        cold.topic_pages,
+        cold.graph_edges,
+        cold.secrets_masked,
+        lint.leak_count,
+        lint.files_checked,
+        lint.db_rows_checked
+    ))?;
+
+    for issue in &lint.issues {
+        writeln_stdout(&format!("  [{}] {}: {}", issue.severity, issue.file, issue.message))?;
+    }
+
+    if lint.leak_count > 0 {
+        return Ok(ExitCode::from(5));
+    }
+    if lint.structural_errors > 0 || lint.io_errors > 0 {
+        return Ok(ExitCode::from(6));
+    }
+    Ok(ExitCode::SUCCESS)
+}

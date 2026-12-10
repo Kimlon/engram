@@ -1,0 +1,2379 @@
+use crate::adapters::{self, DiscoveredSource};
+use crate::config::Config;
+use crate::db::{clip_str, Database, SchemaState, SourceRecordRow, StoredSession};
+use crate::extract::{clean_text, est_tokens, extract_artifacts, extract_conclusions};
+use crate::model::{
+    BuildSummary, CleanSession, EntityGraph, GateState, GraphEdge, LintIssue, LintReport,
+    RawSession, TopicPageMeta,
+};
+use crate::redact::{line_may_contain_secret_context, Redactor};
+use crate::tokenizer::Tokenizer;
+use anyhow::{bail, Context, Result};
+use chrono::{Local, TimeZone};
+use rayon::prelude::*;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+const GENERATOR: &str = concat!("engram/", env!("CARGO_PKG_VERSION"));
+const MAX_SECRET_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SCAN_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WIKI_TABLE_ROWS: usize = 200;
+
+static SLUG_BAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\s]+"#).unwrap());
+static MULTI_DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-{2,}").unwrap());
+
+static WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub force: bool,
+    pub quiet: bool,
+    pub allow_prune: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ManagedManifest {
+    raw_files: Vec<String>,
+    wiki_files: Vec<String>,
+    #[serde(default)]
+    pending_cleanup: Vec<String>,
+}
+
+/// Exclusive writer lock on `<kb>/_system/build.lock` with finite retry timeout + diagnostic PID.
+pub struct KbLockGuard {
+    _file: File,
+}
+
+/// Shared reader lock on `<kb>/_system/build.lock` so `recall` / `lint` / `mcp` never race with
+/// staging DB promotion (`fs::rename` + `-wal`/`-shm` cleanup).
+pub struct KbReadLock {
+    _file: Option<File>,
+}
+
+impl KbLockGuard {
+    fn acquire(kb_root: &Path) -> Result<Self> {
+        let sys_dir = kb_root.join("_system");
+        fs::create_dir_all(&sys_dir)?;
+        let lock_path = sys_dir.join("build.lock");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open KB lock {}", lock_path.display()))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let holder = fs::read_to_string(&lock_path).unwrap_or_default();
+                    bail!(
+                        "timed out acquiring exclusive KB lock {} (holder: {}): {e}",
+                        lock_path.display(),
+                        holder.trim()
+                    );
+                }
+            }
+        }
+        let _ = file.set_len(0);
+        let _ = write!(file, "pid={}\n", std::process::id());
+        let _ = file.flush();
+        Ok(Self { _file: file })
+    }
+}
+
+impl KbReadLock {
+    pub fn acquire(kb_root: &Path) -> Result<Self> {
+        let lock_path = kb_root.join("_system").join("build.lock");
+        // On read-only media or before any build has created build.lock, proceed unlocked gracefully.
+        let file = match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Try creating if writable; ignore errors on read-only media.
+                match OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&lock_path)
+                {
+                    Ok(f) => f,
+                    Err(_) => return Ok(Self { _file: None }),
+                }
+            }
+            Err(_) => return Ok(Self { _file: None }),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Self { _file: Some(file) }),
+                Err(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    bail!(
+                        "timed out acquiring shared KB read lock {}: {e}",
+                        lock_path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn atomic_write_impl(path: &Path, content: &str, sync: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        if sync {
+            f.sync_all()?;
+        }
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Fast atomic write (temp + rename) for regenerable markdown snapshots/wiki pages.
+fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    atomic_write_impl(path, content, false)
+}
+
+/// Durable fsync'd atomic write for critical state/metadata files (`manifest.json`, `gate.json`, `build.intent`).
+fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
+    atomic_write_impl(path, content, true)
+}
+
+/// Reject any manifest path that attempts traversal (`..`), absolute paths, or escapes `raw/` / `wiki/`.
+fn is_safe_manifest_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    if !(rel.starts_with("raw/") || rel.starts_with("wiki/")) {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn load_manifest(kb_root: &Path) -> (ManagedManifest, bool) {
+    let p = kb_root.join("_system").join("manifest.json");
+    if !p.exists() {
+        return (ManagedManifest::default(), false);
+    }
+    match fs::read_to_string(&p) {
+        Ok(s) => match serde_json::from_str::<ManagedManifest>(&s) {
+            Ok(m) => (m, false),
+            Err(_) => (ManagedManifest::default(), true),
+        },
+        Err(_) => (ManagedManifest::default(), true),
+    }
+}
+
+fn save_manifest(kb_root: &Path, manifest: &ManagedManifest) -> Result<()> {
+    let p = kb_root.join("_system").join("manifest.json");
+    atomic_write_durable(&p, &serde_json::to_string_pretty(manifest)?)
+}
+
+fn cleanup_stale_tmp_files(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with('.') && name.contains(".tmp.") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn remove_staging_files(staging_db_path: &Path) -> Result<()> {
+    let candidates = [
+        staging_db_path.to_path_buf(),
+        PathBuf::from(format!("{}-wal", staging_db_path.display())),
+        PathBuf::from(format!("{}-shm", staging_db_path.display())),
+        PathBuf::from(format!("{}-journal", staging_db_path.display())),
+    ];
+    for p in candidates {
+        if p.exists() {
+            fs::remove_file(&p).with_context(|| {
+                format!("failed removing leftover staging file {}", p.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Hash-based safe filename for `raw/` snapshots — prevents collisions across `/`, `-`,
+/// case-insensitive macOS/Windows volumes, 48-char truncation, and Windows reserved device names (`CON`).
+pub fn raw_snapshot_rel_path(canonical_id: &str, end_ts: f64) -> String {
+    let ym = format_ym(end_ts);
+    let mut h = Sha256::new();
+    h.update(canonical_id.as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    format!("raw/{ym}/s-{}.md", &hex[..16])
+}
+
+fn unescape_json_escapes(line: &str) -> String {
+    if !line.contains('\\') {
+        return line.to_string();
+    }
+    line.replace("\\\"", "\"")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\\\", "\\")
+}
+
+/// Lossy, bounded-line secret scanner: rejects non-regular files (FIFO/device/symlink), enforces
+/// size cap, and uses `read_until(b'\n')` + `from_utf8_lossy` so a single invalid UTF-8 byte NEVER
+/// aborts secret collection for the rest of the file!
+fn scan_file_for_secrets(path: &Path, r: &mut Redactor) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing to secret-scan non-regular file {}", path.display());
+    }
+    if meta.len() > MAX_SECRET_SCAN_BYTES {
+        bail!(
+            "file exceeds secret-scan size limit ({} > {} bytes)",
+            meta.len(),
+            MAX_SECRET_SCAN_BYTES
+        );
+    }
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let slice = if buf.len() > MAX_SCAN_LINE_BYTES {
+            &buf[..MAX_SCAN_LINE_BYTES]
+        } else {
+            &buf[..]
+        };
+        let line = String::from_utf8_lossy(slice);
+        if line_may_contain_secret_context(&line) {
+            r.collect(&line);
+            if line.contains('\\') {
+                let unescaped = unescape_json_escapes(&line);
+                r.collect(&unescaped);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Incremental Rayon parallel secret-context scan: reuses `file_secret_cache` for unchanged files
+/// (O(dirty bytes) instead of O(total corpus)) and returns failed paths for fail-closed handling!
+fn collect_global_redactor_incremental(
+    all_files: &[(String, PathBuf, String)],
+    secret_cache: &HashMap<String, (String, Vec<String>)>,
+    force_rescan: bool,
+) -> (
+    Redactor,
+    Vec<(String, String, Vec<String>)>,
+    HashSet<String>,
+    Vec<String>,
+) {
+    let mut global = Redactor::new();
+    let mut to_scan: Vec<&(String, PathBuf, String)> = Vec::new();
+    for item in all_files {
+        let p_str = item.1.to_string_lossy().to_string();
+        if !force_rescan {
+            if let Some((cached_sig, cached_secs)) = secret_cache.get(&p_str) {
+                if cached_sig == &item.2 {
+                    global.extend_secrets(cached_secs.iter().cloned());
+                    continue;
+                }
+            }
+        }
+        to_scan.push(item);
+    }
+
+    let partials: Vec<(String, String, Redactor, Vec<String>)> = to_scan
+        .par_iter()
+        .map(|(agent, path, dep_sig)| {
+            let p_str = path.to_string_lossy().to_string();
+            let mut r = Redactor::new();
+            let mut errs = Vec::new();
+            if path.is_dir() {
+                for entry_res in WalkDir::new(path).max_depth(6) {
+                    match entry_res {
+                        Ok(e) if e.file_type().is_file() => {
+                            if let Err(err) = scan_file_for_secrets(e.path(), &mut r) {
+                                errs.push(format!(
+                                    "secret-scan failed ({}): {err}",
+                                    e.path().display()
+                                ));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => errs.push(format!(
+                            "secret-scan walk failed ({}): {err}",
+                            path.display()
+                        )),
+                    }
+                }
+            } else {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "sqlite" || ext == "db" {
+                    match adapters::iter_sessions_checked(path, Some(agent.as_str())) {
+                        Ok(batch) => {
+                            for raw in batch {
+                                r.collect(&raw.title);
+                                r.collect(&raw.cwd);
+                                for p in &raw.prompts {
+                                    r.collect(p);
+                                }
+                                for a in &raw.asst {
+                                    r.collect(a);
+                                }
+                            }
+                        }
+                        Err(err) => errs.push(format!(
+                            "secret-scan sqlite failed ({}): {err}",
+                            path.display()
+                        )),
+                    }
+                } else if let Err(err) = scan_file_for_secrets(path, &mut r) {
+                    errs.push(format!("secret-scan failed ({}): {err}", path.display()));
+                }
+            }
+            (p_str, dep_sig.clone(), r, errs)
+        })
+        .collect();
+
+    let mut new_cache_entries = Vec::new();
+    let mut failed_paths = HashSet::new();
+    let mut warnings = Vec::new();
+    for (p_str, dep_sig, r, errs) in partials {
+        if errs.is_empty() {
+            let snap = r.secrets_snapshot();
+            global.merge_from(&r);
+            new_cache_entries.push((p_str, dep_sig, snap));
+        } else {
+            // Merge whatever was collected before failure, but mark path failed (fail-closed!).
+            global.merge_from(&r);
+            failed_paths.insert(p_str);
+            warnings.extend(errs);
+        }
+    }
+    global.finalize();
+    (global, new_cache_entries, failed_paths, warnings)
+}
+
+/// Distinguish confirmed deletion / config removal from unmounted/unreadable roots or transient skips.
+/// If the configured source root owning `cached_path` is itself missing or unreadable (e.g. unmounted
+/// external volume or cloud drive), returns `false` so cached sessions are NEVER wiped!
+fn is_confirmed_removed(cached_path: &str, active_roots: &[PathBuf]) -> bool {
+    let p = Path::new(cached_path);
+    let p_abs = crate::config::abs_path(p);
+
+    // Find all configured roots that lexically or canonically contain `cached_path`.
+    let matching_roots: Vec<&PathBuf> = active_roots
+        .iter()
+        .filter(|root| {
+            let r_abs = crate::config::abs_path(root);
+            if p_abs == r_abs || p_abs.starts_with(&r_abs) {
+                return true;
+            }
+            if let (Ok(pc), Ok(rc)) = (fs::canonicalize(p), fs::canonicalize(root)) {
+                return pc == rc || pc.starts_with(&rc);
+            }
+            false
+        })
+        .collect();
+
+    // If the file is no longer under ANY configured root, the user removed that source -> confirmed removed.
+    if matching_roots.is_empty() {
+        return true;
+    }
+
+    // If ALL owning roots are currently missing or unreadable (unmounted drive / cloud eviction),
+    // treat as temporarily unavailable -> preserve cached sessions!
+    let any_root_accessible = matching_roots.iter().any(|root| {
+        if root.is_dir() {
+            fs::read_dir(root).is_ok()
+        } else {
+            fs::metadata(root).is_ok()
+        }
+    });
+    if !any_root_accessible {
+        return false;
+    }
+
+    // Owning root IS accessible: confirm deleted only if file itself genuinely returns NotFound.
+    match fs::metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(_) => false,
+    }
+}
+
+fn ensure_redact_salt(db: &Database, kb_root: &Path) -> Result<String> {
+    if let Some(s) = db.get_meta("redact_salt")? {
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(kb_root.to_string_lossy().as_bytes());
+    h.update(nanos.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let salt = format!("{:x}", h.finalize())[..16].to_string();
+    db.set_meta("redact_salt", &salt)?;
+    Ok(salt)
+}
+
+pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
+    let t0 = Instant::now();
+    fs::create_dir_all(kb_root.join("raw"))?;
+    fs::create_dir_all(kb_root.join("wiki"))?;
+    fs::create_dir_all(kb_root.join("_system"))?;
+
+    // Serialize writers on this KB (and coordinate with shared readers/lint)
+    let _lock = KbLockGuard::acquire(kb_root)?;
+
+    cleanup_stale_tmp_files(&kb_root.join("_system"));
+    cleanup_stale_tmp_files(&kb_root.join("wiki"));
+
+    let intent_path = kb_root.join("_system").join("build.intent");
+    let prev_intent_leftover = intent_path.exists();
+
+    let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
+    let (prev_manifest, manifest_corrupt) = load_manifest(kb_root);
+    let schema_state = Database::schema_state(kb_root);
+    let needs_migration = matches!(
+        schema_state,
+        SchemaState::Outdated(_) | SchemaState::Corrupt(_)
+    );
+    let use_staging = opts.force || needs_migration;
+
+    let live_db_path = kb_root.join("_system").join("engram.db");
+    let staging_db_path = kb_root.join("_system").join("engram.db.staging");
+
+    // Always clean leftover staging artifacts while holding the exclusive KB lock.
+    remove_staging_files(&staging_db_path)?;
+
+    // Record live session count BEFORE staging so we can guard against accidental empty wipe.
+    let prev_live_sessions: usize = if use_staging && live_db_path.exists() {
+        Database::open_readonly(kb_root)
+            .ok()
+            .and_then(|d| d.count_sessions().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut db = if use_staging {
+        Database::open_at_path(&staging_db_path)?
+    } else {
+        Database::open(kb_root)?
+    };
+
+    let prev_in_progress = !use_staging
+        && db
+            .get_meta("build_in_progress")?
+            .map(|v| v == "1")
+            .unwrap_or(false);
+    let pipeline_fp = cfg.pipeline_fingerprint();
+    let prev_pipeline_fp = if use_staging {
+        String::new()
+    } else {
+        db.get_meta("pipeline_fingerprint")?.unwrap_or_default()
+    };
+    let prev_redact_fp = if use_staging {
+        String::new()
+    } else {
+        db.get_meta("redact_fingerprint")?.unwrap_or_default()
+    };
+    let gate_path = kb_root.join("_system").join("gate.json");
+    let existing_gate: Option<GateState> = fs::read_to_string(&gate_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let sources: Vec<DiscoveredSource> = adapters::discover(&cfg.sources, !cfg.sources_only);
+    let mut active_roots: Vec<PathBuf> = Vec::new();
+    if !cfg.sources_only {
+        for (_, r) in adapters::default_roots() {
+            active_roots.push(r);
+        }
+    }
+    for sc in &cfg.sources {
+        active_roots.push(crate::config::expand_tilde(&sc.root));
+    }
+
+    let file_cache = if use_staging {
+        HashMap::new()
+    } else {
+        db.load_file_cache()?
+    };
+
+    // Build current discovered file inventory with high-precision companion dependency signatures
+    let mut all_files: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut current_path_set: HashSet<String> = HashSet::new();
+    for src in &sources {
+        for f in &src.files {
+            let p_str = f.to_string_lossy().to_string();
+            if current_path_set.insert(p_str) {
+                let dep_sig = adapters::dependency_signature(f, &src.agent);
+                all_files.push((src.agent.clone(), f.clone(), dep_sig));
+            }
+        }
+    }
+    let files_total = all_files.len();
+
+    // Determine CONFIRMED removed sources vs unmounted roots / unreadable files
+    let mut warnings: Vec<String> = Vec::new();
+    let mut removed_paths: Vec<String> = Vec::new();
+    if !use_staging {
+        for cached_path in file_cache.keys() {
+            if !current_path_set.contains(cached_path) {
+                if is_confirmed_removed(cached_path, &active_roots) {
+                    removed_paths.push(cached_path.clone());
+                } else {
+                    warnings.push(format!(
+                        "source temporarily unavailable or skipped (preserved cached sessions): {cached_path}"
+                    ));
+                }
+            }
+        }
+        removed_paths.sort();
+
+        // Deletion circuit breaker: if >= 10 cached files exist and > 30% vanished in one build,
+        // refuse to mass-prune unless `--allow-prune` was explicitly passed!
+        if !opts.allow_prune
+            && file_cache.len() >= 10
+            && removed_paths.len() * 100 > file_cache.len() * 30
+        {
+            warnings.push(format!(
+                "deletion circuit breaker tripped: {} of {} cached source files vanished (>30%); preserving cached sessions (pass --allow-prune to force cleanup)",
+                removed_paths.len(),
+                file_cache.len()
+            ));
+            removed_paths.clear();
+        }
+    }
+
+    let mut dirty_files: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut files_skipped_cached = 0usize;
+    for item in &all_files {
+        let key = item.1.to_string_lossy().to_string();
+        if !use_staging {
+            if let Some(cached) = file_cache.get(&key) {
+                if cached.dep_sig == item.2 && cached.agent == item.0 {
+                    files_skipped_cached += 1;
+                    continue;
+                }
+            }
+        }
+        dirty_files.push(item.clone());
+    }
+
+    let config_changed = prev_pipeline_fp != pipeline_fp;
+    let needs_repair = prev_in_progress
+        || prev_intent_leftover
+        || manifest_corrupt
+        || existing_gate.is_none()
+        || !prev_manifest.pending_cleanup.is_empty();
+
+    // Fast path: zero changes, config unchanged, gate valid, previous build clean -> instant return (~2-5ms)!
+    if !use_staging
+        && dirty_files.is_empty()
+        && removed_paths.is_empty()
+        && !config_changed
+        && !needs_repair
+    {
+        if let Some(gate) = existing_gate {
+            let topics = db.load_topics(true)?;
+            let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
+            let a_cnt = topics.iter().filter(|t| t.is_archive).count();
+            let g_edges: usize = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
+                .unwrap_or(0);
+            let sessions_total = db.count_sessions()?;
+            return Ok(BuildSummary {
+                elapsed_ms: t0.elapsed().as_millis(),
+                sources_found: sources.len(),
+                files_total,
+                files_parsed: 0,
+                files_skipped_cached,
+                files_failed: 0,
+                sessions_total,
+                sessions_upserted: 0,
+                sessions_deleted: 0,
+                topic_pages: t_cnt,
+                archive_pages: a_cnt,
+                graph_edges: g_edges,
+                secrets_masked: 0,
+                warnings,
+                gate,
+            });
+        }
+    }
+
+    let redact_salt = ensure_redact_salt(&db, kb_root)?;
+    let existing_sessions_count = db.count_sessions().unwrap_or(0);
+
+    // Step A: Build incremental global redaction context FIRST (fail-closed: never parse/write files
+    // whose secret scan failed!).
+    let secret_cache = if use_staging || config_changed {
+        HashMap::new()
+    } else {
+        db.load_file_secret_cache().unwrap_or_default()
+    };
+    let (mut redactor, new_secret_cache_entries, scan_failed_paths, scan_warns) =
+        collect_global_redactor_incremental(&all_files, &secret_cache, use_staging || config_changed);
+    warnings.extend(scan_warns);
+
+    // Step B: Parse dirty files whose secret scan succeeded (fail-closed on scan failures!).
+    let mut files_failed = 0usize;
+    let parse_candidates: Vec<(String, PathBuf, String)> = dirty_files
+        .into_iter()
+        .filter(|(_, p, _)| {
+            let ps = p.to_string_lossy().to_string();
+            if scan_failed_paths.contains(&ps) {
+                files_failed += 1;
+                warnings.push(format!(
+                    "skipping parse for secret-scan-failed file (fail-closed): {ps}"
+                ));
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    let parsed_results: Vec<(String, String, String, Result<Vec<RawSession>>)> = parse_candidates
+        .par_iter()
+        .map(|(agent, path, dep_sig)| {
+            let res = adapters::iter_sessions_checked(path, Some(agent.as_str()));
+            (
+                path.to_string_lossy().to_string(),
+                agent.clone(),
+                dep_sig.clone(),
+                res,
+            )
+        })
+        .collect();
+
+    // Also collect from decoded parsed fields (catches any escaped format missed by raw line scan).
+    for (_, _, _, res) in &parsed_results {
+        if let Ok(batch) = res {
+            for raw in batch {
+                redactor.collect(&raw.title);
+                redactor.collect(&raw.cwd);
+                for p in &raw.prompts {
+                    redactor.collect(p);
+                }
+                for a in &raw.asst {
+                    redactor.collect(a);
+                }
+            }
+        }
+    }
+    redactor.finalize();
+    let secrets_masked = redactor.secret_count();
+    let redact_fp = redactor.context_fingerprint_with_salt(&redact_salt);
+    let redact_changed = !use_staging
+        && ((prev_redact_fp.is_empty() && existing_sessions_count > 0)
+            || (!prev_redact_fp.is_empty() && prev_redact_fp != redact_fp));
+
+    let mut files_parsed = 0usize;
+    let mut dirty_db_updates: Vec<(String, String, String, Vec<SourceRecordRow>)> = Vec::new();
+    let mut affected_canonicals: HashSet<String> = HashSet::new();
+
+    for rp in &removed_paths {
+        if let Some(c) = file_cache.get(rp) {
+            for cid in &c.session_ids {
+                affected_canonicals.insert(cid.clone());
+            }
+        }
+    }
+
+    for (path_str, agent, dep_sig, res) in parsed_results {
+        match res {
+            Err(err) => {
+                files_failed += 1;
+                warnings.push(format!("parse failed ({path_str}): {err}"));
+            }
+            Ok(batch) => {
+                files_parsed += 1;
+                if let Some(prev) = file_cache.get(&path_str) {
+                    for cid in &prev.session_ids {
+                        affected_canonicals.insert(cid.clone());
+                    }
+                }
+                let mut rows = Vec::with_capacity(batch.len());
+                for raw in batch {
+                    let canonical_id = format!("{}:{}", raw.agent, raw.id);
+                    affected_canonicals.insert(canonical_id.clone());
+                    let title = redactor.redact(&clean_text(&raw.title));
+                    let cwd = redactor.redact(&raw.cwd);
+                    let prompts: Vec<String> = raw
+                        .prompts
+                        .iter()
+                        .map(|p| redactor.redact(&clean_text(p)))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let asst: Vec<String> = raw
+                        .asst
+                        .iter()
+                        .map(|a| redactor.redact(&clean_text(a)))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let raw_chars = prompts.iter().map(|s| s.chars().count()).sum::<usize>()
+                        + asst.iter().map(|s| s.chars().count()).sum::<usize>();
+                    rows.push(SourceRecordRow {
+                        source_path: path_str.clone(),
+                        canonical_id,
+                        native_id: raw.id,
+                        agent: raw.agent,
+                        source_priority: raw.source_priority,
+                        msgs: raw.msgs,
+                        raw_chars,
+                        title,
+                        title_src: raw.title_src,
+                        cwd,
+                        start: raw.start,
+                        end: raw.end,
+                        prompts,
+                        asst,
+                    });
+                }
+                dirty_db_updates.push((path_str, agent, dep_sig, rows));
+            }
+        }
+    }
+
+    // Never publish an incomplete archive on destructive `--force` or schema migration!
+    if use_staging && files_failed > 0 {
+        drop(db);
+        let _ = remove_staging_files(&staging_db_path);
+        bail!(
+            "aborting full/migration build because {files_failed} source file(s) failed to scan/parse (live archive preserved): {}",
+            warnings.join("; ")
+        );
+    }
+
+    // Guard staging migration/`--force` against accidentally wiping a populated live DB when sources vanished!
+    if use_staging
+        && !opts.allow_prune
+        && prev_live_sessions >= 10
+        && dirty_db_updates.iter().all(|(_, _, _, rows)| rows.is_empty())
+    {
+        drop(db);
+        let _ = remove_staging_files(&staging_db_path);
+        bail!(
+            "aborting staging build: discovered 0 sessions while live archive has {prev_live_sessions} sessions (check mounted sources or pass --allow-prune)"
+        );
+    }
+
+    // Write durable build intent marker BEFORE mutating any KB files or live DB!
+    atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
+    db.set_meta("build_in_progress", "1")?;
+
+    if !new_secret_cache_entries.is_empty() {
+        db.upsert_file_secret_cache(&new_secret_cache_entries)?;
+    }
+
+    // If global secret context expanded, re-redact all cached source records (updating raw_chars too)
+    if redact_changed {
+        db.re_redact_source_records(&redactor)?;
+    }
+
+    if redact_changed || use_staging || config_changed || needs_repair {
+        for cid in db.load_all_canonical_ids_in_sources()? {
+            affected_canonicals.insert(cid);
+        }
+        for cid in db.load_all_canonical_ids_in_sessions()? {
+            affected_canonicals.insert(cid);
+        }
+    }
+
+    let removed_set: HashSet<&str> = removed_paths.iter().map(|s| s.as_str()).collect();
+    let dirty_path_set: HashSet<&str> =
+        dirty_db_updates.iter().map(|(p, _, _, _)| p.as_str()).collect();
+    let mut dirty_by_cid: HashMap<String, Vec<SourceRecordRow>> = HashMap::new();
+    for (_, _, _, rows) in &dirty_db_updates {
+        for r in rows {
+            dirty_by_cid
+                .entry(r.canonical_id.clone())
+                .or_default()
+                .push(r.clone());
+        }
+    }
+
+    let mut to_upsert: Vec<(CleanSession, String, Vec<String>)> = Vec::new();
+    let mut to_delete: Vec<String> = Vec::new();
+    let mut sorted_affected: Vec<String> = affected_canonicals.into_iter().collect();
+    sorted_affected.sort();
+
+    for cid in &sorted_affected {
+        let mut candidates: Vec<SourceRecordRow> = db
+            .load_source_records_for_canonical(cid)?
+            .into_iter()
+            .filter(|r| {
+                !removed_set.contains(r.source_path.as_str())
+                    && !dirty_path_set.contains(r.source_path.as_str())
+            })
+            .collect();
+        if let Some(new_rows) = dirty_by_cid.get(cid) {
+            candidates.extend(new_rows.iter().cloned());
+        }
+        candidates.sort_by(|a, b| {
+            b.msgs
+                .cmp(&a.msgs)
+                .then_with(|| b.raw_chars.cmp(&a.raw_chars))
+                .then_with(|| b.source_priority.cmp(&a.source_priority))
+                .then_with(|| a.source_path.cmp(&b.source_path))
+        });
+
+        if candidates.is_empty() {
+            to_delete.push(cid.clone());
+            continue;
+        }
+        if let Some(clean) = merge_and_extract_winner(&candidates, &redactor) {
+            let rel_raw = raw_snapshot_rel_path(&clean.canonical_id, clean.end);
+            let raw_md = render_raw_snapshot(&clean, &redactor);
+            atomic_write(&kb_root.join(&rel_raw), &raw_md)?;
+            to_upsert.push((clean, rel_raw, Vec::new()));
+        } else {
+            to_delete.push(cid.clone());
+        }
+    }
+
+    let sessions_upserted = to_upsert.len();
+    // SINGLE ATOMIC IMMEDIATE TRANSACTION for file_cache + source_records + deletions + sessions + FTS5!
+    let deleted_raw_paths = db.commit_incremental_atomically(
+        &removed_paths,
+        &dirty_db_updates,
+        &to_delete,
+        &to_upsert,
+        &tokenizer,
+    )?;
+    let sessions_deleted = deleted_raw_paths.len();
+
+    let all_sessions = db.load_all_sessions()?;
+    let sessions_total = all_sessions.len();
+
+    let (topic_pages_count, archive_pages_count, graph_edges_count, gate, new_wiki_files) =
+        rebuild_wiki_and_graph(
+            cfg,
+            kb_root,
+            &mut db,
+            &all_sessions,
+            &tokenizer,
+            &redactor,
+            &prev_manifest.wiki_files,
+            manifest_corrupt,
+        )?;
+
+    // Reconcile and prune stale raw snapshots safely (validating manifest paths against traversal!).
+    let active_raw_set: HashSet<String> = all_sessions
+        .iter()
+        .map(|s| s.raw_md_path.clone())
+        .collect();
+    let mut retained_raw_files: Vec<String> = active_raw_set.iter().cloned().collect();
+    let mut pending_cleanup: Vec<String> = Vec::new();
+    let mut prune_candidates: HashSet<String> = HashSet::new();
+    for old_raw in prev_manifest
+        .raw_files
+        .iter()
+        .chain(prev_manifest.pending_cleanup.iter())
+        .chain(deleted_raw_paths.iter())
+    {
+        prune_candidates.insert(old_raw.clone());
+    }
+    // On repair / corrupt manifest, also scan `raw/` on disk so orphaned snapshots are cleaned up!
+    if manifest_corrupt || needs_repair {
+        let raw_dir = kb_root.join("raw");
+        if raw_dir.is_dir() {
+            for entry in WalkDir::new(&raw_dir).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    if let Ok(rel) = entry.path().strip_prefix(kb_root) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if !active_raw_set.contains(&rel_s) {
+                            prune_candidates.insert(rel_s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for old_raw in prune_candidates {
+        if !is_safe_manifest_rel_path(&old_raw) {
+            warnings.push(format!("ignored unsafe manifest path: {old_raw}"));
+            continue;
+        }
+        if !active_raw_set.contains(&old_raw) && !new_wiki_files.contains(&old_raw) {
+            if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warnings.push(format!("failed removing stale file {old_raw}: {e}"));
+                    pending_cleanup.push(old_raw);
+                }
+            }
+        }
+    }
+    retained_raw_files.sort();
+    retained_raw_files.dedup();
+    pending_cleanup.sort();
+    pending_cleanup.dedup();
+    save_manifest(
+        kb_root,
+        &ManagedManifest {
+            raw_files: retained_raw_files,
+            wiki_files: new_wiki_files,
+            pending_cleanup,
+        },
+    )?;
+
+    if redact_changed || sessions_deleted > 0 {
+        let _ = db.optimize_fts();
+    }
+
+    db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
+    db.set_meta("redact_fingerprint", &redact_fp)?;
+    db.set_meta("build_in_progress", "0")?;
+
+    // Flush WAL after re-redaction so old unredacted pages never linger in WAL!
+    if !use_staging && redact_changed {
+        let _ = db.checkpoint_truncate();
+    }
+
+    // Atomically promote staging DB -> live DB on `--force` or schema migration (holding exclusive lock!)
+    if use_staging {
+        db.checkpoint_and_close()?;
+        if live_db_path.exists() {
+            let bak_path = kb_root.join("_system").join("engram.db.bak");
+            let _ = fs::copy(&live_db_path, &bak_path);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let p = PathBuf::from(format!("{}{suffix}", live_db_path.display()));
+            if p.exists() {
+                fs::remove_file(&p).with_context(|| {
+                    format!("failed removing live sqlite sidecar {}", p.display())
+                })?;
+            }
+        }
+        fs::rename(&staging_db_path, &live_db_path)?;
+    }
+
+    // Clear build intent ONLY after DB + files + manifest are fully consistent!
+    let _ = fs::remove_file(&intent_path);
+
+    // Redact warnings before persisting `last_build.json` so parse-error snippets can never leak secrets.
+    let safe_warnings: Vec<String> = warnings.into_iter().map(|w| redactor.redact(&w)).collect();
+
+    let summary = BuildSummary {
+        elapsed_ms: t0.elapsed().as_millis(),
+        sources_found: sources.len(),
+        files_total,
+        files_parsed,
+        files_skipped_cached,
+        files_failed,
+        sessions_total,
+        sessions_upserted,
+        sessions_deleted,
+        topic_pages: topic_pages_count,
+        archive_pages: archive_pages_count,
+        graph_edges: graph_edges_count,
+        secrets_masked,
+        warnings: safe_warnings,
+        gate,
+    };
+    atomic_write_durable(
+        &kb_root.join("_system").join("last_build.json"),
+        &serde_json::to_string_pretty(&summary)?,
+    )?;
+    Ok(summary)
+}
+
+/// Deterministic winner selection across all surviving source records for the same `canonical_id`.
+/// Input `candidates` is already sorted by `(msgs DESC, raw_chars DESC, source_priority DESC, source_path ASC)`.
+fn merge_and_extract_winner(
+    candidates: &[SourceRecordRow],
+    redactor: &Redactor,
+) -> Option<CleanSession> {
+    let winner = candidates.first()?;
+
+    let mut title = winner.title.clone();
+    let mut title_src = winner.title_src.clone();
+    let mut cwd = winner.cwd.clone();
+    let mut start = winner.start;
+    let mut end = winner.end;
+
+    for other in candidates.iter().skip(1) {
+        if title.is_empty() && !other.title.is_empty() {
+            title = other.title.clone();
+            title_src = other.title_src.clone();
+        }
+        if cwd.is_empty() && !other.cwd.is_empty() {
+            cwd = other.cwd.clone();
+        }
+        if other.start > 0.0 && (start == 0.0 || other.start < start) {
+            start = other.start;
+        }
+        if other.end > end {
+            end = other.end;
+        }
+    }
+
+    let mut prompts = Vec::new();
+    for p in &winner.prompts {
+        let c = redactor.redact(p);
+        if !c.is_empty() && prompts.last().map(|s: &String| s.as_str()) != Some(c.as_str()) {
+            prompts.push(c);
+        }
+    }
+    let asst: Vec<String> = winner
+        .asst
+        .iter()
+        .map(|a| redactor.redact(a))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    title = redactor.redact(&title);
+    cwd = redactor.redact(&cwd);
+    if title.is_empty() {
+        title = prompts
+            .iter()
+            .find(|p| p.chars().count() >= 6)
+            .or_else(|| prompts.first())
+            .map(|p| clip_str(p.lines().next().unwrap_or(p), 48))
+            .unwrap_or_else(|| "(untitled)".to_string());
+    }
+    if prompts.is_empty() && title == "(untitled)" {
+        return None;
+    }
+
+    let joined_all = format!("{}\n{}", prompts.join("\n"), asst.join("\n"));
+    let raw_chars = joined_all.chars().count();
+    let tokens = est_tokens(&joined_all);
+    let conclusions = extract_conclusions(&asst, 14);
+    let artifacts = extract_artifacts(&prompts, &asst, 12);
+
+    let mut hasher = Sha256::new();
+    hasher.update(winner.canonical_id.as_bytes());
+    hasher.update(title.as_bytes());
+    hasher.update(winner.msgs.to_le_bytes());
+    hasher.update(raw_chars.to_le_bytes());
+    let content_hash = format!("{:x}", hasher.finalize())[..16].to_string();
+
+    Some(CleanSession {
+        canonical_id: winner.canonical_id.clone(),
+        id: winner.native_id.clone(),
+        title,
+        title_src,
+        cwd,
+        start,
+        end,
+        msgs: winner.msgs,
+        prompts,
+        asst,
+        agent: winner.agent.clone(),
+        source_path: winner.source_path.clone(),
+        raw_chars,
+        tokens,
+        conclusions,
+        artifacts,
+        tags: Vec::new(),
+        entities: Vec::new(),
+        content_hash,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_wiki_and_graph(
+    cfg: &Config,
+    kb_root: &Path,
+    db: &mut Database,
+    sessions: &[StoredSession],
+    tokenizer: &Tokenizer,
+    redactor: &Redactor,
+    prev_wiki_files: &[String],
+    manifest_corrupt: bool,
+) -> Result<(usize, usize, usize, GateState, Vec<String>)> {
+    let n_sessions = sessions.len();
+
+    let mut df_low: HashMap<String, usize> = HashMap::new();
+    let mut title_df_low: HashMap<String, usize> = HashMap::new();
+    let mut display_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut per_session_terms: HashMap<String, HashMap<String, f64>> = HashMap::new();
+
+    for s in sessions {
+        let title_terms = tokenizer.extract_topic_terms(&s.title);
+        let prompt_terms = tokenizer.extract_topic_terms(&s.prompts.join("\n"));
+
+        let mut combined_low: HashMap<String, f64> = HashMap::new();
+        let mut seen_title_low: HashSet<String> = HashSet::new();
+
+        for (t, c) in &title_terms {
+            let low = t.to_lowercase();
+            *display_votes
+                .entry(low.clone())
+                .or_default()
+                .entry(t.clone())
+                .or_insert(0) += *c * 3;
+            *combined_low.entry(low.clone()).or_insert(0.0) += (*c as f64) * 3.0;
+            if seen_title_low.insert(low.clone()) {
+                *title_df_low.entry(low).or_insert(0) += 1;
+            }
+        }
+        for (t, c) in &prompt_terms {
+            let low = t.to_lowercase();
+            *display_votes
+                .entry(low.clone())
+                .or_default()
+                .entry(t.clone())
+                .or_insert(0) += *c;
+            *combined_low.entry(low.clone()).or_insert(0.0) += *c as f64;
+        }
+        for low in combined_low.keys() {
+            *df_low.entry(low.clone()).or_insert(0) += 1;
+        }
+        per_session_terms.insert(s.canonical_id.clone(), combined_low);
+    }
+
+    let display_name: HashMap<String, String> = display_votes
+        .into_iter()
+        .map(|(low, votes)| {
+            let best = votes
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(name, _)| name)
+                .unwrap_or_else(|| low.clone());
+            (low, best)
+        })
+        .collect();
+
+    let max_df = ((n_sessions as f64) * cfg.clustering.max_topic_df_ratio)
+        .ceil()
+        .max(14.0) as usize;
+    let min_df = cfg.clustering.min_sessions_per_topic.max(2);
+
+    let mut topic_candidates: Vec<(String, String, f64)> = Vec::new();
+    for (low, &d) in &df_low {
+        if d < min_df || (n_sessions >= 20 && d > max_df) {
+            continue;
+        }
+        let td = *title_df_low.get(low).unwrap_or(&0);
+        let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+        if !disp.is_ascii() && disp.chars().count() == 2 && td == 0 && d < 3 {
+            continue;
+        }
+        let idf = (((n_sessions + 1) as f64) / ((d as f64) + 0.5)).ln().max(0.1);
+        let len_bonus = ((disp.chars().count() as f64) + 1.0).ln();
+        let score = ((td as f64) * 4.0 + (d as f64)) * idf * len_bonus;
+        topic_candidates.push((low.clone(), disp, score));
+    }
+    topic_candidates.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    topic_candidates.truncate(cfg.clustering.max_topics);
+
+    let topic_rank: HashMap<String, (String, f64)> = topic_candidates
+        .iter()
+        .map(|(low, disp, sc)| (low.clone(), (disp.clone(), *sc)))
+        .collect();
+
+    let mut session_to_entities: HashMap<String, Vec<String>> = HashMap::new();
+    let mut session_candidates: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+
+    for s in sessions {
+        let mut matched: Vec<(String, f64)> = Vec::new();
+        let mut entities: Vec<(String, f64)> = Vec::new();
+        if let Some(tmap) = per_session_terms.get(&s.canonical_id) {
+            for (low, &w) in tmap {
+                let d = *df_low.get(low).unwrap_or(&1) as f64;
+                let idf = (((n_sessions + 1) as f64) / (d + 0.5)).ln().max(0.1);
+                let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+                entities.push((disp, w * idf));
+                if let Some((canon_disp, tscore)) = topic_rank.get(low) {
+                    matched.push((canon_disp.clone(), w * (1.0 + tscore.ln().max(0.0))));
+                }
+            }
+        }
+        entities.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        session_to_entities.insert(
+            s.canonical_id.clone(),
+            entities.into_iter().take(8).map(|(e, _)| e).collect(),
+        );
+
+        matched.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        session_candidates.insert(s.canonical_id.clone(), matched);
+    }
+
+    let mut pass1_counts: HashMap<String, usize> = HashMap::new();
+    for cands in session_candidates.values() {
+        for (topic, _) in cands.iter().take(cfg.clustering.max_topics_per_session) {
+            *pass1_counts.entry(topic.clone()).or_insert(0) += 1;
+        }
+    }
+    let valid_topics: Vec<String> = topic_candidates
+        .iter()
+        .map(|(_, disp, _)| disp.clone())
+        .filter(|t| *pass1_counts.get(t).unwrap_or(&0) >= min_df)
+        .collect();
+    let valid_set: HashSet<&String> = valid_topics.iter().collect();
+
+    let mut topic_to_sessions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut session_to_topics: HashMap<String, Vec<String>> = HashMap::new();
+    let mut leftovers: Vec<String> = Vec::new();
+
+    for s in sessions {
+        let assigned: Vec<String> = session_candidates
+            .get(&s.canonical_id)
+            .map(|cands| {
+                cands
+                    .iter()
+                    .filter(|(t, _)| valid_set.contains(t))
+                    .take(cfg.clustering.max_topics_per_session)
+                    .map(|(t, _)| t.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if assigned.is_empty() {
+            leftovers.push(s.canonical_id.clone());
+        } else {
+            for t in &assigned {
+                topic_to_sessions
+                    .entry(t.clone())
+                    .or_default()
+                    .push(s.canonical_id.clone());
+            }
+            session_to_topics.insert(s.canonical_id.clone(), assigned);
+        }
+    }
+
+    let final_topics: Vec<String> = valid_topics
+        .into_iter()
+        .filter(|t| {
+            topic_to_sessions
+                .get(t)
+                .map(|v| v.len() >= min_df)
+                .unwrap_or(false)
+        })
+        .collect();
+    let final_set: HashSet<&String> = final_topics.iter().collect();
+
+    // Entity / Topic Co-occurrence Graph keyed by `canonical_id` (no cross-agent bare ID collision!)
+    let mut node_counts: HashMap<String, usize> = HashMap::new();
+    let mut edge_acc: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for s in sessions {
+        let mut nodes_low: Vec<String> = Vec::new();
+        let mut seen_n: HashSet<String> = HashSet::new();
+        if let Some(ts) = session_to_topics.get(&s.canonical_id) {
+            for t in ts {
+                let low = t.to_lowercase();
+                if seen_n.insert(low.clone()) {
+                    nodes_low.push(low);
+                }
+            }
+        }
+        if let Some(ents) = session_to_entities.get(&s.canonical_id) {
+            for e in ents.iter().take(5) {
+                let low = e.to_lowercase();
+                if seen_n.insert(low.clone()) {
+                    nodes_low.push(low);
+                }
+            }
+        }
+        nodes_low.truncate(6);
+        for low in &nodes_low {
+            let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+            *node_counts.entry(disp).or_insert(0) += 1;
+        }
+        for i in 0..nodes_low.len() {
+            for j in (i + 1)..nodes_low.len() {
+                let da = display_name
+                    .get(&nodes_low[i])
+                    .cloned()
+                    .unwrap_or_else(|| nodes_low[i].clone());
+                let db_n = display_name
+                    .get(&nodes_low[j])
+                    .cloned()
+                    .unwrap_or_else(|| nodes_low[j].clone());
+                let (a, b) = if da <= db_n { (da, db_n) } else { (db_n, da) };
+                edge_acc
+                    .entry((a, b))
+                    .or_default()
+                    .push(s.canonical_id.clone());
+            }
+        }
+    }
+
+    let mut graph_edges: Vec<GraphEdge> = edge_acc
+        .into_iter()
+        .filter(|(_, sids)| sids.len() >= 2)
+        .map(|((source, target), mut sids)| {
+            sids.sort();
+            sids.dedup();
+            let weight = sids.len();
+            GraphEdge {
+                source,
+                target,
+                weight,
+                sessions: sids,
+            }
+        })
+        .collect();
+    graph_edges.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    graph_edges.truncate(500);
+
+    let mut related_topics_map: HashMap<String, Vec<String>> = HashMap::new();
+    for e in &graph_edges {
+        if final_set.contains(&e.source) && final_set.contains(&e.target) {
+            related_topics_map
+                .entry(e.source.clone())
+                .or_default()
+                .push(e.target.clone());
+            related_topics_map
+                .entry(e.target.clone())
+                .or_default()
+                .push(e.source.clone());
+        }
+    }
+
+    let sess_by_cid: HashMap<&str, &StoredSession> = sessions
+        .iter()
+        .map(|s| (s.canonical_id.as_str(), s))
+        .collect();
+
+    let mut all_pages: Vec<TopicPageMeta> = Vec::new();
+    let mut used_slugs: HashSet<String> = HashSet::new();
+
+    // Pre-reserve stems of existing unmanaged user files in `wiki/` so generated pages NEVER overwrite them!
+    let mut managed_prev_set: HashSet<String> = prev_wiki_files.iter().cloned().collect();
+    if manifest_corrupt {
+        // Recover which existing wiki files were generated by engram by checking frontmatter `generated_by:`.
+        if let Ok(rd) = fs::read_dir(kb_root.join("wiki")) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("md"))
+                        .unwrap_or(false)
+                {
+                    if let Ok(head) = fs::read_to_string(&p) {
+                        if head.starts_with("---\n") && head.contains("generated_by: engram/") {
+                            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                                managed_prev_set.insert(format!("wiki/{fname}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(kb_root.join("wiki")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+            {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    let rel = format!("wiki/{fname}");
+                    if !managed_prev_set.contains(&rel) {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            used_slugs.insert(stem.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut session_wiki_links: HashMap<String, Vec<String>> = HashMap::new();
+    let mut new_wiki_files: Vec<String> = Vec::new();
+
+    for topic in &final_topics {
+        let Some(cids) = topic_to_sessions.get(topic) else {
+            continue;
+        };
+        let slug = unique_slug(topic, &mut used_slugs);
+        let rel_path = format!("wiki/{slug}.md");
+        let related: Vec<String> = related_topics_map
+            .get(topic)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(5)
+            .collect();
+        let (md, meta) = render_topic_page(
+            cfg,
+            topic,
+            &slug,
+            &rel_path,
+            cids,
+            &related,
+            &sess_by_cid,
+            &session_to_entities,
+            false,
+            redactor,
+        );
+        atomic_write(&kb_root.join(&rel_path), &md)?;
+        new_wiki_files.push(rel_path);
+        for cid in cids {
+            session_wiki_links
+                .entry(cid.clone())
+                .or_default()
+                .push(slug.clone());
+        }
+        all_pages.push(meta);
+    }
+    let topic_pages_count = all_pages.len();
+
+    let mut by_month: HashMap<String, Vec<String>> = HashMap::new();
+    for cid in &leftovers {
+        if let Some(s) = sess_by_cid.get(cid.as_str()) {
+            by_month
+                .entry(format_ym(s.end))
+                .or_default()
+                .push(cid.clone());
+        }
+    }
+    let mut months: Vec<String> = by_month.keys().cloned().collect();
+    months.sort_by(|a, b| b.cmp(a));
+    for ym in months {
+        let cids = &by_month[&ym];
+        let title = format!("{ym} 会话档案");
+        let slug = unique_slug(&format!("archive-{ym}"), &mut used_slugs);
+        let rel_path = format!("wiki/{slug}.md");
+        let (md, meta) = render_topic_page(
+            cfg,
+            &title,
+            &slug,
+            &rel_path,
+            cids,
+            &[],
+            &sess_by_cid,
+            &session_to_entities,
+            true,
+            redactor,
+        );
+        atomic_write(&kb_root.join(&rel_path), &md)?;
+        new_wiki_files.push(rel_path);
+        for cid in cids {
+            session_wiki_links
+                .entry(cid.clone())
+                .or_default()
+                .push(slug.clone());
+        }
+        all_pages.push(meta);
+    }
+    let archive_pages_count = all_pages.len() - topic_pages_count;
+
+    // Remove ONLY stale wiki files that belonged to the managed set (validated against traversal!).
+    let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
+    for old_w in &managed_prev_set {
+        if !new_wiki_set.contains(old_w) && is_safe_manifest_rel_path(old_w) {
+            if let Err(e) = fs::remove_file(kb_root.join(old_w)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    new_wiki_files.push(old_w.clone());
+                }
+            }
+        }
+    }
+
+    let tag_updates: Vec<(i64, Vec<String>, Vec<String>, Vec<String>, bool)> = sessions
+        .iter()
+        .map(|s| {
+            let tags = session_to_topics
+                .get(&s.canonical_id)
+                .cloned()
+                .unwrap_or_default();
+            let ents = session_to_entities
+                .get(&s.canonical_id)
+                .cloned()
+                .unwrap_or_default();
+            let pages = session_wiki_links
+                .get(&s.canonical_id)
+                .cloned()
+                .unwrap_or_default();
+            let changed = tags != s.tags || ents != s.entities;
+            (s.doc_id, tags, ents, pages, changed)
+        })
+        .collect();
+    db.update_session_tags_and_pages(&tag_updates, tokenizer)?;
+    db.replace_graph_and_topics(&graph_edges, &all_pages)?;
+
+    let graph = EntityGraph {
+        built_at: now_str(),
+        nodes: node_counts,
+        edges: graph_edges.clone(),
+    };
+    atomic_write(
+        &kb_root.join("_system").join("graph.json"),
+        &serde_json::to_string_pretty(&graph)?,
+    )?;
+
+    let index_md = render_index(&all_pages, &graph_edges, sessions.len());
+    atomic_write(&kb_root.join("index.md"), &index_md)?;
+
+    let gate = compute_gate(cfg, sessions, &all_pages);
+    atomic_write_durable(
+        &kb_root.join("_system").join("gate.json"),
+        &serde_json::to_string_pretty(&gate)?,
+    )?;
+
+    new_wiki_files.sort();
+    Ok((
+        topic_pages_count,
+        archive_pages_count,
+        graph_edges.len(),
+        gate,
+        new_wiki_files,
+    ))
+}
+
+fn yaml_quote(s: &str) -> String {
+    let single_line = s.replace(['\r', '\n'], " ");
+    serde_json::to_string(&single_line).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace('`', "'")
+        .replace(['\r', '\n'], " ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_topic_page(
+    cfg: &Config,
+    title: &str,
+    slug: &str,
+    rel_path: &str,
+    cids: &[String],
+    related: &[String],
+    sess_by_cid: &HashMap<&str, &StoredSession>,
+    session_to_entities: &HashMap<String, Vec<String>>,
+    is_archive: bool,
+    redactor: &Redactor,
+) -> (String, TopicPageMeta) {
+    let mut members: Vec<&StoredSession> = cids
+        .iter()
+        .filter_map(|id| sess_by_cid.get(id.as_str()).copied())
+        .collect();
+    members.sort_by(|a, b| {
+        b.end
+            .partial_cmp(&a.end)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+    });
+
+    let mut body = String::new();
+    body.push_str(&format!("# {title}\n\n"));
+
+    if !related.is_empty() {
+        let links: Vec<String> = related.iter().map(|r| format!("[[{r}]]")).collect();
+        body.push_str(&format!("> 关联主题：{}\n\n", links.join(" · ")));
+    }
+
+    let sec_sessions = if is_archive {
+        "## 会话清单"
+    } else {
+        "## 涉及会话"
+    };
+    body.push_str(&format!("{sec_sessions}\n\n"));
+    body.push_str("| 日期 | 客户端 | 标题 | 会话 ID | 估算 Token |\n");
+    body.push_str("|---|---|---|---|---|\n");
+    for s in members.iter().take(MAX_WIKI_TABLE_ROWS) {
+        let d = format_ymd(s.end);
+        body.push_str(&format!(
+            "| {d} | `{}` | {} | `{}` | {} |\n",
+            md_cell(&s.agent),
+            clip_str(&md_cell(&s.title), 60),
+            md_cell(&s.canonical_id),
+            s.tokens
+        ));
+    }
+    if members.len() > MAX_WIKI_TABLE_ROWS {
+        body.push_str(&format!(
+            "\n> 注：共 {} 个会话，已仅展示最近 {} 个；更早会话请用 `engram search --tag {}` 检索。\n",
+            members.len(),
+            MAX_WIKI_TABLE_ROWS,
+            title
+        ));
+    }
+
+    let sec_concl = if is_archive {
+        "## 代表性结论"
+    } else {
+        "## 关键结论与踩坑（待核实线索）"
+    };
+    body.push_str(&format!("\n{sec_concl}\n\n"));
+    let mut concl_count = 0usize;
+    for s in &members {
+        let d = format_ymd(s.end);
+        for c in s.conclusions.iter().take(4) {
+            body.push_str(&format!(
+                "- [{}] {} （{} · `{}` · `{}`）\n",
+                c.kind,
+                c.text,
+                d,
+                md_cell(&s.agent),
+                md_cell(&s.canonical_id)
+            ));
+            concl_count += 1;
+            if concl_count >= 36 {
+                break;
+            }
+        }
+        if concl_count >= 36 {
+            break;
+        }
+    }
+    if concl_count == 0 {
+        body.push_str("- 暂无显式标记结论，可通过 `engram show <id>` 展开原会话。\n");
+    }
+
+    let mut arts: Vec<(String, String, String)> = Vec::new();
+    let mut seen_art: HashSet<String> = HashSet::new();
+    for s in &members {
+        for a in &s.artifacts {
+            if seen_art.insert(a.value.clone()) {
+                arts.push((a.kind.clone(), a.value.clone(), s.canonical_id.clone()));
+                if arts.len() >= 18 {
+                    break;
+                }
+            }
+        }
+        if arts.len() >= 18 {
+            break;
+        }
+    }
+    if !arts.is_empty() {
+        body.push_str("\n## 历史产物与命令（执行前请核对当前环境）\n\n");
+        for (kind, val, sid) in arts {
+            body.push_str(&format!("- `{kind}` `{val}` （`{sid}`）\n"));
+        }
+    }
+
+    body.push_str(&format!(
+        "\n## 更新日志\n\n- {} 由 `{GENERATOR}` 自动汇总（{} 个会话）。\n",
+        now_str(),
+        members.len()
+    ));
+
+    let payload_chars = body.chars().count();
+    let payload_tokens = est_tokens(&body);
+    let covered_chars: usize = members.iter().map(|s| s.raw_chars).sum();
+    let covered_tokens: usize = members.iter().map(|s| s.tokens).sum();
+    let read_hint = compute_read_hint(cfg, payload_tokens, covered_tokens, members.len());
+
+    let mut ent_counts: HashMap<&str, usize> = HashMap::new();
+    for s in &members {
+        if let Some(es) = session_to_entities.get(&s.canonical_id) {
+            for e in es {
+                *ent_counts.entry(e.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut top_ents: Vec<(&str, usize)> = ent_counts.into_iter().collect();
+    top_ents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let ents_str = top_ents
+        .into_iter()
+        .take(8)
+        .map(|(e, _)| yaml_quote(e))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let agents: Vec<String> = {
+        let mut set: Vec<String> = members.iter().map(|s| s.agent.clone()).collect();
+        set.sort();
+        set.dedup();
+        set.into_iter().map(|a| yaml_quote(&a)).collect()
+    };
+    let related_quoted: Vec<String> = related.iter().map(|r| yaml_quote(r)).collect();
+    let latest_date = members
+        .first()
+        .map(|s| format_ymd(s.end))
+        .unwrap_or_else(|| format_ymd(0.0));
+
+    let head = format!(
+        "---\ntitle: {}\ndate: {latest_date}\ntype: {}\ntags: [{}]\nentities: [{ents_str}]\nrelated: [{}]\nstatus: active\ngenerated_by: {GENERATOR}\nsource_sessions: {}\npayload_chars: {payload_chars}\npayload_tokens: {payload_tokens}\ncovered_chars: {covered_chars}\ncovered_tokens: {covered_tokens}\nread_hint: {read_hint}\n---\n\n",
+        yaml_quote(title),
+        if is_archive { "archive" } else { "synthesis" },
+        agents.join(", "),
+        related_quoted.join(", "),
+        members.len(),
+    );
+
+    let full_md = redactor.redact_page(&format!("{head}{body}"));
+    let meta = TopicPageMeta {
+        slug: slug.to_string(),
+        title: title.to_string(),
+        file_path: rel_path.to_string(),
+        sessions: members.iter().map(|s| s.canonical_id.clone()).collect(),
+        related_topics: related.to_vec(),
+        payload_chars,
+        payload_tokens,
+        covered_chars,
+        covered_tokens,
+        read_hint: read_hint.to_string(),
+        is_archive,
+    };
+    (full_md, meta)
+}
+
+fn render_raw_snapshot(s: &CleanSession, redactor: &Redactor) -> String {
+    let mut out = format!(
+        "---\nid: {}\ncanonical_id: {}\nagent: {}\ntitle: {}\ncwd: {}\nstart: {}\nend: {}\nmsgs: {}\ntokens: {}\ngenerated_by: {GENERATOR}\n---\n\n# {}\n\n",
+        yaml_quote(&s.id),
+        yaml_quote(&s.canonical_id),
+        yaml_quote(&s.agent),
+        yaml_quote(&s.title),
+        yaml_quote(&s.cwd),
+        yaml_quote(&format_ymdhms(s.start)),
+        yaml_quote(&format_ymdhms(s.end)),
+        s.msgs,
+        s.tokens,
+        s.title
+    );
+
+    out.push_str("## 用户请求\n\n");
+    for (i, p) in s.prompts.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n\n", i + 1, clip_str(p, 1000)));
+    }
+
+    if !s.conclusions.is_empty() {
+        out.push_str("## 抽取结论\n\n");
+        for c in &s.conclusions {
+            out.push_str(&format!("- [{}] {}\n", c.kind, c.text));
+        }
+        out.push('\n');
+    }
+
+    if !s.artifacts.is_empty() {
+        out.push_str("## 产物与命令\n\n");
+        for a in &s.artifacts {
+            out.push_str(&format!("- `{}` `{}`\n", a.kind, a.value));
+        }
+        out.push('\n');
+    }
+
+    if !s.asst.is_empty() {
+        out.push_str("## 末段助手摘录\n\n");
+        let start = s.asst.len().saturating_sub(3);
+        for a in &s.asst[start..] {
+            out.push_str(&format!("{}\n\n---\n\n", clip_str(a, 1500)));
+        }
+    }
+
+    redactor.redact_page(&out)
+}
+
+fn render_index(pages: &[TopicPageMeta], edges: &[GraphEdge], n_sessions: usize) -> String {
+    let mut out = format!(
+        "# Engram 档案总目录\n\n> 生成时间：{} ｜ 引擎：`{GENERATOR}` ｜ 总会话：{n_sessions} ｜ 页面：{}\n\n",
+        now_str(),
+        pages.len()
+    );
+
+    let topics: Vec<&TopicPageMeta> = pages.iter().filter(|p| !p.is_archive).collect();
+    let archives: Vec<&TopicPageMeta> = pages.iter().filter(|p| p.is_archive).collect();
+
+    out.push_str("## 主题页（多标签聚类）\n\n");
+    out.push_str("| 主题 | 会话数 | 页 Token | 覆盖 Token | 建议读法 | 文件 |\n");
+    out.push_str("|---|---|---|---|---|---|\n");
+    for p in topics {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | `{}` | `{}` |\n",
+            md_cell(&p.title),
+            p.sessions.len(),
+            p.payload_tokens,
+            p.covered_tokens,
+            p.read_hint,
+            p.file_path
+        ));
+    }
+
+    if !archives.is_empty() {
+        out.push_str("\n## 按月归档\n\n");
+        for p in archives {
+            out.push_str(&format!(
+                "- **{}**（{} 个会话，`{}`，{} tok）→ `{}`\n",
+                p.title,
+                p.sessions.len(),
+                p.read_hint,
+                p.payload_tokens,
+                p.file_path
+            ));
+        }
+    }
+
+    if !edges.is_empty() {
+        out.push_str("\n## 高频实体关联（Top 15）\n\n");
+        for e in edges.iter().take(15) {
+            out.push_str(&format!(
+                "- `{}` ↔ `{}` （共现 {} 次）\n",
+                e.source, e.target, e.weight
+            ));
+        }
+    }
+
+    out
+}
+
+pub fn compute_read_hint(
+    cfg: &Config,
+    page_tokens: usize,
+    covered_tokens: usize,
+    n_sessions: usize,
+) -> &'static str {
+    if page_tokens > cfg.read_hint.max_page_tokens {
+        return "grep";
+    }
+    if n_sessions >= cfg.read_hint.dilute_sessions && page_tokens > cfg.read_hint.dilute_tokens {
+        return "either";
+    }
+    if (covered_tokens as f64) >= (page_tokens as f64) * cfg.read_hint.read_ratio {
+        return "page";
+    }
+    if covered_tokens < page_tokens {
+        return "grep";
+    }
+    "either"
+}
+
+/// Multi-label-fair economic gate: deduplicates covered sessions by `canonical_id` and measures
+/// median per-page compression (so multi-label overlap neither penalizes nor artificially inflates
+/// compression by 3x).
+pub fn compute_gate(cfg: &Config, sessions: &[StoredSession], pages: &[TopicPageMeta]) -> GateState {
+    let sess_tokens: Vec<usize> = sessions.iter().map(|s| s.tokens).filter(|&t| t > 0).collect();
+    let page_tokens_vec: Vec<usize> = pages
+        .iter()
+        .map(|p| p.payload_tokens)
+        .filter(|&t| t > 0)
+        .collect();
+    let raw_total: usize = sess_tokens.iter().sum();
+    let page_total: usize = page_tokens_vec.iter().sum();
+
+    let med_sess = median(&sess_tokens);
+    let med_page = median(&page_tokens_vec);
+    let compression = if page_total > 0 {
+        raw_total as f64 / page_total as f64
+    } else {
+        0.0
+    };
+
+    // Deduplicated per-session coverage & median single-page compression (immune to multi-label inflation).
+    let sess_tok_map: HashMap<&str, usize> = sessions
+        .iter()
+        .map(|s| (s.canonical_id.as_str(), s.tokens))
+        .collect();
+    let mut covered_unique: HashSet<&str> = HashSet::new();
+    let mut per_page_ratios: Vec<f64> = Vec::new();
+    for p in pages {
+        if p.payload_tokens == 0 {
+            continue;
+        }
+        let mut page_unique_toks = 0usize;
+        let mut page_seen: HashSet<&str> = HashSet::new();
+        for sid in &p.sessions {
+            if page_seen.insert(sid.as_str()) {
+                covered_unique.insert(sid.as_str());
+                page_unique_toks += sess_tok_map.get(sid.as_str()).copied().unwrap_or(0);
+            }
+        }
+        if page_unique_toks > 0 {
+            per_page_ratios.push(page_unique_toks as f64 / p.payload_tokens as f64);
+        }
+    }
+    let unique_covered_total: usize = covered_unique
+        .iter()
+        .filter_map(|sid| sess_tok_map.get(sid).copied())
+        .sum();
+    let effective_compression = if !per_page_ratios.is_empty() && unique_covered_total > 0 {
+        per_page_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = per_page_ratios.len() / 2;
+        if per_page_ratios.len() % 2 == 1 {
+            per_page_ratios[mid]
+        } else {
+            (per_page_ratios[mid - 1] + per_page_ratios[mid]) / 2.0
+        }
+    } else {
+        compression
+    };
+
+    let page_payoff = if med_page > 0 {
+        med_sess as f64 / med_page as f64
+    } else {
+        0.0
+    };
+    let overhead = cfg.gate.overhead_tokens;
+    let payoff = if med_page + overhead > 0 {
+        (2.0 * med_sess as f64) / ((med_page + overhead) as f64)
+    } else {
+        0.0
+    };
+
+    let mut reasons = Vec::new();
+    if sess_tokens.len() < cfg.gate.min_sessions {
+        reasons.push(format!(
+            "会话只有 {} 个，至少需要 {} 个",
+            sess_tokens.len(),
+            cfg.gate.min_sessions
+        ));
+    }
+    if effective_compression < cfg.gate.min_compression {
+        reasons.push(format!(
+            "有效压缩比 {:.1}:1（整体 {:.1}:1），至少需要 {:.0}:1",
+            effective_compression, compression, cfg.gate.min_compression
+        ));
+    }
+    if payoff < cfg.gate.min_payoff {
+        reasons.push(format!(
+            "典型会话 {med_sess} token，替代两次（{}）抵不过一页（{med_page}）+ 说明（{overhead}）",
+            med_sess * 2
+        ));
+    }
+
+    GateState {
+        status: if reasons.is_empty() {
+            "active".to_string()
+        } else {
+            "dormant".to_string()
+        },
+        checked_at: now_str(),
+        sessions: sess_tokens.len(),
+        pages: page_tokens_vec.len(),
+        raw_tokens: raw_total,
+        page_tokens: page_total,
+        median_session_tokens: med_sess,
+        median_page_tokens: med_page,
+        compression: (compression * 100.0).round() / 100.0,
+        effective_compression: (effective_compression * 100.0).round() / 100.0,
+        payoff: (payoff * 100.0).round() / 100.0,
+        page_payoff: (page_payoff * 100.0).round() / 100.0,
+        overhead_tokens: overhead,
+        thresholds: cfg.gate.clone(),
+        reason: if reasons.is_empty() {
+            "三个条件均满足，已启用".to_string()
+        } else {
+            reasons.join("；")
+        },
+    }
+}
+
+/// Parse YAML frontmatter keys strictly between opening `---` and closing `---`/`...`.
+fn extract_frontmatter_keys(text: &str) -> Option<HashSet<String>> {
+    let first_nl = text.find('\n')?;
+    if text[..first_nl].trim() != "---" {
+        return None;
+    }
+    let mut keys = HashSet::new();
+    let mut offset = first_nl + 1;
+    while offset < text.len() {
+        let rem = &text[offset..];
+        let next_nl = rem.find('\n');
+        let line_len = next_nl.map(|i| i + 1).unwrap_or(rem.len());
+        let line = rem[..line_len].trim();
+        offset += line_len;
+        if line == "---" || line == "..." {
+            return Some(keys);
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            keys.insert(k.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Comprehensive Lint: acquires shared KB lock; audits raw/, wiki/, index.md, _system/graph.json,
+/// _system/last_build.json, staging/intent leftovers, DB <-> file reconciliation, AND SQLite tables.
+pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
+    let _read_lock = KbReadLock::acquire(kb_root)?;
+
+    let mut files_checked = 0usize;
+    let mut db_rows_checked = 0usize;
+    let mut leak_count = 0usize;
+    let mut structural_errors = 0usize;
+    let mut io_errors = 0usize;
+    let mut issues = Vec::new();
+
+    let (manifest, manifest_corrupt) = load_manifest(kb_root);
+    let managed_wiki_set: HashSet<String> = manifest.wiki_files.iter().cloned().collect();
+    if manifest_corrupt {
+        structural_errors += 1;
+        issues.push(LintIssue {
+            file: "_system/manifest.json".to_string(),
+            severity: "error".to_string(),
+            message: "manifest.json 损坏（请运行 engram build 修复）".to_string(),
+        });
+    }
+
+    // Check crash/staging residue markers
+    for residue in ["_system/build.intent", "_system/engram.db.staging"] {
+        if kb_root.join(residue).exists() {
+            structural_errors += 1;
+            issues.push(LintIssue {
+                file: residue.to_string(),
+                severity: "error".to_string(),
+                message: "检测到未完成构建残留（请运行 engram build 触发自动修复）".to_string(),
+            });
+        }
+    }
+
+    // 1. Scan raw/ Markdown files
+    let mut raw_on_disk: HashSet<String> = HashSet::new();
+    let raw_dir = kb_root.join("raw");
+    if raw_dir.is_dir() {
+        for entry_res in WalkDir::new(&raw_dir) {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    io_errors += 1;
+                    issues.push(LintIssue {
+                        file: "raw/".to_string(),
+                        severity: "io_error".to_string(),
+                        message: format!("遍历失败: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let p = entry.path();
+            if entry.file_type().is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+            {
+                files_checked += 1;
+                let rel = p
+                    .strip_prefix(kb_root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                raw_on_disk.insert(rel.clone());
+                match fs::read_to_string(p) {
+                    Err(e) => {
+                        io_errors += 1;
+                        issues.push(LintIssue {
+                            file: rel,
+                            severity: "io_error".to_string(),
+                            message: format!("读取失败: {e}"),
+                        });
+                    }
+                    Ok(text) => {
+                        let hits = Redactor::scan(&text);
+                        if !hits.is_empty() {
+                            leak_count += hits.len();
+                            issues.push(LintIssue {
+                                file: rel,
+                                severity: "leak".to_string(),
+                                message: format!("疑似凭据类别: {}", hits.join(", ")),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan wiki/ Markdown files (check leaks on ALL files; check structure ONLY on managed pages!)
+    let wiki_dir = kb_root.join("wiki");
+    if wiki_dir.is_dir() {
+        for entry_res in WalkDir::new(&wiki_dir) {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    io_errors += 1;
+                    issues.push(LintIssue {
+                        file: "wiki/".to_string(),
+                        severity: "io_error".to_string(),
+                        message: format!("遍历失败: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let p = entry.path();
+            if entry.file_type().is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+            {
+                files_checked += 1;
+                let rel = p
+                    .strip_prefix(kb_root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                match fs::read_to_string(p) {
+                    Err(e) => {
+                        io_errors += 1;
+                        issues.push(LintIssue {
+                            file: rel,
+                            severity: "io_error".to_string(),
+                            message: format!("读取失败: {e}"),
+                        });
+                    }
+                    Ok(text) => {
+                        let hits = Redactor::scan(&text);
+                        if !hits.is_empty() {
+                            leak_count += hits.len();
+                            issues.push(LintIssue {
+                                file: rel.clone(),
+                                severity: "leak".to_string(),
+                                message: format!("疑似凭据类别: {}", hits.join(", ")),
+                            });
+                        }
+                        let is_managed = managed_wiki_set.is_empty()
+                            || managed_wiki_set.contains(&rel);
+                        if is_managed {
+                            let mut probs = Vec::new();
+                            match extract_frontmatter_keys(&text) {
+                                None => probs.push("YAML frontmatter 缺失或未闭合"),
+                                Some(keys) => {
+                                    for req in ["title", "date", "type", "status", "read_hint"] {
+                                        if !keys.contains(req) {
+                                            probs.push("缺少必需 YAML 字段");
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !text.contains("## 更新日志") {
+                                probs.push("缺少更新日志章节");
+                            }
+                            if !probs.is_empty() {
+                                structural_errors += 1;
+                                issues.push(LintIssue {
+                                    file: rel,
+                                    severity: "error".to_string(),
+                                    message: probs.join("；"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Scan generated index.md, _system/graph.json, and _system/last_build.json
+    for rel in ["index.md", "_system/graph.json", "_system/last_build.json"] {
+        let p = kb_root.join(rel);
+        if p.exists() {
+            files_checked += 1;
+            match fs::read_to_string(&p) {
+                Err(e) => {
+                    io_errors += 1;
+                    issues.push(LintIssue {
+                        file: rel.to_string(),
+                        severity: "io_error".to_string(),
+                        message: format!("读取失败: {e}"),
+                    });
+                }
+                Ok(text) => {
+                    let hits = Redactor::scan(&text);
+                    if !hits.is_empty() {
+                        leak_count += hits.len();
+                        issues.push(LintIssue {
+                            file: rel.to_string(),
+                            severity: "leak".to_string(),
+                            message: format!("疑似凭据类别: {}", hits.join(", ")),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Scan SQLite tables + check `build_in_progress` + reconcile DB raw/wiki paths against disk
+    if kb_root.join("_system").join("engram.db").exists() {
+        let db = Database::open_readonly(kb_root)?;
+        if db.get_meta("build_in_progress")?.as_deref() == Some("1") {
+            structural_errors += 1;
+            issues.push(LintIssue {
+                file: "_system/engram.db".to_string(),
+                severity: "error".to_string(),
+                message: "meta.build_in_progress=1（上次构建异常中断，请运行 engram build 修复）"
+                    .to_string(),
+            });
+        }
+        let (rows_n, db_leaks) = db.scan_db_for_leaks()?;
+        db_rows_checked = rows_n;
+        for (loc, cats) in db_leaks {
+            leak_count += cats.len();
+            issues.push(LintIssue {
+                file: loc,
+                severity: "leak".to_string(),
+                message: format!("疑似凭据类别: {}", cats.join(", ")),
+            });
+        }
+        // Reconcile DB sessions <-> raw/ files on disk
+        let db_sessions = db.load_all_sessions()?;
+        let mut expected_raw: HashSet<String> = HashSet::new();
+        for s in &db_sessions {
+            expected_raw.insert(s.raw_md_path.clone());
+            if !kb_root.join(&s.raw_md_path).exists() {
+                structural_errors += 1;
+                issues.push(LintIssue {
+                    file: s.raw_md_path.clone(),
+                    severity: "error".to_string(),
+                    message: format!("DB 会话 {} 引用的 raw 文件缺失", s.canonical_id),
+                });
+            }
+        }
+        for orphan in raw_on_disk.difference(&expected_raw) {
+            structural_errors += 1;
+            issues.push(LintIssue {
+                file: orphan.clone(),
+                severity: "error".to_string(),
+                message: "raw/ 下存在未被 DB 引用的孤儿快照".to_string(),
+            });
+        }
+    }
+
+    Ok(LintReport {
+        files_checked,
+        db_rows_checked,
+        leak_count,
+        structural_errors,
+        io_errors,
+        issues,
+    })
+}
+
+fn median(xs: &[usize]) -> usize {
+    if xs.is_empty() {
+        return 0;
+    }
+    let mut v = xs.to_vec();
+    v.sort_unstable();
+    let m = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        (v[m - 1] + v[m]) / 2
+    }
+}
+
+pub fn slugify(s: &str) -> String {
+    let a = SLUG_BAD_RE.replace_all(s.trim(), "-");
+    let b = MULTI_DASH_RE.replace_all(&a, "-");
+    let trimmed = b.trim_matches('-');
+    let base = if trimmed.is_empty() {
+        "untitled".to_string()
+    } else {
+        trimmed.chars().take(48).collect::<String>()
+    };
+    let low = base.to_ascii_lowercase();
+    if WINDOWS_RESERVED_NAMES.contains(&low.as_str()) {
+        format!("t-{base}")
+    } else {
+        base
+    }
+}
+
+fn unique_slug(base: &str, used: &mut HashSet<String>) -> String {
+    let s = slugify(base);
+    let low = s.to_lowercase();
+    if used.insert(low) {
+        return s;
+    }
+    for i in 2..999 {
+        let cand = format!("{s}-{i}");
+        if used.insert(cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    s
+}
+
+pub fn format_ymd(ts: f64) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_string())
+}
+
+pub fn format_ym(ts: f64) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m").to_string())
+        .unwrap_or_else(|| "1970-01".to_string())
+}
+
+pub fn format_ymdhms(ts: f64) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "1970-01-01 00:00".to_string())
+}
+
+pub fn now_str() -> String {
+    Local::now().format("%Y-%m-%d %H:%M").to_string()
+}

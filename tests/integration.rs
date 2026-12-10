@@ -1,0 +1,1617 @@
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use engram::adapters;
+use engram::builder::{self, BuildOptions};
+use engram::config::{Config, GateConfig, SourceConfig};
+use engram::db::Database;
+use engram::extract::{est_tokens, extract_artifacts, extract_conclusions};
+use engram::recall::{self, check_gate, read_topic_page, show_session, GateCheck, SearchOptions};
+use engram::redact::Redactor;
+use engram::tokenizer::Tokenizer;
+use tempfile::TempDir;
+
+#[test]
+fn redaction_covers_all_secrets_json_kv_slash_creds_without_path_false_positives() {
+    let sample = r#"---
+title: sk-notification setup
+status: active
+source_sessions: 12
+---
+
+OpenAI key: sk-proj-abc1234567890xyz
+Anthropic key: sk-ant-api03-1234567890abcdef
+GitHub: ghp_1234567890abcdefghij1234567890
+AWS: AKIAIOSFODNN7EXAMPLE
+Google: AIzaSyD1234567890abcdefghijklmno
+DB: postgres://admin:Sup3rS3cret!@db.internal:5432/prod
+JWT: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+Bearer: Bearer AbCdEfGhIjKlMnOpQrStUvWxYz1234
+JSON KV: {"api_key": "MyJsonSecret99!", "password": "JsonPass!2026"}
+Slash cred: admin/P@ss2026
+CN: 密码是 MyP@ss2026，手机号 13812345678
+Safe path: /home/user/project and /Users/admin/workspace
+Safe identifier: sk-notification and IP 192.168.1.100
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA1234567890
+-----END RSA PRIVATE KEY-----
+Bare repeat later: MyP@ss2026 and MyJsonSecret99!
+"#;
+
+    // Diagnostics before redaction must NEVER echo raw secret values or URI usernames
+    let pre_scan = Redactor::scan(sample);
+    assert!(!pre_scan.is_empty());
+    let pre_joined = pre_scan.join(",");
+    assert!(!pre_joined.contains("admin"));
+    assert!(!pre_joined.contains("sk-proj"));
+    assert!(!pre_joined.contains("Sup3r"));
+
+    let mut r = Redactor::new();
+    r.collect(sample);
+    r.finalize();
+    let cleaned = r.redact_page(sample);
+
+    // YAML keys untouched
+    assert!(cleaned.contains("title: sk-notification setup"));
+    assert!(cleaned.contains("status: active"));
+
+    // All secrets purged
+    for secret in [
+        "sk-proj-abc1234567890xyz",
+        "sk-ant-api03-1234567890abcdef",
+        "ghp_1234567890abcdefghij1234567890",
+        "AKIAIOSFODNN7EXAMPLE",
+        "AIzaSyD1234567890abcdefghijklmno",
+        "Sup3rS3cret!",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+        "MyJsonSecret99!",
+        "JsonPass!2026",
+        "P@ss2026",
+        "MyP@ss2026",
+        "13812345678",
+        "MIIEpAIBAAKCAQEA1234567890",
+    ] {
+        assert!(!cleaned.contains(secret), "secret leaked: {secret}");
+    }
+    assert!(cleaned.contains("138****5678"));
+    assert!(cleaned.contains("[REDACTED PRIVATE KEY]"));
+
+    // Safe paths & identifiers preserved (NO false positive on /home/user/project!)
+    assert!(cleaned.contains("/home/user/project"));
+    assert!(cleaned.contains("/Users/admin/workspace"));
+    assert!(cleaned.contains("sk-notification"));
+    assert!(cleaned.contains("192.168.1.100"));
+
+    // Post-redaction unified scan finds ZERO leaks
+    let leaks = Redactor::scan(&cleaned);
+    assert!(leaks.is_empty(), "expected 0 leaks, got: {leaks:?}");
+}
+
+#[test]
+fn tokenizer_preserves_lowercase_splits_camelcase_and_prioritizes_custom_synonyms() {
+    let custom_syns = vec![vec!["登录态".to_string(), "mycustomtoken".to_string()]];
+    let tok = Tokenizer::new(&["EngramCore".to_string()], &custom_syns);
+
+    let terms = tok.extract_topic_terms("使用 docker 和 redis 配合 sqlite fts5 做 rust 服务");
+    let lower_keys: Vec<String> = terms.keys().map(|k| k.to_lowercase()).collect();
+    for expected in ["docker", "redis", "sqlite", "fts5", "rust"] {
+        assert!(
+            lower_keys.contains(&expected.to_string()),
+            "missing lowercase tech term `{expected}` in {lower_keys:?}"
+        );
+    }
+
+    let parts = Tokenizer::split_identifier("UserAuthMiddleware");
+    assert!(parts.contains(&"userauthmiddleware".to_string()));
+    assert!(parts.contains(&"auth".to_string()));
+    assert!(parts.contains(&"middleware".to_string()));
+
+    // `sqlite` must NOT falsely expand to `postgres` or `mysql`
+    let sqlite_syns = tok.synonyms_of("sqlite");
+    assert!(!sqlite_syns.contains(&"postgres".to_string()));
+    assert!(!sqlite_syns.contains(&"mysql".to_string()));
+
+    // Custom synonyms MUST appear before built-in truncation
+    let q = tok.expand_query("登录态");
+    assert!(
+        q.synonym_terms.contains(&"mycustomtoken".to_string()),
+        "custom synonym missing: {:?}",
+        q.synonym_terms
+    );
+    assert!(
+        q.synonym_terms.iter().any(|s| s == "鉴权" || s == "jwt"),
+        "built-in auth synonyms missing: {:?}",
+        q.synonym_terms
+    );
+}
+
+#[test]
+fn bilingual_extractor_rejects_chinese_and_english_questions_and_captures_spaced_paths() {
+    let prompts = vec![
+        "Inspect \"/Users/dev/Library/Application Support/Code/User/settings.json\" and \"C:\\Program Files\\MyApp\\config.toml\"".to_string(),
+    ];
+    let asst = vec![
+        "Root cause: SQLITE_BUSY occurred because WAL mode was disabled on the connection pool.\n\
+         Decision: Switched to rusqlite with WAL mode and batch transactions.\n\
+         最终结论是不是应该改用异步刷新呢？\n\
+         根因难道是因为锁冲突吗？\n\
+         踩坑注意：不要在多线程里共享未加锁的临时文件句柄。\n\
+         Would you like me to also write a migration script?\n\
+         要不要我顺便帮你把文档也改一下？\n\
+         cargo test --release\n\
+         Updated rusqlite v0.32.1 in src/db.rs."
+            .to_string(),
+    ];
+
+    let concls = extract_conclusions(&asst, 10);
+    assert!(concls.iter().any(|c| c.kind == "fix" && c.text.contains("SQLITE_BUSY")));
+    assert!(concls.iter().any(|c| c.kind == "decision" && c.text.contains("Switched to rusqlite")));
+    assert!(concls.iter().any(|c| c.kind == "pitfall" && c.text.contains("踩坑注意")));
+
+    // Chinese AND English questions + offers MUST be excluded!
+    assert!(
+        !concls.iter().any(|c| c.text.contains("是不是应该改用")),
+        "Chinese question leaked into conclusions: {concls:?}"
+    );
+    assert!(
+        !concls.iter().any(|c| c.text.contains("难道是因为锁冲突")),
+        "Chinese question leaked into conclusions: {concls:?}"
+    );
+    assert!(!concls.iter().any(|c| c.text.contains("Would you like")));
+    assert!(!concls.iter().any(|c| c.text.contains("要不要我")));
+
+    // Quoted paths containing spaces must stay intact!
+    let arts = extract_artifacts(&prompts, &asst, 14);
+    assert!(
+        arts.iter()
+            .any(|a| a.kind == "path" && a.value == "/Users/dev/Library/Application Support/Code/User/settings.json"),
+        "spaced macOS path truncated: {arts:?}"
+    );
+    assert!(
+        arts.iter()
+            .any(|a| a.kind == "path" && a.value == "C:\\Program Files\\MyApp\\config.toml"),
+        "spaced Windows path truncated: {arts:?}"
+    );
+    assert!(arts.iter().any(|a| a.kind == "path" && a.value == "src/db.rs"));
+    assert!(arts.iter().any(|a| a.kind == "cmd" && a.value.contains("cargo test --release")));
+    assert!(arts.iter().any(|a| a.kind == "version" && a.value.contains("0.32.1")));
+    assert!(arts.iter().any(|a| a.kind == "error" && a.value.contains("SQLITE_BUSY")));
+}
+
+#[test]
+fn adapters_utf8_md_safe_chatgpt_active_branch_codex_dedup_and_aider_unique_ids() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Chinese/Emoji Markdown whose 400th byte lands mid-character MUST NOT panic in sniff()!
+    let cn_md = dir.path().join("notes.md");
+    let mut text = "a".repeat(399);
+    text.push_str("中文测试🔥🚀不会触发字节边界恐慌");
+    fs::write(&cn_md, &text).unwrap();
+    assert_eq!(adapters::sniff(&cn_md), "generic");
+    assert!(adapters::iter_sessions_checked(&cn_md, None).unwrap().is_empty());
+
+    // 2. ChatGPT export with discarded branch: ONLY `current_node` chain should be extracted!
+    let cg_path = dir.path().join("conversations.json");
+    fs::write(
+        &cg_path,
+        json!([{
+            "id": "cg-branch",
+            "title": "Active Branch Test",
+            "current_node": "n_good",
+            "mapping": {
+                "root": {"id": "root", "parent": null},
+                "u1": {"id": "u1", "parent": "root", "message": {"author": {"role": "user"}, "create_time": 100.0, "content": {"parts": ["Which DB?"]}}},
+                "n_discarded": {"id": "n_discarded", "parent": "u1", "message": {"author": {"role": "assistant"}, "create_time": 110.0, "content": {"parts": ["DISCARDED_BAD_ANSWER"]}}},
+                "n_good": {"id": "n_good", "parent": "u1", "message": {"author": {"role": "assistant"}, "create_time": 120.0, "content": {"parts": ["ACTIVE_GOOD_ANSWER"]}}}
+            }
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let cg = adapters::iter_sessions_checked(&cg_path, Some("chatgpt")).unwrap();
+    assert_eq!(cg.len(), 1);
+    assert_eq!(cg[0].asst, vec!["ACTIVE_GOOD_ANSWER"]);
+    assert!(!cg[0].asst.join("\n").contains("DISCARDED_BAD_ANSWER"));
+
+    // 3. Codex JSONL dual user_message + response_item(user) must NOT double-count!
+    let codex_path = dir.path().join("rollout-00000000-0000-0000-0000-000000000001.jsonl");
+    fs::write(
+        &codex_path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"type":"session_meta","timestamp":1765000000,"payload":{"session_id":"cx-1","cwd":"/repo/x"}}),
+            json!({"type":"event_msg","timestamp":1765000001,"payload":{"type":"user_message","message":"Fix FTS5 rowid"}}),
+            json!({"type":"response_item","timestamp":1765000001,"payload":{"type":"message","role":"user","content":"Fix FTS5 rowid"}}),
+            json!({"type":"response_item","timestamp":1765000005,"payload":{"type":"message","role":"assistant","content":"Done."}})
+        ),
+    )
+    .unwrap();
+    let cx = adapters::iter_sessions_checked(&codex_path, Some("codex")).unwrap();
+    assert_eq!(cx.len(), 1);
+    assert_eq!(cx[0].prompts.len(), 1);
+    assert_eq!(cx[0].msgs, 2);
+
+    // 4. Two `.aider.chat.history.md` files in different projects MUST have distinct stable IDs!
+    let p1 = dir.path().join("proj-a");
+    let p2 = dir.path().join("proj-b");
+    fs::create_dir_all(&p1).unwrap();
+    fs::create_dir_all(&p2).unwrap();
+    let a1 = p1.join(".aider.chat.history.md");
+    let a2 = p2.join(".aider.chat.history.md");
+    fs::write(&a1, "# aider chat started at 2026-12-01\n#### Task A\nResult A\n").unwrap();
+    fs::write(&a2, "# aider chat started at 2026-12-01\n#### Task B\nResult B\n").unwrap();
+    let s1 = adapters::iter_sessions_checked(&a1, Some("aider")).unwrap();
+    let s2 = adapters::iter_sessions_checked(&a2, Some("aider")).unwrap();
+    assert_ne!(s1[0].id, s2[0].id, "different aider repos must not collide on ID");
+
+    // 5. Antigravity
+    let agy_dir = dir
+        .path()
+        .join("brain")
+        .join("conv-agy-1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let agy_p = agy_dir.join("transcript.jsonl");
+    fs::write(
+        &agy_p,
+        format!(
+            "{}\n{}\n",
+            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T01:00:00Z","content":"<USER_REQUEST>\nHello Agy\n</USER_REQUEST>"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T01:00:05Z","content":"结论：一切正常。"})
+        ),
+    )
+    .unwrap();
+    let agy = adapters::iter_sessions_checked(&agy_p, Some("antigravity")).unwrap();
+    assert_eq!(agy[0].id, "conv-agy-1");
+    assert_eq!(agy[0].agent, "antigravity");
+}
+
+fn write_codex_jsonl(path: &Path, sid: &str, cwd: &str, ts: i64, turns: &[(&str, &str)]) {
+    let mut lines = vec![json!({
+        "type": "session_meta",
+        "timestamp": ts,
+        "payload": { "session_id": sid, "cwd": cwd }
+    })
+    .to_string()];
+    for (idx, (u, a)) in turns.iter().enumerate() {
+        lines.push(
+            json!({
+                "type": "response_item",
+                "timestamp": ts + (idx as i64) * 10 + 1,
+                "payload": { "type": "message", "role": "user", "content": u }
+            })
+            .to_string(),
+        );
+        lines.push(
+            json!({
+                "type": "response_item",
+                "timestamp": ts + (idx as i64) * 10 + 5,
+                "payload": { "type": "message", "role": "assistant", "content": a }
+            })
+            .to_string(),
+        );
+    }
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+fn write_codex_sqlite(codex_root: &Path, tid: &str, title: &str, cwd: &str, msgs: &[(&str, &str)]) {
+    fs::create_dir_all(codex_root.join("sqlite")).unwrap();
+    let cat_db = codex_root.join("sqlite").join("codex.db");
+    {
+        let con = Connection::open(&cat_db).unwrap();
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS local_thread_catalog (thread_id TEXT PRIMARY KEY, display_title TEXT, cwd TEXT)",
+            [],
+        )
+        .unwrap();
+        con.execute(
+            "INSERT OR REPLACE INTO local_thread_catalog VALUES (?1, ?2, ?3)",
+            rusqlite::params![tid, title, cwd],
+        )
+        .unwrap();
+    }
+    let th_db = codex_root.join("thread_history_1.sqlite");
+    {
+        let con = Connection::open(&th_db).unwrap();
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS thread_items (thread_id TEXT, item_type TEXT, created_at_ms INTEGER, rollout_ordinal INTEGER, item_json TEXT)",
+            [],
+        )
+        .unwrap();
+        con.execute("DELETE FROM thread_items WHERE thread_id = ?1", rusqlite::params![tid])
+            .unwrap();
+        for (i, (itype, text)) in msgs.iter().enumerate() {
+            let blob = json!({ "content": text }).to_string();
+            con.execute(
+                "INSERT INTO thread_items VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![tid, itype, 1_765_000_000_000i64 + (i as i64) * 1000, i as i64, blob],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn incremental_equals_full_with_deletions_multisource_winner_and_unmanaged_wiki_preserved() {
+    let dir = TempDir::new().unwrap();
+    let codex_root = dir.path().join("codex_home");
+    let sessions_dir = codex_root.join("sessions");
+    let kb_inc = dir.path().join("kb_inc");
+    let kb_full = dir.path().join("kb_full");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    // Shared Codex session `shared-1`: rich 4-msg JSONL + shorter 1-msg SQLite with real title
+    let shared_jsonl = sessions_dir.join("rollout-shared-1.jsonl");
+    write_codex_jsonl(
+        &shared_jsonl,
+        "shared-1",
+        "/repo/rust-fts",
+        1_765_000_000,
+        &[
+            ("配置 rust sqlite fts5", "结论：开启 WAL 模式并按 rowid 同步。"),
+            ("补充基准测试", "实测延迟降到 2ms。UNIQUE_JSONL_ONLY_MARKER"),
+        ],
+    );
+    write_codex_sqlite(
+        &codex_root,
+        "shared-1",
+        "Rust SQLite 真实标题",
+        "/repo/rust-fts",
+        &[("userMessage", "配置 rust sqlite fts5")],
+    );
+
+    // Extra session to be deleted later
+    let doomed_jsonl = sessions_dir.join("rollout-doomed-1.jsonl");
+    write_codex_jsonl(
+        &doomed_jsonl,
+        "doomed-1",
+        "/repo/old",
+        1_765_010_000,
+        &[("临时任务 DOOMED_TOKEN_XYZ", "结论：这条记录之后会被删除。")],
+    );
+
+    let make_cfg = |kb: &Path| Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: sessions_dir.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: codex_root
+                    .join("thread_history_1.sqlite")
+                    .to_string_lossy()
+                    .to_string(),
+            },
+        ],
+        sources_only: true,
+        gate: GateConfig {
+            min_sessions: 1,
+            min_compression: 0.1,
+            min_payoff: 0.0,
+            overhead_tokens: 900,
+        },
+        ..Config::default()
+    };
+
+    let cfg_inc = make_cfg(&kb_inc);
+    let b1 = builder::run_build(&cfg_inc, &kb_inc, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+    assert_eq!(b1.sessions_total, 2);
+
+    // Place an unmanaged user file inside wiki/ -> build MUST preserve it!
+    let user_note = kb_inc.join("wiki").join("user-manual-note.md");
+    fs::write(&user_note, "# My personal note\n").unwrap();
+
+    // Update ONLY Codex SQLite (still shorter: 2 msgs < JSONL's 4 msgs) while JSONL stays cached!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_codex_sqlite(
+        &codex_root,
+        "shared-1",
+        "Rust SQLite 更新标题",
+        "/repo/rust-fts",
+        &[
+            ("userMessage", "配置 rust sqlite fts5"),
+            ("agentMessage", "简短实时记录"),
+        ],
+    );
+    // Delete `doomed-1` source file!
+    fs::remove_file(&doomed_jsonl).unwrap();
+
+    let b2 = builder::run_build(&cfg_inc, &kb_inc, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+    assert_eq!(b2.sessions_deleted, 1, "deleted source must remove orphaned session");
+    assert_eq!(b2.sessions_total, 1);
+    assert!(user_note.exists(), "unmanaged wiki file must NOT be wiped");
+
+    // Verify doomed session is completely gone from FTS5 search!
+    let (doomed_hits, _, _) = recall::run_search(
+        &cfg_inc,
+        &kb_inc,
+        &SearchOptions {
+            query: "DOOMED_TOKEN_XYZ".to_string(),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(doomed_hits.is_empty(), "deleted session must not be recallable");
+
+    // Verify incremental build matches clean full build 100%!
+    let cfg_full = make_cfg(&kb_full);
+    builder::run_build(&cfg_full, &kb_full, &BuildOptions { force: true, quiet: true, ..Default::default() }).unwrap();
+
+    let db_inc = Database::open_readonly(&kb_inc).unwrap();
+    let db_full = Database::open_readonly(&kb_full).unwrap();
+    let s_inc = db_inc.get_session_by_id_or_prefix("shared-1").unwrap().unwrap();
+    let s_full = db_full.get_session_by_id_or_prefix("shared-1").unwrap().unwrap();
+
+    assert_eq!(s_inc.title, "Rust SQLite 更新标题");
+    assert_eq!(s_inc.title, s_full.title);
+    assert_eq!(s_inc.msgs, 4, "richer JSONL copy must NOT be overwritten by shorter SQLite copy");
+    assert_eq!(s_inc.msgs, s_full.msgs);
+    assert_eq!(s_inc.content_hash, s_full.content_hash);
+
+    // Rich JSONL body marker must still be searchable!
+    let (rich_hits, _, _) = recall::run_search(
+        &cfg_inc,
+        &kb_inc,
+        &SearchOptions {
+            query: "UNIQUE_JSONL_ONLY_MARKER".to_string(),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rich_hits.len(), 1);
+}
+
+#[test]
+fn cross_batch_global_redaction_and_cwd_redaction_audited_by_lint() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    // Batch 1: bare secret value + secret inside cwd
+    write_codex_jsonl(
+        &src.join("rollout-b1.jsonl"),
+        "b1",
+        "/Users/dev/password=CwdSecret88!",
+        1_765_000_000,
+        &[("之前用到裸值 CrossBatch99! 来登录", "结论：记录了 CrossBatch99! 的用途。")],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+
+    // Batch 2: introduces strong context `password=CrossBatch99!` in a NEW file
+    write_codex_jsonl(
+        &src.join("rollout-b2.jsonl"),
+        "b2",
+        "/Users/dev/app",
+        1_765_005_000,
+        &[("新服务配置 password=CrossBatch99!", "结论：已配置完成。")],
+    );
+    builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+
+    // Batch 1 in DB, FTS, and raw snapshot MUST now have CrossBatch99! AND CwdSecret88! scrubbed!
+    let db = Database::open_readonly(&kb).unwrap();
+    let b1 = db.get_session_by_id_or_prefix("b1").unwrap().unwrap();
+    assert!(!b1.cwd.contains("CwdSecret88!"), "cwd was not redacted: {}", b1.cwd);
+    assert!(!b1.prompts.join("\n").contains("CrossBatch99!"));
+    assert!(!b1.conclusions.iter().map(|c| c.text.as_str()).collect::<String>().contains("CrossBatch99!"));
+
+    let raw_text = fs::read_to_string(kb.join(&b1.raw_md_path)).unwrap();
+    assert!(!raw_text.contains("CrossBatch99!"));
+    assert!(!raw_text.contains("CwdSecret88!"));
+
+    // Searching for the secret in FTS5 must return 0 hits!
+    let (leak_hits, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "CrossBatch99".to_string(),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(leak_hits.is_empty(), "redacted secret still searchable in FTS5!");
+
+    // Comprehensive lint (files + DB + FTS) must pass with 0 leaks & 0 IO errors
+    let lint = builder::run_lint(&kb).unwrap();
+    assert!(lint.db_rows_checked >= 4);
+    assert_eq!(lint.leak_count, 0, "leaks: {:?}", lint.issues);
+    assert_eq!(lint.io_errors, 0);
+    assert_eq!(lint.structural_errors, 0);
+}
+
+#[test]
+fn filter_before_limit_121_rows_bm25_no_flattening_and_strict_since() {
+    let dir = TempDir::new().unwrap();
+    let codex_dir = dir.path().join("codex");
+    let claude_dir = dir.path().join("claude");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::create_dir_all(&claude_dir).unwrap();
+
+    // 125 short Codex sessions all matching "sqlite" (high BM25 density)
+    for i in 0..125 {
+        write_codex_jsonl(
+            &codex_dir.join(format!("rollout-o{i:03}.jsonl")),
+            &format!("o{i:03}"),
+            "/repo/other",
+            1_765_000_000 + (i as i64) * 60,
+            &[("sqlite", "sqlite ok")],
+        );
+    }
+
+    // 1 long Claude session matching "sqlite" (would rank #126 globally, AFTER a global LIMIT 120!)
+    let long_pad = "unrelated filler paragraph about architecture and metrics.\n".repeat(40);
+    fs::write(
+        claude_dir.join("target-claude.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","sessionId":"cl-target","cwd":"/repo/target","timestamp":"2026-12-09T10:00:00Z","message":{"role":"user","content":format!("{long_pad}sqlite optimization target")}}),
+            json!({"type":"assistant","sessionId":"cl-target","timestamp":"2026-12-09T10:01:00Z","message":{"role":"assistant","content":"Decision: Tuned sqlite WAL."}})
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: codex_dir.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "claude".to_string(),
+                root: claude_dir.to_string_lossy().to_string(),
+            },
+        ],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions { force: true, quiet: true, ..Default::default() }).unwrap();
+
+    // Filtered query MUST find the sole Claude hit even though 125 Codex docs outrank it globally!
+    let (hits, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "sqlite".to_string(),
+            agent: Some("claude".to_string()),
+            limit: 5,
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1, "filter-before-LIMIT must return the sole Claude match");
+    assert_eq!(hits[0].id, "cl-target");
+    assert_eq!(hits[0].tier, 3);
+    assert!(hits[0].bm25 > 0.0);
+
+    // Invalid `since` must error explicitly
+    let bad_since = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "sqlite".to_string(),
+            since: Some("yesterday-ish".to_string()),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    );
+    assert!(bad_since.is_err(), "invalid `since` must fail explicitly");
+}
+
+#[test]
+fn explicit_missing_config_fails_instead_of_silently_widening_scope() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("does-not-exist.json");
+    assert!(Config::load(Some(&missing)).is_err());
+    assert!(Config::load_with_mode(Some(&missing), true).is_ok());
+}
+
+#[test]
+fn mcp_real_subprocess_stdio_protocol_and_all_six_tools() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("config.json");
+    fs::create_dir_all(&src).unwrap();
+
+    for i in 0..12 {
+        let pad = "详细的 rust sqlite 鉴权与性能优化上下文记录与对比数据。\n".repeat(60);
+        write_codex_jsonl(
+            &src.join(format!("rollout-m{i:02}.jsonl")),
+            &format!("m{i:02}"),
+            "/workspace/engram-core",
+            1_765_000_000 + (i as i64) * 3600,
+            &[(
+                "优化 rust sqlite 鉴权 JWT 检索",
+                &format!("{pad}最终决定：采用 rust + sqlite WAL 提升检索速度。"),
+            )],
+        );
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        gate: GateConfig {
+            min_sessions: 5,
+            min_compression: 1.5,
+            min_payoff: 0.3,
+            overhead_tokens: 900,
+        },
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    let b = builder::run_build(&cfg, &kb, &BuildOptions { force: true, quiet: true, ..Default::default() }).unwrap();
+    assert_eq!(b.gate.status, "active");
+    assert!(matches!(check_gate(&kb, false), GateCheck::Allowed));
+    assert!(show_session(&kb, "m01", "conclusions", 300).unwrap().is_some());
+    assert!(read_topic_page(&kb, "rust", None, false, 1000).unwrap().is_some());
+
+    // Spawn real `engram` binary over stdio!
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let mut child = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "mcp",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn engram mcp");
+
+    let requests = [
+        "{not valid json".to_string(),
+        json!({"id": 99, "method": "ping"}).to_string(),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string(),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"no/such/method"}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"engram_search","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"engram_search","arguments":{"query":"rust","since":"bad"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"engram_status","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"engram_refresh","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"engram_search","arguments":{"query":"登录态","limit":3}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"engram_show","arguments":{"session_id":"m01","mode":"full","max_tokens":100}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"engram_read_topic","arguments":{"topic":"rust","max_tokens":300}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"engram_related","arguments":{"entity":"rust","limit":5}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"engram_show","arguments":{"session_id":"m01","max_tokens":0}}}).to_string(),
+    ];
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for r in &requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout_str = String::from_utf8(output.stdout).unwrap();
+    let resps: Vec<Value> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert_eq!(resps.len(), 14, "expected 14 JSON-RPC responses, got {}", resps.len());
+    assert_eq!(resps[0]["error"]["code"], -32700);
+    assert_eq!(resps[1]["error"]["code"], -32600);
+    assert_eq!(resps[2]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(resps[3]["error"]["code"], -32601);
+    assert_eq!(resps[4]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(resps[5]["error"]["code"], -32602);
+    assert_eq!(resps[6]["error"]["code"], -32602);
+
+    for r in &resps[7..13] {
+        assert_eq!(r["result"]["isError"], false, "tool failed: {r}");
+    }
+    assert_eq!(resps[13]["error"]["code"], -32602);
+    assert!(resps[7]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"stats\""));
+    assert!(resps[9]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("命中"));
+
+    let shown_txt = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        est_tokens(shown_txt) <= 100,
+        "MCP show max_tokens=100 must be strictly <= 100, got {} tokens",
+        est_tokens(shown_txt)
+    );
+
+    let topic_txt = resps[11]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        est_tokens(topic_txt) <= 300,
+        "MCP read_topic must be strictly <= 300, got {}",
+        est_tokens(topic_txt)
+    );
+
+    assert!(resps[12]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("sqlite"));
+}
+
+#[test]
+fn same_name_unmanaged_wiki_file_is_never_overwritten() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(kb.join("wiki")).unwrap();
+
+    // User already wrote a hand-maintained `wiki/rust.md`!
+    let hand_file = kb.join("wiki").join("rust.md");
+    fs::write(&hand_file, "# Hand-written Rust Notes\nDO NOT OVERWRITE\n").unwrap();
+
+    for i in 0..4 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-r{i}.jsonl")),
+            &format!("r{i}"),
+            "/repo/rust",
+            1_765_000_000 + (i as i64) * 100,
+            &[("优化 rust 编译速度", "结论：使用 lto=thin。")],
+        );
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions { force: true, quiet: true, ..Default::default() }).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&hand_file).unwrap(),
+        "# Hand-written Rust Notes\nDO NOT OVERWRITE\n",
+        "generated topic page overwrote user's unmanaged wiki/rust.md!"
+    );
+    assert!(
+        kb.join("wiki").join("rust-2.md").exists(),
+        "expected generated topic to spill to wiki/rust-2.md"
+    );
+}
+
+#[test]
+fn jsonl_escaped_quote_cross_batch_secret_and_source_records_lint() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    // Batch 1: bare value `EscSecret77!`
+    write_codex_jsonl(
+        &src.join("rollout-e1.jsonl"),
+        "e1",
+        "/repo/app",
+        1_765_000_000,
+        &[("记录裸值 EscSecret77! 备用", "结论：已完成记录。")],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+
+    // Batch 2: quoted assignment inside JSONL (`password="EscSecret77!"` -> serialized as `password=\"EscSecret77!\"`)
+    write_codex_jsonl(
+        &src.join("rollout-e2.jsonl"),
+        "e2",
+        "/repo/app",
+        1_765_001_000,
+        &[("env config: password=\"EscSecret77!\"", "结论：环境已配置。")],
+    );
+    builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+
+    // Verify Batch 1 is scrubbed across sessions, source_records, FTS, and raw!
+    let db = Database::open_readonly(&kb).unwrap();
+    let e1 = db.get_session_by_id_or_prefix("e1").unwrap().unwrap();
+    assert!(!e1.prompts.join("\n").contains("EscSecret77!"));
+    let srs = db.load_all_source_records().unwrap();
+    for sr in &srs {
+        assert!(!sr.prompts.join("\n").contains("EscSecret77!"));
+        assert!(!sr.asst.join("\n").contains("EscSecret77!"));
+    }
+    let lint = builder::run_lint(&kb).unwrap();
+    assert_eq!(lint.leak_count, 0, "leaks: {:?}", lint.issues);
+    assert!(lint.db_rows_checked >= 5, "lint must cover sessions + source_records + topic_pages (got {})", lint.db_rows_checked);
+}
+
+#[test]
+fn crash_recovery_reconciles_sessions_and_staging_force_preserves_live_db_on_error() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    write_codex_jsonl(
+        &src.join("rollout-c1.jsonl"),
+        "c1",
+        "/repo/app",
+        1_765_000_000,
+        &[("rust sqlite recovery test", "结论：正常运行。")],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+
+    // Simulate a mid-build crash: `build_in_progress = 1` AND `sessions` row missing while `file_cache` still matches!
+    {
+        let mut db = Database::open(&kb).unwrap();
+        db.delete_sessions_by_canonical(&["codex:c1".to_string()]).unwrap();
+        db.set_meta("build_in_progress", "1").unwrap();
+    }
+
+    // Normal incremental re-run MUST detect `build_in_progress == 1` and reconcile `c1` back from `source_records`!
+    let repaired = builder::run_build(&cfg, &kb, &BuildOptions { force: false, quiet: true, ..Default::default() }).unwrap();
+    assert_eq!(repaired.sessions_total, 1, "crash recovery must restore missing session");
+
+    // Now test `--force` staging safety: add a corrupt JSON file under a gemini source so parse fails
+    let bad_dir = dir.path().join("bad_gemini").join("proj").join("chats");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("broken.json"), "{broken json!!!").unwrap();
+    let bad_cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: src.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "gemini".to_string(),
+                root: dir.path().join("bad_gemini").to_string_lossy().to_string(),
+            },
+        ],
+        sources_only: true,
+        ..Config::default()
+    };
+    let force_res = builder::run_build(&bad_cfg, &kb, &BuildOptions { force: true, quiet: true, ..Default::default() });
+    assert!(force_res.is_err(), "--force must abort when a source fails to parse");
+
+    // Live DB MUST remain completely intact and readable!
+    let live_db = Database::open_readonly(&kb).unwrap();
+    assert!(live_db.get_session_by_id_or_prefix("c1").unwrap().is_some());
+}
+
+#[test]
+fn strict_token_budget_on_single_giant_chinese_line_and_mcp_batch_array() {
+    let giant_cn = "这是一个超长的没有换行的中文单行测试段落用于验证严格预算裁剪。".repeat(200);
+    let trimmed = recall::enforce_token_budget(&giant_cn, 100);
+    assert!(
+        est_tokens(&trimmed) <= 100,
+        "single giant Chinese line exceeded strict 100 token budget: {}",
+        est_tokens(&trimmed)
+    );
+
+    // MCP 2025-03-26 JSON-RPC batch array + uninitialized rejection + invalid id rejection
+    let dir = TempDir::new().unwrap();
+    let cfg = Config::default();
+    let mut init = false;
+    // Before initialize: tools/list must fail with -32600, ping must succeed
+    let pre = engram::mcp::process_json_line(
+        &cfg,
+        dir.path(),
+        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"tools/list"},{"jsonrpc":"2.0","id":{},"method":"ping"}]"#,
+        &mut init,
+    )
+    .unwrap();
+    let arr = pre.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert!(arr[0]["result"].is_object());
+    assert_eq!(arr[1]["error"]["code"], -32600);
+    assert_eq!(arr[2]["error"]["code"], -32600);
+}
+
+#[test]
+fn unmounted_source_root_and_mass_prune_circuit_breaker_preserve_archive() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("external_drive");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    for i in 0..12 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-u{i:02}.jsonl")),
+            &format!("u{i:02}"),
+            "/repo/drive",
+            1_765_000_000 + (i as i64) * 60,
+            &[(format!("任务 u{i:02} rust wal").as_str(), "结论：正常运行。")],
+        );
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.sessions_total, 12);
+
+    // 1. Simulate external drive unmounted: entire source root disappears!
+    let backup = dir.path().join("external_drive_moved");
+    fs::rename(&src, &backup).unwrap();
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.sessions_deleted, 0, "unmounted source root must NOT delete cached sessions!");
+    assert_eq!(b2.sessions_total, 12);
+
+    // 2. Remount drive, then delete 6 of 12 files (50% > 30%) -> circuit breaker must preserve them!
+    fs::rename(&backup, &src).unwrap();
+    for i in 0..6 {
+        fs::remove_file(src.join(format!("rollout-u{i:02}.jsonl"))).unwrap();
+    }
+    let b3 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b3.sessions_deleted, 0, "mass prune circuit breaker must trip at >30%");
+    assert_eq!(b3.sessions_total, 12);
+
+    // 3. Explicit allow_prune=true proceeds cleanly!
+    let b4 = builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: false,
+            quiet: true,
+            allow_prune: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(b4.sessions_deleted, 6);
+    assert_eq!(b4.sessions_total, 6);
+}
+
+#[test]
+fn redaction_v3_catches_weak_passwords_redis_basic_quoted_and_preserves_code() {
+    let sample = "\u{feff}---\r\ntitle: \"Check MyFmSecret99!\"\r\nstatus: active\r\n---\r\n\
+password: root\n\
+MYSQL_PWD=test\n\
+redis://:RedisPass99!@localhost:6379/0\n\
+Authorization: Basic dXNlcjpwYXNzMTIz\n\
+password: \"correct horse battery staple\"\n\
+GitLab: glpat-1234567890abcdefghij\n\
+Webhook: whsec_1234567890abcdefghij\n\
+password: |\n  YamlBlockSecret99!\n\
+验证码 123456，订单号 123456 保持不变\n\
+password: Optional[str]\n\
+client_secret: Option<String>\n\
+password VARCHAR(64) NOT NULL\n\
+token = tokenizer.encode(text)\n\
+{\"pageToken\": \"CAUQAA\"}\n\
+File refs: user/README.md and root/app-1.py and bearer responsibilities and sk-2024-final\n\
+secret_key=MyFmSecret99!\n";
+
+    let mut r1 = Redactor::new();
+    r1.collect(sample);
+    r1.finalize();
+    // Test merge_from AFTER finalize() still applies newly merged secrets!
+    let mut r2 = Redactor::new();
+    r2.collect("api_key=LateMergedSecret88!");
+    r1.merge_from(&r2);
+
+    // Debug output MUST NEVER leak plaintext secrets!
+    let dbg = format!("{r1:?}");
+    assert!(!dbg.contains("MyFmSecret99!"));
+    assert!(!dbg.contains("LateMergedSecret88!"));
+
+    let cleaned = r1.redact_page(&format!("{sample}Late bare: LateMergedSecret88!\n"));
+    for leaked in [
+        "MyFmSecret99!",
+        "LateMergedSecret88!",
+        "RedisPass99!",
+        "dXNlcjpwYXNzMTIz",
+        "correct horse battery staple",
+        "glpat-1234567890abcdefghij",
+        "whsec_1234567890abcdefghij",
+        "YamlBlockSecret99!",
+    ] {
+        assert!(!cleaned.contains(leaked), "secret leaked: {leaked}\n{cleaned}");
+    }
+    assert!(cleaned.contains("password: ***"));
+    assert!(cleaned.contains("MYSQL_PWD=***"));
+    assert!(cleaned.contains("验证码 ***"));
+    // Short OTP `123456` must NOT poison unrelated `订单号 123456`!
+    assert!(cleaned.contains("订单号 123456"));
+    // Code types, DDL, function calls, file paths, and pagination keys must stay intact!
+    assert!(cleaned.contains("password: Optional[str]"));
+    assert!(cleaned.contains("client_secret: Option<String>"));
+    assert!(cleaned.contains("password VARCHAR(64)"));
+    assert!(cleaned.contains("token = tokenizer.encode(text)"));
+    assert!(cleaned.contains("\"pageToken\": \"CAUQAA\""));
+    assert!(cleaned.contains("user/README.md"));
+    assert!(cleaned.contains("root/app-1.py"));
+    assert!(cleaned.contains("bearer responsibilities"));
+    assert!(cleaned.contains("sk-2024-final"));
+    assert!(r1.scan_with_collected(&cleaned).is_empty());
+}
+
+#[test]
+fn tokenizer_extract_recall_v3_numbers_negation_exact_tag_cwd_and_zero_budget() {
+    let tok = Tokenizer::new(&[], &[]);
+    // Technical English & standalone ports/hex codes must be indexed and queryable!
+    let fts = tok.tokenize_for_fts("Rust Result Option debug 端口 8080 返回 404 错误 0x80070005");
+    for expected in ["result", "option", "debug", "8080", "404", "0x80070005"] {
+        assert!(fts.contains(expected), "missing `{expected}` in FTS tokens: {fts}");
+    }
+    // CN topic nouns with 地/过/得 must survive!
+    assert!(tok.is_valid_cn_topic("地址"));
+    assert!(tok.is_valid_cn_topic("本地"));
+    assert!(tok.is_valid_cn_topic("过滤"));
+    assert!(tok.is_valid_cn_topic("值得"));
+
+    // Negation conclusions & prose `go to` / `make sure` must be rejected; `2024年` preserved!
+    let asst = vec![
+        "这个问题尚未解决，目前还在定位中。\n\
+         我们不能采用这个临时方案。\n\
+         All regression tests passed cleanly after refactor.\n\
+         2024年最终决定改用 SQLite WAL 模式。\n\
+         go to the settings page and make sure everything looks fine.\n\
+         python is a very popular language.\n\
+         go test ./...\n\
+         $ cargo build --release"
+            .to_string(),
+    ];
+    let concls = extract_conclusions(&asst, 10);
+    assert!(!concls.iter().any(|c| c.text.contains("尚未解决")));
+    assert!(!concls.iter().any(|c| c.text.contains("不能采用")));
+    assert!(!concls.iter().any(|c| c.text.contains("regression tests passed")));
+    assert!(concls.iter().any(|c| c.text.starts_with("2024年")));
+
+    let arts = extract_artifacts(&[], &asst, 10);
+    assert!(!arts.iter().any(|a| a.value.contains("go to the settings")));
+    assert!(!arts.iter().any(|a| a.value.contains("make sure")));
+    assert!(!arts.iter().any(|a| a.value.contains("python is")));
+    assert!(arts.iter().any(|a| a.kind == "cmd" && a.value == "go test ./..."));
+    assert!(arts.iter().any(|a| a.kind == "cmd" && a.value == "cargo build --release"));
+
+    // Zero & tiny token budgets MUST strictly obey est_tokens <= max_tokens!
+    assert_eq!(recall::enforce_token_budget("hello world", 0), "");
+    for b in 1..=15 {
+        let out = recall::enforce_token_budget("这是一段非常长的测试文本用于验证极小预算边界。", b);
+        assert!(est_tokens(&out) <= b, "budget {b} exceeded: {}", est_tokens(&out));
+    }
+
+    // Exact tag (`go` != `golang`) and bounded cwd (`proj` != `project-b`)
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..3 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-g{i}.jsonl")),
+            &format!("g{i}"),
+            "/workspace/project-b",
+            1_765_000_000 + (i as i64) * 100,
+            &[("golang runtime tuning", "结论：优化 golang GC。")],
+        );
+    }
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    let (tag_hits, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "golang".to_string(),
+            tag: Some("go".to_string()),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(tag_hits.is_empty(), "--tag go must NOT match golang!");
+
+    let (cwd_hits, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "golang".to_string(),
+            cwd: Some("proj".to_string()),
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(cwd_hits.is_empty(), "--cwd proj must NOT match /workspace/project-b!");
+}
+
+#[test]
+fn adapters_v3_lossy_utf8_gemini_parts_workbuddy_opencode_and_aider_separator() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Lossy UTF-8 in JSONL: 1 bad byte on line 2 must NOT discard valid lines!
+    let bad_utf8_jsonl = dir.path().join("rollout-utf8.jsonl");
+    let mut raw_bytes = Vec::new();
+    raw_bytes.extend_from_slice(
+        format!("{}\n", json!({"type":"session_meta","timestamp":1765000000,"payload":{"session_id":"u8-1","cwd":"/tmp"}})).as_bytes(),
+    );
+    raw_bytes.extend_from_slice(b"{\"corrupt\": \"\xFF\xFE\"}\n");
+    raw_bytes.extend_from_slice(
+        format!("{}\n", json!({"type":"response_item","timestamp":1765000002,"payload":{"type":"message","role":"user","content":"Survive bad UTF-8"}})).as_bytes(),
+    );
+    fs::write(&bad_utf8_jsonl, raw_bytes).unwrap();
+    let u8_res = adapters::iter_sessions_checked(&bad_utf8_jsonl, Some("codex")).unwrap();
+    assert_eq!(u8_res.len(), 1);
+    assert_eq!(u8_res[0].prompts, vec!["Survive bad UTF-8"]);
+
+    // 2. Gemini content.parts with thought block skipped
+    let gem = dir.path().join("gemini_chat.json");
+    fs::write(
+        &gem,
+        json!({
+            "sessionId": "gem-parts-1",
+            "messages": [
+                {"role": "user", "content": {"parts": [{"text": "Explain WAL"}]}},
+                {"role": "model", "content": {"parts": [{"thought": true, "text": "internal secret chain"}, {"text": "WAL appends frames."}]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gs = adapters::iter_sessions_checked(&gem, Some("gemini")).unwrap();
+    assert_eq!(gs.len(), 1);
+    assert_eq!(gs[0].prompts, vec!["Explain WAL"]);
+    assert_eq!(gs[0].asst, vec!["WAL appends frames."]);
+
+    // 3. WorkBuddy / CodeBuddy Claude-Code-like schema
+    let wb = dir.path().join("wb-session.jsonl");
+    fs::write(
+        &wb,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"ai-title","aiTitle":"CodeBuddy Review","session_id":"wb-1"}),
+            json!({"type":"user","session_id":"wb-1","message":{"role":"user","content":"Audit db.rs"}}),
+            json!({"type":"assistant","session_id":"wb-1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"All good."}]}})
+        ),
+    )
+    .unwrap();
+    let wbs = adapters::iter_sessions_checked(&wb, Some("workbuddy")).unwrap();
+    assert_eq!(wbs.len(), 1);
+    assert_eq!(wbs[0].title, "CodeBuddy Review");
+    assert_eq!(wbs[0].asst, vec!["All good."]);
+
+    // 4. OpenCode nested `<sid>/info/` + `<sid>/message/`
+    let oc_msg_root = dir.path().join("opencode").join("storage").join("message");
+    let oc_sid = oc_msg_root.join("oc-sess-1");
+    fs::create_dir_all(oc_sid.join("info")).unwrap();
+    fs::create_dir_all(oc_sid.join("message")).unwrap();
+    fs::write(oc_sid.join("info").join("meta.json"), json!({"title":"OpenCode Nested"}).to_string()).unwrap();
+    fs::write(
+        oc_sid.join("message").join("01.json"),
+        json!({"role":"user","content":"Nested OpenCode prompt"}).to_string(),
+    )
+    .unwrap();
+    let ocs = adapters::iter_sessions_checked(&oc_msg_root, Some("opencode")).unwrap();
+    assert_eq!(ocs.len(), 1);
+    assert_eq!(ocs[0].title, "OpenCode Nested");
+
+    // 5. aider `#### ####` separator + parsed start timestamp
+    let aider_p = dir.path().join(".aider.chat.history.md");
+    fs::write(
+        &aider_p,
+        "# aider chat started at 2026-12-01 10:20:30\n#### ####\nRefactor tokenizer\nDone refactoring.\n",
+    )
+    .unwrap();
+    let aids = adapters::iter_sessions_checked(&aider_p, Some("aider")).unwrap();
+    assert_eq!(aids.len(), 1);
+    assert_eq!(aids[0].prompts, vec!["Refactor tokenizer"]);
+    assert_eq!(aids[0].asst, vec!["Done refactoring."]);
+    assert!(aids[0].start > 1_790_000_000.0);
+}
+
+#[test]
+fn db_refuses_silent_schema_stamp_windows_reserved_slugs_and_cli_exit_codes() {
+    // 1. Windows reserved names safely prefixed
+    assert_eq!(builder::slugify("CON"), "t-CON");
+    assert_eq!(builder::slugify("nul"), "t-nul");
+    assert_eq!(builder::slugify("aux"), "t-aux");
+
+    // 2. Database::open_at_path refuses to stamp schema_version onto outdated DB!
+    let dir = TempDir::new().unwrap();
+    let old_db = dir.path().join("old.db");
+    {
+        let con = Connection::open(&old_db).unwrap();
+        con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
+            .unwrap();
+        con.execute("INSERT INTO meta VALUES ('schema_version', '5.0.0')", [])
+            .unwrap();
+    }
+    assert!(Database::open_at_path(&old_db).is_err());
+
+    // 3. CLI exit codes: dormant search (3 + JSON), missing show (4), clean lint (0), leaked lint (5), self-contained bench (0)
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("cfg.json");
+    fs::create_dir_all(&src).unwrap();
+    write_codex_jsonl(
+        &src.join("rollout-cli1.jsonl"),
+        "cli1",
+        "/repo/cli",
+        1_765_000_000,
+        &[("CLI test rust", "结论：测试 CLI 退出码。")],
+    );
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+
+    // Dormant search --json -> exit 3 AND valid JSON stdout!
+    let dormant = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "search", "rust", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dormant.status.code(), Some(3));
+    let dj: Value = serde_json::from_slice(&dormant.stdout).unwrap();
+    assert_eq!(dj["status"], "dormant");
+
+    // Missing session -> exit 4
+    let miss = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "show", "nonexistent", "--force-gate"])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(4));
+
+    // Clean lint -> exit 0
+    let lint_ok = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_ok.status.code(), Some(0));
+
+    // Plant a leak in a raw file -> exit 5 (does NOT collide with clap exit code 2!)
+    fs::write(
+        kb.join("raw").join("leaked.md"),
+        "API_KEY=sk-proj-leaktest1234567890abcdef\n",
+    )
+    .unwrap();
+    let lint_leak = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_leak.status.code(), Some(5));
+
+    // Self-contained bench works even with a nonexistent --config!
+    let bench_out = Command::new(bin)
+        .args(["--config", "/nonexistent/bench-ignored.json", "bench", "--sessions", "20"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bench_out.status.code(),
+        Some(0),
+        "bench stderr: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+}
+
+#[test]
+fn mcp_v3_invalid_utf8_unknown_params_batch_refresh_throttle_and_version_negotiation() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("cfg.json");
+    fs::create_dir_all(&src).unwrap();
+    write_codex_jsonl(
+        &src.join("rollout-m1.jsonl"),
+        "m1",
+        "/repo/mcp",
+        1_765_000_000,
+        &[("rust mcp test", "结论：MCP 正常。")],
+    );
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let mut child = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        // 1. Invalid UTF-8 line -> -32700 and server stays alive!
+        stdin.write_all(b"\xFF\xFEinvalid\n").unwrap();
+        // 2. Unsupported protocolVersion -> negotiates to latest supported ("2025-03-26")
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}})
+        )
+        .unwrap();
+        // 3. All-notification batch -> produces ZERO output lines!
+        writeln!(
+            stdin,
+            "{}",
+            json!([{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled"}])
+        )
+        .unwrap();
+        // 4. Unknown parameter in tool call -> -32602
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"engram_search","arguments":{"query":"rust","lmit":5}}})
+        )
+        .unwrap();
+        // 5. Batch with 2 engram_refresh calls -> 2nd is rate-limited (`isError: true`)
+        writeln!(
+            stdin,
+            "{}",
+            json!([
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engram_refresh","arguments":{}}},
+                {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"engram_refresh","arguments":{}}}
+            ])
+        )
+        .unwrap();
+        // 6. Dormant gate blocks engram_related
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"engram_related","arguments":{"entity":"rust"}}})
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert_eq!(resps.len(), 5);
+    assert_eq!(resps[0]["error"]["code"], -32700);
+    assert_eq!(resps[1]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(resps[1]["result"]["serverInfo"]["name"], "engram");
+    assert_eq!(resps[2]["error"]["code"], -32602);
+    let batch = resps[3].as_array().unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["result"]["isError"], false);
+    assert_eq!(batch[1]["result"]["isError"], true);
+    assert!(resps[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[dormant]"));
+}
+
+#[test]
+fn workbuddy_db_catalog_enrichment_dependency_sig_and_install_command() {
+    let dir = TempDir::new().unwrap();
+    let fake_home = dir.path().join("home");
+    let wb_dir = fake_home.join(".workbuddy");
+    let proj_dir = wb_dir.join("projects").join("Users-dev-MyApp");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let sid = "84460332-ab83-45ef-b9f1-a0363354ae03";
+    let wb_db = wb_dir.join("workbuddy.db");
+    {
+        let con = Connection::open(&wb_db).unwrap();
+        con.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, custom_title TEXT, deleted_at INTEGER)",
+            [],
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO sessions (id, cwd, title, custom_title, deleted_at) VALUES (?1, ?2, ?3, ?4, NULL)",
+            rusqlite::params![sid, "/Users/dev/MyApp", "WorkBuddy 原始标题", ""],
+        )
+        .unwrap();
+    }
+
+    // Write realistic WorkBuddy Desktop JSONL with `input_text`, `output_text`, `image_blob_ref`, `reasoning`, `function_call`
+    let jsonl = proj_dir.join(format!("{sid}.jsonl"));
+    fs::write(
+        &jsonl,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({"type":"session-meta","sessionId":sid,"timestamp":1765000000000i64,"meta":{"cwd":"/Users/dev/MyApp"}}),
+            json!({"type":"message","role":"user","sessionId":sid,"timestamp":1765000001000i64,"content":[{"type":"input_text","text":"优化 WorkBuddy 的 SQLite WAL 性能"},{"type":"image_blob_ref","blob_id":"img1","original_filename":"a.png"}]}),
+            json!({"type":"reasoning","sessionId":sid,"content":[{"type":"text","text":"internal chain"}]}),
+            json!({"type":"function_call","sessionId":sid,"name":"Read","arguments":"{}"}),
+            json!({"type":"message","role":"assistant","sessionId":sid,"timestamp":1765000005000i64,"content":[{"type":"output_text","text":"最终决定：开启 WAL 并增加 busy_timeout。"}]})
+        ),
+    )
+    .unwrap();
+    // Companion rollback file must be ignored by discovery
+    fs::write(proj_dir.join(format!("{sid}.file-rollback.ndjson")), "{}\n").unwrap();
+
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("cfg.json");
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "workbuddy".to_string(),
+            root: wb_dir.join("projects").to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.files_total, 1, "must discover only .jsonl and ignore .file-rollback.ndjson");
+    assert_eq!(b1.sessions_total, 1);
+    {
+        let db = Database::open_readonly(&kb).unwrap();
+        let s = db.get_session_by_id_or_prefix(sid).unwrap().unwrap();
+        assert_eq!(s.title, "WorkBuddy 原始标题");
+        assert_eq!(s.cwd, "/Users/dev/MyApp");
+        assert_eq!(s.prompts, vec!["优化 WorkBuddy 的 SQLite WAL 性能"]);
+    }
+
+    // Rename session in workbuddy.db via `custom_title` -> dependency_signature MUST change & incremental build updates title!
+    let sig_before = adapters::dependency_signature(&jsonl, "workbuddy");
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    {
+        let con = Connection::open(&wb_db).unwrap();
+        con.execute(
+            "UPDATE sessions SET custom_title = '用户自定义重命名标题' WHERE id = ?1",
+            rusqlite::params![sid],
+        )
+        .unwrap();
+    }
+    let sig_after = adapters::dependency_signature(&jsonl, "workbuddy");
+    assert_ne!(sig_before, sig_after, "workbuddy.db update must invalidate dependency_signature");
+
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.files_parsed, 1);
+    {
+        let db = Database::open_readonly(&kb).unwrap();
+        let s = db.get_session_by_id_or_prefix(sid).unwrap().unwrap();
+        assert_eq!(s.title, "用户自定义重命名标题");
+    }
+
+    // Test `engram install workbuddy` with existing mcp.json preservation + dry-run!
+    let mcp_json_path = wb_dir.join("mcp.json");
+    fs::write(
+        &mcp_json_path,
+        json!({
+            "mcpServers": {
+                "existing-tool": { "command": "/usr/bin/echo", "args": ["hi"] }
+            },
+            "customTopKey": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+    // 1. Dry-run must NOT write Skill dir or modify mcp.json
+    let dry = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "install",
+            "workbuddy",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--no-build",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "dry-run stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!wb_dir.join("skills").join("engram").exists());
+
+    // 2. Real install merges mcp.json safely and installs embedded Skill + references
+    let inst = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "install",
+            "workbuddy",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--no-build",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success(), "install stderr: {}", String::from_utf8_lossy(&inst.stderr));
+    assert!(wb_dir.join("skills").join("engram").join("SKILL.md").is_file());
+    assert!(wb_dir.join("skills").join("engram").join("references").join("clients.md").is_file());
+    assert!(wb_dir.join("skills").join("engram").join("references").join("commands.md").is_file());
+    assert!(wb_dir.join("mcp.json.bak").is_file(), "must create mcp.json.bak backup");
+
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&mcp_json_path).unwrap()).unwrap();
+    assert_eq!(merged["customTopKey"], true, "must preserve existing top-level keys");
+    assert_eq!(
+        merged["mcpServers"]["existing-tool"]["command"], "/usr/bin/echo",
+        "must preserve existing MCP servers"
+    );
+    assert!(merged["mcpServers"]["engram"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "mcp"));
+}
