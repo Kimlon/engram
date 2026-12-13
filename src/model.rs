@@ -76,6 +76,7 @@ pub struct TopicPageMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateState {
+    #[serde(deserialize_with = "deserialize_gate_status")]
     pub status: String,
     pub checked_at: String,
     pub sessions: usize,
@@ -91,6 +92,14 @@ pub struct GateState {
     pub overhead_tokens: usize,
     pub thresholds: GateConfig,
     pub reason: String,
+}
+
+fn deserialize_gate_status<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let status = String::deserialize(de)?;
+    match status.as_str() {
+        "active" | "dormant" => Ok(status),
+        _ => Err(serde::de::Error::custom("expected active or dormant")),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

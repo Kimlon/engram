@@ -383,6 +383,9 @@ impl Database {
         if kb_root.join("_system").join("build.intent").exists() {
             bail!("archive has an interrupted build (build.intent present); run `engram build` to repair before reading");
         }
+        if self.get_meta("schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
+            bail!("archive schema differs from this version; run `engram build` to migrate before reading");
+        }
         if self.get_meta("build_in_progress")?.as_deref() == Some("1") {
             bail!("archive has an interrupted build (build_in_progress=1); run `engram build` to repair before reading");
         }

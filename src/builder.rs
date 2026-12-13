@@ -265,6 +265,26 @@ impl Drop for StagingDirGuard {
     }
 }
 
+/// Check each component without following links. A missing directory can be created at promotion.
+fn check_promotion_target(kb_root: &Path, rel: &str) -> Result<()> {
+    let mut path = kb_root.to_path_buf();
+    let mut parts = Path::new(rel).components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            bail!("invalid staging destination: {rel}");
+        };
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if parts.peek().is_some() && m.is_dir() => {}
+            Ok(m) if parts.peek().is_none() && m.is_file() => {}
+            Ok(_) => bail!("unexpected staging destination type: {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
 /// Reject any manifest path that attempts traversal (`..`), absolute paths, or escapes `raw/` / `wiki/`.
 fn is_safe_manifest_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
@@ -289,7 +309,10 @@ fn is_safe_manifest_rel_path(rel: &str) -> bool {
 fn load_manifest(kb_root: &Path) -> (ManagedManifest, bool) {
     let p = kb_root.join("_system").join("manifest.json");
     if !p.exists() {
-        return (ManagedManifest::default(), false);
+        return (
+            ManagedManifest::default(),
+            kb_root.join("_system/engram.db").is_file(),
+        );
     }
     match fs::read_to_string(&p) {
         Ok(s) => match serde_json::from_str::<ManagedManifest>(&s) {
@@ -863,7 +886,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     }
 
     let config_changed = prev_pipeline_fp != pipeline_fp;
-    let existing_sessions_count = db.count_sessions().unwrap_or(0);
+    let tokenizer_fp = cfg.tokenizer_fingerprint();
+    let index_changed = db.get_meta("tokenizer_fingerprint")?.as_deref() != Some(&tokenizer_fp);
+    let existing_sessions_count = db.count_sessions()?;
     let missing_managed_wiki = !use_staging
         && prev_manifest
             .wiki_files
@@ -877,7 +902,10 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     let missing_index = !use_staging
         && (existing_sessions_count > 0 || !prev_manifest.wiki_files.is_empty())
         && !kb_root.join("index.md").exists();
-    let needs_view_repair = missing_managed_wiki || missing_index || existing_gate.is_none();
+    let needs_view_repair = missing_managed_wiki
+        || missing_index
+        || !kb_root.join("_system/graph.json").is_file()
+        || existing_gate.is_none();
     let needs_repair = prev_in_progress
         || prev_intent_leftover
         || manifest_corrupt
@@ -890,6 +918,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && dirty_files.is_empty()
         && removed_paths.is_empty()
         && !config_changed
+        && !index_changed
         && !redact_rules_changed
         && !needs_repair
     {
@@ -925,18 +954,18 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     // Defer Jieba initialization until after the zero-change fast path returns!
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
 
-    // Targeted view repair when DB & raw/ are intact and only wiki/, index.md, or gate.json are missing.
+    // View settings and query synonyms do not change the archived sessions or their FTS tokens.
     if !use_staging
         && dirty_files.is_empty()
         && removed_paths.is_empty()
-        && !config_changed
+        && !index_changed
         && !redact_rules_changed
         && !prev_in_progress
         && !prev_intent_leftover
         && !manifest_corrupt
         && prev_manifest.pending_cleanup.is_empty()
         && !missing_managed_raw
-        && needs_view_repair
+        && (needs_view_repair || config_changed)
     {
         let all_sessions = db.load_all_sessions()?;
         let empty_redactor = Redactor::new();
@@ -963,6 +992,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 pending_cleanup: prev_manifest.pending_cleanup.clone(),
             },
         )?;
+        db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
         db.set_meta("build_in_progress", "0")?;
         let _ = fs::remove_file(&intent_path);
         let summary = BuildSummary {
@@ -1134,17 +1164,6 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     let mut dirty_db_updates: Vec<DirtyFileUpdate> = Vec::new();
     let mut affected_canonicals: HashSet<String> = HashSet::new();
 
-    for rp in &removed_paths {
-        if let Some(c) = file_cache.get(rp) {
-            for cid in &c.session_ids {
-                affected_canonicals.insert(cid.clone());
-            }
-            for cid in &c.excluded_ids {
-                affected_canonicals.insert(cid.clone());
-            }
-        }
-    }
-
     for (path_str, agent, dep_sig, res) in parsed_results {
         let pver = adapters::parser_version(&agent);
         match res {
@@ -1177,11 +1196,6 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             }
             Ok(ParseOutcome::Excluded(ex_ids)) => {
                 files_parsed += 1;
-                if let Some(prev) = file_cache.get(&path_str) {
-                    for cid in &prev.session_ids {
-                        affected_canonicals.insert(cid.clone());
-                    }
-                }
                 for cid in &ex_ids {
                     affected_canonicals.insert(cid.clone());
                 }
@@ -1196,11 +1210,6 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             }
             Ok(ParseOutcome::Sessions(batch)) => {
                 files_parsed += 1;
-                if let Some(prev) = file_cache.get(&path_str) {
-                    for cid in &prev.session_ids {
-                        affected_canonicals.insert(cid.clone());
-                    }
-                }
                 let mut rows = Vec::with_capacity(batch.len());
                 for raw in batch {
                     let canonical_id = format!("{}:{}", raw.agent, raw.id);
@@ -1259,7 +1268,17 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         );
     }
 
-    if redact_changed || use_staging || config_changed || redact_rules_changed || needs_repair {
+    // Both deletion and replacement invalidate previous winners and exclusions.
+    // Only accepted updates participate, so a failed parse retains the cached state.
+    for path in removed_paths
+        .iter()
+        .chain(dirty_db_updates.iter().map(|u| &u.path))
+    {
+        if let Some(prev) = file_cache.get(path) {
+            affected_canonicals.extend(prev.session_ids.iter().chain(&prev.excluded_ids).cloned());
+        }
+    }
+    if redact_changed || use_staging || index_changed || redact_rules_changed || needs_repair {
         for cid in db.load_all_canonical_ids_in_sources()? {
             affected_canonicals.insert(cid);
         }
@@ -1542,6 +1561,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     }
 
     db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
+    db.set_meta("tokenizer_fingerprint", &tokenizer_fp)?;
     db.set_meta("redact_fingerprint", &redact_fp)?;
     db.set_meta("redact_rules_version", REDACT_RULES_VERSION)?;
     db.set_meta("build_in_progress", "0")?;
@@ -1562,21 +1582,64 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         )?;
         db.checkpoint_and_close()?;
 
-        // Promotion phase: mark `build.intent` ONLY when switching the verified staging generation live!
-        atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
+        // Check the entire generation before replacing any live file, including the DB.
+        let managed = retained_raw_files.iter().chain(&new_wiki_files);
+        if managed.clone().any(|rel| !is_safe_manifest_rel_path(rel)) {
+            bail!("invalid managed path in staged archive");
+        }
+        let staged_files = managed.map(String::as_str).chain([
+            "_system/engram.db",
+            "index.md",
+            "_system/graph.json",
+            "_system/gate.json",
+            "_system/manifest.json",
+        ]);
+        for rel in staged_files.clone() {
+            if !fs::symlink_metadata(staging_dir.join(rel))?.is_file() {
+                bail!("expected a regular staged file: {rel}");
+            }
+            check_promotion_target(kb_root, rel)?;
+        }
+        for rel in [
+            "_system/build.intent",
+            "_system/last_build.json",
+            "_system/engram.db-wal",
+            "_system/engram.db-shm",
+            "_system/engram.db-journal",
+        ] {
+            check_promotion_target(kb_root, rel)?;
+        }
 
         if live_db_path.exists() {
-            let bak_path = kb_root.join("_system").join("engram.db.bak");
-            if fs::copy(&live_db_path, &bak_path).is_ok() {
-                let scrubbed_bak =
-                    Database::scrub_legacy_secret_cache_at_path(&bak_path).unwrap_or(false);
-                if live_had_legacy_secret_cache || scrubbed_bak {
-                    warnings.push(
-                        "legacy plaintext file_secret_cache was scrubbed from the migrated database and engram.db.bak (please review/clean any older external backups)".to_string(),
-                    );
-                }
+            let backup = "_system/engram.db.bak";
+            check_promotion_target(kb_root, backup)?;
+            let staged_backup = staging_dir.join(backup);
+            // Include committed WAL pages. Keep the source read-only without query_only,
+            // which would also block SQLite from writing the new snapshot.
+            rusqlite::Connection::open_with_flags(
+                &live_db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?
+            .execute(
+                "VACUUM INTO ?1",
+                [staged_backup.to_str().context("invalid backup path")?],
+            )
+            .context("failed to back up live archive")?;
+            let scrubbed = Database::scrub_legacy_secret_cache_at_path(&staged_backup)
+                .context("failed to scrub legacy secret cache from backup")?;
+            if live_had_legacy_secret_cache && !scrubbed {
+                bail!("legacy secret cache was not scrubbed from backup");
             }
+            if scrubbed {
+                warnings.push(
+                    "legacy plaintext file_secret_cache was scrubbed from the migrated database and engram.db.bak (please review/clean any older external backups)".to_string(),
+                );
+            }
+            fs::rename(staged_backup, kb_root.join(backup)).context("failed to publish backup")?;
         }
+
+        // From here on, an interrupted promotion must block reads until the next repair.
+        atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
         for suffix in ["-wal", "-shm", "-journal"] {
             let p = PathBuf::from(format!("{}{suffix}", live_db_path.display()));
             if p.exists() {
@@ -1585,36 +1648,13 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 })?;
             }
         }
-        fs::rename(&staging_db_path, &live_db_path)?;
-
-        let promote_file = |rel: &str| -> Result<()> {
-            let src = staging_dir.join(rel);
-            if src.exists() {
-                let dst = kb_root.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::rename(&src, &dst)?;
+        for rel in staged_files {
+            let dst = kb_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
             }
-            Ok(())
-        };
-        for rel in &retained_raw_files {
-            if is_safe_manifest_rel_path(rel) {
-                promote_file(rel)?;
-            }
-        }
-        for rel in &new_wiki_files {
-            if is_safe_manifest_rel_path(rel) {
-                promote_file(rel)?;
-            }
-        }
-        for rel in [
-            "index.md",
-            "_system/graph.json",
-            "_system/gate.json",
-            "_system/manifest.json",
-        ] {
-            promote_file(rel)?;
+            fs::rename(staging_dir.join(rel), &dst)
+                .with_context(|| format!("failed to publish {}", dst.display()))?;
         }
 
         // Prune obsolete managed wiki pages & stale raw snapshots from live KB (preserving unmanaged wiki files!)

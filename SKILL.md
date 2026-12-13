@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 1.0.0
+version: 1.1.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹

@@ -314,7 +314,7 @@ impl Config {
         let mut h = Sha256::new();
         h.update(b"tok-");
         h.update(INDEX_RULES_VERSION.as_bytes());
-        if let Ok(j) = serde_json::to_string(&(&self.domain_words, &self.synonyms)) {
+        if let Ok(j) = serde_json::to_string(&self.domain_words) {
             h.update(j.as_bytes());
         }
         format!("{:x}", h.finalize())[..16].to_string()

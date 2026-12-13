@@ -2981,6 +2981,22 @@ fn v110_parser_version_upgrade_and_codex_dual_source_subagent_unification() {
         .get_session_by_id_or_prefix("codex:sub-dual")
         .unwrap()
         .is_none());
+    drop(db2);
+
+    // Replacing the exclusion file must re-evaluate its former IDs, just like removal.
+    write_codex_jsonl(
+        &sub_jsonl,
+        "replacement",
+        "/repo/main",
+        1_765_000_300,
+        &[("Replacement user session", "结论：新的会话。")],
+    );
+    let incremental = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(incremental.files_parsed, 1);
+    let rebuilt =
+        builder::run_build(&cfg, &dir.path().join("fresh"), &BuildOptions::default()).unwrap();
+    assert_eq!(incremental.sessions_total, rebuilt.sessions_total);
+    assert_eq!(incremental.sessions_total, 4);
 }
 
 #[test]
@@ -3115,4 +3131,30 @@ fn v110_config_only_change_reuses_cleaned_source_records() {
     assert_eq!(b2.files_parsed, 0);
     assert_eq!(b2.files_skipped_cached, 4);
     assert_eq!(b2.sessions_total, 4);
+    assert_eq!(b2.sessions_upserted, 0);
+    cfg.gate.min_sessions = 99;
+    cfg.synonyms
+        .push(vec!["exampleterm".into(), "examplealias".into()]);
+    let views = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(views.sessions_upserted, 0);
+    assert_eq!(views.gate.thresholds.min_sessions, 99);
+    let db = Database::open_readonly(&kb).unwrap();
+    assert_eq!(
+        db.get_meta("pipeline_fingerprint").unwrap(),
+        Some(cfg.pipeline_fingerprint())
+    );
+    drop(db);
+
+    fs::remove_file(kb.join("_system/graph.json")).unwrap();
+    let repaired = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(repaired.sessions_upserted, 0);
+    assert!(kb.join("_system/graph.json").is_file());
+    fs::remove_file(kb.join("_system/manifest.json")).unwrap();
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert!(kb.join("_system/manifest.json").is_file());
+
+    cfg.domain_words.push("自定义词表".into());
+    let retokenized = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(retokenized.files_parsed, 0);
+    assert_eq!(retokenized.sessions_upserted, 4);
 }
