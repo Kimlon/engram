@@ -436,6 +436,18 @@ fn collect_global_redactor_incremental(
     }
 }
 
+fn count_populated_files(
+    cache: &HashMap<String, CachedFileMeta>,
+    removed: &[String],
+) -> (usize, usize) {
+    let prev_populated = cache.values().filter(|m| !m.session_ids.is_empty()).count();
+    let vanished_populated = removed
+        .iter()
+        .filter(|p| cache.get(*p).is_some_and(|m| !m.session_ids.is_empty()))
+        .count();
+    (prev_populated, vanished_populated)
+}
+
 fn check_deletion_circuit_breaker(
     prev_files: usize,
     vanished_files: usize,
@@ -694,13 +706,25 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     removed_paths.sort();
     unavailable_paths.sort();
 
-    if use_staging && !opts.allow_prune && !unavailable_paths.is_empty() {
+    let populated_unavailable: Vec<&String> = unavailable_paths
+        .iter()
+        .filter(|p| {
+            inventory_cache
+                .get(*p)
+                .is_some_and(|m| !m.session_ids.is_empty())
+        })
+        .collect();
+    if use_staging && !opts.allow_prune && !populated_unavailable.is_empty() {
         drop(db);
         let _ = remove_staging_files(&staging_db_path);
         bail!(
-            "aborting full/migration build: {} cached source(s) temporarily unavailable (live archive preserved; reconnect sources or pass --allow-prune): {}",
-            unavailable_paths.len(),
-            unavailable_paths.join(", ")
+            "aborting full/migration build: {} cached source(s) with archived sessions temporarily unavailable (live archive preserved; reconnect sources or pass --allow-prune): {}",
+            populated_unavailable.len(),
+            populated_unavailable
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 
@@ -1169,9 +1193,11 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             .filter(|cid| !new_ids.contains(cid.as_str()))
             .count();
         if !opts.allow_prune {
+            let (prev_populated, vanished_populated) =
+                count_populated_files(&prev_live_file_cache, &removed_paths);
             if let Some(reason) = check_deletion_circuit_breaker(
-                prev_live_file_cache.len(),
-                removed_paths.len(),
+                prev_populated,
+                vanished_populated,
                 prev_live_session_ids.len(),
                 staging_deleted_count,
             ) {
@@ -1181,9 +1207,11 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             }
         }
     } else if !opts.allow_prune {
+        let (prev_populated, vanished_populated) =
+            count_populated_files(&file_cache, &removed_paths);
         if let Some(reason) = check_deletion_circuit_breaker(
-            file_cache.len(),
-            removed_paths.len(),
+            prev_populated,
+            vanished_populated,
             existing_sessions_count,
             to_delete.len(),
         ) {

@@ -2680,3 +2680,67 @@ fn v101_engram_config_env_missing_fails_tmp_preserves_user_drafts_lint_repairs_a
     assert_eq!(pb_json["skipped_files"].as_array().unwrap().len(), 1);
     assert!(builder::run_build(&big_cfg, &big_kb, &BuildOptions::default()).is_err());
 }
+
+#[test]
+fn v101_deleting_empty_or_subagent_files_does_not_trip_circuit_breaker() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    for i in 1..=3 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-valid-{i}.jsonl")),
+            &format!("valid-{i}"),
+            "/repo/valid",
+            1_765_000_000 + i * 60,
+            &[(&format!("Valid session {i}"), "结论：有效会话。")],
+        );
+    }
+    for i in 1..=20 {
+        fs::write(
+            src.join(format!("rollout-subagent-{i:02}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session_meta","timestamp":1765001000 + i,"payload":{"session_id":format!("sub-{i}"),"source":{"subagent":"helper"}}}),
+                json!({"type":"response_item","timestamp":1765001001 + i,"payload":{"type":"message","role":"user","content":"Subagent work"}})
+            ),
+        )
+        .unwrap();
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.sessions_total, 3);
+    assert_eq!(b1.files_total, 23);
+
+    // Delete all 20 subagent files (87% of cached files, 0 archived sessions affected).
+    for i in 1..=20 {
+        fs::remove_file(src.join(format!("rollout-subagent-{i:02}.jsonl"))).unwrap();
+    }
+
+    let b_inc = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b_inc.sessions_total, 3);
+    assert_eq!(b_inc.sessions_deleted, 0);
+
+    let b_force = builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(b_force.sessions_total, 3);
+    assert_eq!(b_force.sessions_deleted, 0);
+}
