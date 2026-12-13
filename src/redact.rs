@@ -505,6 +505,10 @@ impl Redactor {
         self.secrets.len()
     }
 
+    pub fn has_secrets(&self) -> bool {
+        !self.secrets.is_empty()
+    }
+
     pub fn secrets_snapshot(&self) -> Vec<String> {
         let mut v: Vec<String> = self.secrets.iter().cloned().collect();
         v.sort();

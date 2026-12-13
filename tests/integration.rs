@@ -1615,3 +1615,697 @@ fn workbuddy_db_catalog_enrichment_dependency_sig_and_install_command() {
         .iter()
         .any(|a| a == "mcp"));
 }
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_dir_has_no_raw_bytes(dir: &Path, needle: &[u8]) {
+    if !dir.exists() {
+        return;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let data = fs::read(&p).unwrap();
+                assert!(
+                    !bytes_contain(&data, needle),
+                    "unexpected raw secret bytes found in {}",
+                    p.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v101_secret_cache_never_stores_plaintext_handles_cross_file_offline_and_legacy_lint() {
+    let dir = TempDir::new().unwrap();
+    let src_secret = dir.path().join("src_secret");
+    let src_other = dir.path().join("src_other");
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("cfg.json");
+    fs::create_dir_all(&src_secret).unwrap();
+    fs::create_dir_all(&src_other).unwrap();
+
+    let secret = "SyntheticPassV101_98765";
+    write_codex_jsonl(
+        &src_secret.join("rollout-sec1.jsonl"),
+        "sec-1",
+        "/repo/sec",
+        1_765_000_000,
+        &[(
+            "Configure auth",
+            &format!("Set password=\"{secret}\" in the local service."),
+        )],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: src_secret.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: src_other.to_string_lossy().to_string(),
+            },
+        ],
+        sources_only: true,
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert!(b1.secrets_masked >= 1);
+    assert_dir_has_no_raw_bytes(&kb, secret.as_bytes());
+    let l1 = builder::run_lint(&kb).unwrap();
+    assert_eq!(l1.leak_count, 0);
+
+    // 2. Cross-file incremental redaction: bare secret in a second file must be masked without plaintext cache!
+    write_codex_jsonl(
+        &src_other.join("rollout-sec2.jsonl"),
+        "sec-2",
+        "/repo/sec2",
+        1_765_000_100,
+        &[("Echo value", &format!("Bare reference: {secret}"))],
+    );
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.sessions_total, 2);
+    assert_dir_has_no_raw_bytes(&kb, secret.as_bytes());
+
+    // 3. Unmount secret-bearing root & add a third file referencing the bare secret -> fail-closed!
+    let src_secret_moved = dir.path().join("src_secret_moved");
+    fs::rename(&src_secret, &src_secret_moved).unwrap();
+    write_codex_jsonl(
+        &src_other.join("rollout-sec3.jsonl"),
+        "sec-3",
+        "/repo/sec3",
+        1_765_000_200,
+        &[("Unsafe write?", &format!("Bare token while offline: {secret}"))],
+    );
+    let b3 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b3.sessions_upserted, 0, "must fail-closed when secret-bearing source is offline");
+    assert_eq!(b3.sessions_total, 2, "must preserve existing archive");
+    assert!(b3
+        .warnings
+        .iter()
+        .any(|w| w.contains("secret-scan context incomplete")));
+    assert_dir_has_no_raw_bytes(&kb, secret.as_bytes());
+
+    // Restore secret source so sec-3 can be safely ingested with full redaction context
+    fs::rename(&src_secret_moved, &src_secret).unwrap();
+    let b4 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b4.sessions_total, 3);
+    assert_dir_has_no_raw_bytes(&kb, secret.as_bytes());
+
+    // 4. Legacy v1.0.0 DB with `file_secret_cache.secrets_json` plaintext must trigger `lint` exit 5
+    //    WITHOUT printing the secret value, and migration build must scrub both live DB and `engram.db.bak`!
+    let legacy_kb = dir.path().join("legacy_kb");
+    let legacy_cfg_path = dir.path().join("legacy_cfg.json");
+    let legacy_cfg = Config {
+        kb_root: legacy_kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src_secret.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    legacy_cfg.save(Some(&legacy_cfg_path)).unwrap();
+    builder::run_build(&legacy_cfg, &legacy_kb, &BuildOptions::default()).unwrap();
+
+    let legacy_secret = "LegacyPlaintextSecret_777";
+    {
+        let con = Connection::open(legacy_kb.join("_system").join("engram.db")).unwrap();
+        con.execute_batch(
+            "DROP TABLE file_secret_cache;
+             CREATE TABLE file_secret_cache (
+                 path TEXT PRIMARY KEY,
+                 dep_sig TEXT NOT NULL,
+                 secrets_json TEXT NOT NULL
+             );
+             UPDATE meta SET value = '1.0.0' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO file_secret_cache (path, dep_sig, secrets_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                src_secret.join("rollout-sec1.jsonl").to_string_lossy().to_string(),
+                "legacy-sig",
+                serde_json::to_string(&vec![legacy_secret]).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let lint_legacy = Command::new(bin)
+        .args(["--config", legacy_cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_legacy.status.code(), Some(5));
+    let lint_stdout = String::from_utf8_lossy(&lint_legacy.stdout);
+    let lint_stderr = String::from_utf8_lossy(&lint_legacy.stderr);
+    assert!(!lint_stdout.contains(legacy_secret), "lint stdout must never print secret value");
+    assert!(!lint_stderr.contains(legacy_secret), "lint stderr must never print secret value");
+    let lj: Value = serde_json::from_str(&lint_stdout).unwrap();
+    assert!(lj["leak_count"].as_u64().unwrap() >= 1);
+
+    // Preserve a copy of the un-scrubbed legacy DB to verify `lint` also audits `engram.db.bak`.
+    let un_scrubbed_copy = dir.path().join("unscrubbed_legacy.db");
+    fs::copy(legacy_kb.join("_system").join("engram.db"), &un_scrubbed_copy).unwrap();
+
+    // Migration build must scrub both the new live DB and `engram.db.bak`!
+    let mig = builder::run_build(&legacy_cfg, &legacy_kb, &BuildOptions::default()).unwrap();
+    assert!(mig.warnings.iter().any(|w| w.contains("scrubbed")));
+    assert_dir_has_no_raw_bytes(&legacy_kb, legacy_secret.as_bytes());
+    let lint_after = builder::run_lint(&legacy_kb).unwrap();
+    assert_eq!(lint_after.leak_count, 0);
+
+    // Plant un-scrubbed legacy DB at `engram.db.bak` -> `lint` must flag it with exit 5 and no plaintext output.
+    fs::copy(&un_scrubbed_copy, legacy_kb.join("_system").join("engram.db.bak")).unwrap();
+    let lint_bak = Command::new(bin)
+        .args(["--config", legacy_cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_bak.status.code(), Some(5));
+    let bak_out = String::from_utf8_lossy(&lint_bak.stdout);
+    assert!(!bak_out.contains(legacy_secret));
+    assert!(bak_out.contains("engram.db.bak"));
+}
+
+#[test]
+fn v101_unified_deletion_and_offline_protection_across_force_migration_and_mcp() {
+    assert_eq!(engram::db::SCHEMA_VERSION, "2");
+
+    let dir = TempDir::new().unwrap();
+    let src_a = dir.path().join("src_a");
+    let src_b = dir.path().join("src_b");
+    let kb = dir.path().join("kb");
+    let cfg_path = dir.path().join("cfg.json");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+
+    write_codex_jsonl(
+        &src_a.join("rollout-a01.jsonl"),
+        "a01",
+        "/repo/a",
+        1_765_000_000,
+        &[("Session a01", "结论：保留 A01。")],
+    );
+    for i in 1..=11 {
+        write_codex_jsonl(
+            &src_b.join(format!("rollout-b{i:02}.jsonl")),
+            &format!("b{i:02}"),
+            "/repo/b",
+            1_765_000_000 + (i as i64) * 60,
+            &[(&format!("Session b{i:02}"), "结论：保留 B。")],
+        );
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: src_a.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: src_b.to_string_lossy().to_string(),
+            },
+        ],
+        sources_only: true,
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.sessions_total, 12);
+
+    // 1. Unmount 11-session root: `build --force`, migration build, and MCP `engram_refresh(force=true)` must ALL refuse!
+    let src_b_moved = dir.path().join("src_b_moved");
+    fs::rename(&src_b, &src_b_moved).unwrap();
+
+    let force_err = builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    );
+    assert!(force_err.is_err(), "build --force must refuse when a cached source is offline");
+    assert_eq!(Database::open_readonly(&kb).unwrap().count_sessions().unwrap(), 12);
+
+    // Simulate legacy schema version -> automatic migration build must ALSO refuse!
+    {
+        let con = Connection::open(kb.join("_system").join("engram.db")).unwrap();
+        con.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'", [])
+            .unwrap();
+    }
+    let mig_err = builder::run_build(&cfg, &kb, &BuildOptions::default());
+    assert!(mig_err.is_err(), "migration build must refuse when a cached source is offline");
+    {
+        let con = Connection::open(kb.join("_system").join("engram.db")).unwrap();
+        con.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            rusqlite::params![engram::db::SCHEMA_VERSION],
+        )
+        .unwrap();
+    }
+
+    // MCP `engram_refresh(force=true)` must refuse via JSON-RPC isError and keep 12 sessions!
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let mut child = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"engram_refresh","arguments":{"force":true}}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let resp_line = stdout_str.lines().nth(1).unwrap();
+    let resp: Value = serde_json::from_str(resp_line).unwrap();
+    assert_eq!(resp["result"]["isError"], true);
+    assert_eq!(Database::open_readonly(&kb).unwrap().count_sessions().unwrap(), 12);
+
+    // Remount B, then delete 11 files (12 -> 1) -> force build refuses unless `--allow-prune`!
+    fs::rename(&src_b_moved, &src_b).unwrap();
+    for i in 1..=11 {
+        fs::remove_file(src_b.join(format!("rollout-b{i:02}.jsonl"))).unwrap();
+    }
+    assert!(builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    )
+    .is_err());
+
+    let pruned = builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(pruned.sessions_deleted, 11);
+    assert_eq!(pruned.sessions_total, 1);
+
+    // 2. Small DB (4 -> 1), same-count ID churn (4 -> 4 all IDs replaced), and single multi-session ChatGPT shrink (12 -> 2)
+    let small_src = dir.path().join("small_src");
+    let small_kb = dir.path().join("small_kb");
+    fs::create_dir_all(&small_src).unwrap();
+    for i in 1..=4 {
+        write_codex_jsonl(
+            &small_src.join(format!("rollout-s{i}.jsonl")),
+            &format!("s{i}"),
+            "/repo/s",
+            1_765_000_000 + i * 60,
+            &[(&format!("Small {i}"), "结论：小库测试。")],
+        );
+    }
+    let small_cfg = Config {
+        kb_root: small_kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: small_src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    assert_eq!(
+        builder::run_build(&small_cfg, &small_kb, &BuildOptions::default())
+            .unwrap()
+            .sessions_total,
+        4
+    );
+
+    // 4 -> 1 trips breaker on incremental and force
+    for i in 2..=4 {
+        fs::remove_file(small_src.join(format!("rollout-s{i}.jsonl"))).unwrap();
+    }
+    let small_inc = builder::run_build(&small_cfg, &small_kb, &BuildOptions::default()).unwrap();
+    assert_eq!(small_inc.sessions_total, 4);
+    assert_eq!(small_inc.sessions_deleted, 0);
+    assert!(builder::run_build(
+        &small_cfg,
+        &small_kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    )
+    .is_err());
+
+    // Recreate s2..s4 with brand-new session IDs (same count 4, 100% ID churn!) -> trips breaker!
+    for i in 2..=4 {
+        write_codex_jsonl(
+            &small_src.join(format!("rollout-s{i}.jsonl")),
+            &format!("new-id-{i}"),
+            "/repo/s",
+            1_765_001_000 + i * 60,
+            &[(&format!("New {i}"), "结论：ID 全换。")],
+        );
+    }
+    // Also change s1's ID so all 4 IDs churn
+    write_codex_jsonl(
+        &small_src.join("rollout-s1.jsonl"),
+        "new-id-1",
+        "/repo/s",
+        1_765_001_060,
+        &[("New 1", "结论：ID 全换。")],
+    );
+    let churn_inc = builder::run_build(&small_cfg, &small_kb, &BuildOptions::default()).unwrap();
+    assert_eq!(churn_inc.sessions_total, 4);
+    assert_eq!(churn_inc.sessions_deleted, 0);
+
+    // Single multi-session ChatGPT export shrinking from 12 -> 2 trips breaker!
+    let cg_dir = dir.path().join("cg_src");
+    let cg_kb = dir.path().join("cg_kb");
+    fs::create_dir_all(&cg_dir).unwrap();
+    let cg_file = cg_dir.join("conversations.json");
+    let make_cg = |count: usize| -> String {
+        let arr: Vec<Value> = (1..=count)
+            .map(|i| {
+                json!({
+                    "id": format!("cg-{i:02}"),
+                    "title": format!("ChatGPT {i}"),
+                    "create_time": 1765000000.0 + i as f64 * 10.0,
+                    "update_time": 1765000005.0 + i as f64 * 10.0,
+                    "current_node": "n2",
+                    "mapping": {
+                        "n1": {"id":"n1","parent":null,"children":["n2"],"message":{"author":{"role":"user"},"create_time":1765000001.0,"content":{"parts":[format!("Prompt {i}")]}}},
+                        "n2": {"id":"n2","parent":"n1","children":[],"message":{"author":{"role":"assistant"},"create_time":1765000005.0,"content":{"parts":[format!("结论：回复 {i}。")]}}}
+                    }
+                })
+            })
+            .collect();
+        Value::Array(arr).to_string()
+    };
+    fs::write(&cg_file, make_cg(12)).unwrap();
+    let cg_cfg = Config {
+        kb_root: cg_kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "chatgpt".to_string(),
+            root: cg_dir.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    assert_eq!(
+        builder::run_build(&cg_cfg, &cg_kb, &BuildOptions::default())
+            .unwrap()
+            .sessions_total,
+        12
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&cg_file, make_cg(2)).unwrap();
+    let cg_inc = builder::run_build(&cg_cfg, &cg_kb, &BuildOptions::default()).unwrap();
+    assert_eq!(cg_inc.sessions_total, 12);
+    assert_eq!(cg_inc.sessions_deleted, 0);
+    assert!(builder::run_build(
+        &cg_cfg,
+        &cg_kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    )
+    .is_err());
+    let cg_allow = builder::run_build(
+        &cg_cfg,
+        &cg_kb,
+        &BuildOptions {
+            force: false,
+            quiet: true,
+            allow_prune: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(cg_allow.sessions_deleted, 10);
+    assert_eq!(cg_allow.sessions_total, 2);
+}
+
+#[test]
+fn v101_partial_jsonl_and_empty_truncation_preserve_archive_while_subagent_exclusions_work() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    let live_jsonl = src.join("rollout-live.jsonl");
+    let valid_content = format!(
+        "{}\n{}\n{}\n",
+        json!({"type":"session_meta","timestamp":1765000000,"payload":{"session_id":"live-1","cwd":"/repo"}}),
+        json!({"type":"response_item","timestamp":1765000001,"payload":{"type":"message","role":"user","content":"Check WAL"}}),
+        json!({"type":"response_item","timestamp":1765000002,"payload":{"type":"message","role":"assistant","content":"结论：WAL 正常。"}})
+    );
+    fs::write(&live_jsonl, &valid_content).unwrap();
+
+    let subagent_jsonl = src.join("rollout-subagent.jsonl");
+    fs::write(
+        &subagent_jsonl,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","timestamp":1765000010,"payload":{"session_id":"sub-1","source":{"subagent":"helper"}}}),
+            json!({"type":"response_item","timestamp":1765000011,"payload":{"type":"message","role":"user","content":"Subagent task"}})
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.sessions_total, 1);
+    assert_eq!(b1.files_failed, 0);
+
+    // 1. Half-line partial JSONL write -> parse error, existing session & raw snapshot preserved!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&live_jsonl, "{\"type\":\"session_meta\",\"payload\":").unwrap();
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.files_failed, 1);
+    assert_eq!(b2.sessions_deleted, 0);
+    assert_eq!(b2.sessions_total, 1);
+
+    // 2. Empty truncation (0 bytes) -> preserved with files_failed == 1 so next build retries!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&live_jsonl, "").unwrap();
+    let b3 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b3.files_failed, 1);
+    assert_eq!(b3.sessions_deleted, 0);
+    assert_eq!(b3.sessions_total, 1);
+
+    // 3. Restore valid JSONL -> next build succeeds and recovers cleanly!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&live_jsonl, &valid_content).unwrap();
+    let b4 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b4.files_failed, 0);
+    assert_eq!(b4.sessions_total, 1);
+}
+
+#[test]
+fn v101_engram_config_env_missing_fails_tmp_preserves_user_drafts_lint_repairs_and_oversized() {
+    let dir = TempDir::new().unwrap();
+    let fake_home = dir.path().join("home");
+    let default_codex = fake_home.join(".codex").join("sessions");
+    fs::create_dir_all(&default_codex).unwrap();
+    write_codex_jsonl(
+        &default_codex.join("rollout-home1.jsonl"),
+        "home1",
+        "/repo/home",
+        1_765_000_000,
+        &[("Home session", "结论：不应被缺失 ENGRAM_CONFIG 静默收录。")],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let missing_env_cfg = dir.path().join("missing-env-cfg.json");
+
+    // 1. Missing ENGRAM_CONFIG must fail instead of falling back to default HOME discovery!
+    let probe_missing = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("ENGRAM_CONFIG", &missing_env_cfg)
+        .args(["probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(!probe_missing.status.success());
+
+    let build_missing = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("ENGRAM_CONFIG", &missing_env_cfg)
+        .args(["build", "--json"])
+        .output()
+        .unwrap();
+    assert!(!build_missing.status.success());
+    assert!(!fake_home.join("engram-kb").exists());
+
+    // `init --no-build` with ENGRAM_CONFIG creates the new config file!
+    let init_new_cfg = dir.path().join("created-via-env.json");
+    let init_out = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("ENGRAM_CONFIG", &init_new_cfg)
+        .args(["init", "--no-build", "--json"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    assert!(init_new_cfg.is_file());
+
+    // 2. Strict tmp cleanup + lint reconciliation + targeted missing-wiki repair
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+    for i in 1..=3 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-w{i}.jsonl")),
+            &format!("w{i}"),
+            "/repo/wiki",
+            1_765_000_000 + i * 60,
+            &[(
+                "TopicPageCheck Rust SQLite FTS5",
+                "结论：验证 Wiki 缺失检测与无变更修复。",
+            )],
+        );
+    }
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    // User `.plan.tmp.md` must survive `run_build`, while `.stale.engram-tmp.12345` is cleaned up!
+    let user_tmp = kb.join("wiki").join(".plan.tmp.md");
+    let stale_engram_tmp = kb.join("wiki").join(".stale.engram-tmp.12345");
+    fs::write(&user_tmp, "user draft").unwrap();
+    fs::write(&stale_engram_tmp, "stale").unwrap();
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert!(user_tmp.exists(), "must preserve non-engram temp drafts");
+    assert!(!stale_engram_tmp.exists(), "must clean up stale engram-tmp files");
+
+    // Delete one generated wiki page -> `lint` must detect error (exit 6); normal `run_build` repairs it!
+    let db_ro = Database::open_readonly(&kb).unwrap();
+    let first_topic = db_ro.load_topics(true).unwrap().into_iter().next().unwrap();
+    drop(db_ro);
+    let missing_wiki = kb.join(&first_topic.file_path);
+    fs::remove_file(&missing_wiki).unwrap();
+    let cfg_path = dir.path().join("kb_cfg.json");
+    cfg.save(Some(&cfg_path)).unwrap();
+    let lint_missing_wiki = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_missing_wiki.status.code(), Some(6));
+
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert!(missing_wiki.exists(), "normal incremental build must repair missing wiki page");
+    assert!(read_topic_page(&kb, &first_topic.slug, None, true, 2000).is_ok());
+    assert_eq!(builder::run_lint(&kb).unwrap().structural_errors, 0);
+
+    // Remove `engram.db` while manifest/raw remain -> `lint` must report structural error (exit 6)!
+    let db_path = kb.join("_system").join("engram.db");
+    fs::remove_file(&db_path).unwrap();
+    let lint_no_db = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap(), "lint", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lint_no_db.status.code(), Some(6));
+
+    // 3. Oversized explicit ChatGPT export (32 MiB + 1 byte) -> `probe` warns & fails, `run_build` errors!
+    let big_src = dir.path().join("big_src");
+    let big_kb = dir.path().join("big_kb");
+    let big_cfg_path = dir.path().join("big_cfg.json");
+    fs::create_dir_all(&big_src).unwrap();
+    let big_json = big_src.join("conversations.json");
+    {
+        let mut f = fs::File::create(&big_json).unwrap();
+        let body = json!([{
+            "id": "big-1",
+            "title": "Big export",
+            "create_time": 1765000000.0,
+            "update_time": 1765000010.0,
+            "current_node": "n2",
+            "mapping": {
+                "n1": {"id":"n1","parent":null,"children":["n2"],"message":{"author":{"role":"user"},"create_time":1765000001.0,"content":{"parts":["Big prompt"]}}},
+                "n2": {"id":"n2","parent":"n1","children":[],"message":{"author":{"role":"assistant"},"create_time":1765000005.0,"content":{"parts":["结论：超大文件测试。"]}}}
+            }
+        }])
+        .to_string();
+        f.write_all(body.as_bytes()).unwrap();
+        let target_len = 32 * 1024 * 1024 + 1;
+        let pad_len = target_len - body.len();
+        let chunk = vec![b' '; 65536];
+        let mut rem = pad_len;
+        while rem > 0 {
+            let take = rem.min(chunk.len());
+            f.write_all(&chunk[..take]).unwrap();
+            rem -= take;
+        }
+    }
+    let big_cfg = Config {
+        kb_root: big_kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "chatgpt".to_string(),
+            root: big_src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    big_cfg.save(Some(&big_cfg_path)).unwrap();
+
+    let probe_big = Command::new(bin)
+        .args(["--config", big_cfg_path.to_str().unwrap(), "probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(!probe_big.status.success(), "probe must fail when explicit source is entirely skipped");
+    let pb_json: Value = serde_json::from_slice(&probe_big.stdout).unwrap();
+    assert_eq!(pb_json["skipped_files"].as_array().unwrap().len(), 1);
+    assert!(builder::run_build(&big_cfg, &big_kb, &BuildOptions::default()).is_err());
+}

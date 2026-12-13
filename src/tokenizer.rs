@@ -276,7 +276,7 @@ impl Tokenizer {
             out.push(lower_full.clone());
         }
 
-        for part in ident.split(|c| c == '_' || c == '-' || c == '.' || c == ':') {
+        for part in ident.split(['_', '-', '.', ':']) {
             if part.is_empty() {
                 continue;
             }
@@ -599,9 +599,7 @@ pub fn is_cjk(c: char) -> bool {
 fn normalize_en_display(raw: &str) -> String {
     let has_upper = raw.chars().any(|c| c.is_ascii_uppercase());
     let has_lower = raw.chars().any(|c| c.is_ascii_lowercase());
-    if has_upper && has_lower {
-        raw.to_string()
-    } else if has_upper && raw.len() <= 6 {
+    if has_upper && (has_lower || raw.len() <= 6) {
         raw.to_string()
     } else {
         raw.to_ascii_lowercase()

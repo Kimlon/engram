@@ -439,11 +439,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Probe { json } => {
-            let srcs = adapters::discover(&cfg.sources, !cfg.sources_only);
+            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let srcs = &discovery.sources;
             let mut rows = Vec::new();
             let mut total_sessions = 0usize;
             let mut parse_errors = 0usize;
-            for src in &srcs {
+            for src in srcs {
                 let mut n = 0usize;
                 for f in &src.files {
                     match adapters::iter_sessions_checked(f, Some(&src.agent)) {
@@ -468,14 +469,35 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "root": src.root
                 }));
             }
+            if !json {
+                for sk in &discovery.skipped_files {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[warn] skipped oversized {} source {} ({} bytes > {} bytes limit)",
+                        sk.agent,
+                        sk.path.display(),
+                        sk.size_bytes,
+                        sk.limit_bytes
+                    );
+                }
+            }
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
                     "total_sessions": total_sessions,
                     "parse_errors": parse_errors,
-                    "sources": rows
+                    "sources": rows,
+                    "skipped_files": discovery.skipped_files,
+                    "explicit_roots_all_skipped": discovery.explicit_roots_all_skipped
                 }))?)?;
             } else if srcs.is_empty() {
-                writeln_stdout("未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。")?;
+                if discovery.skipped_files.is_empty() {
+                    writeln_stdout("未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。")?;
+                } else {
+                    writeln_stdout(&format!(
+                        "未发现可解析的本地 AI 客户端转录（有 {} 个文件因超出大小上限被跳过）。",
+                        discovery.skipped_files.len()
+                    ))?;
+                }
             } else {
                 writeln_stdout(&format!(
                     "{:<12} {:>6} {:>8}  路径",
@@ -491,11 +513,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     ))?;
                 }
                 writeln_stdout(&format!(
-                    "\n合计 {} 个会话，来自 {} 个来源（解析失败 {} 文件）。",
+                    "\n合计 {} 个会话，来自 {} 个来源（解析失败 {} 文件，超限跳过 {} 文件）。",
                     total_sessions,
                     srcs.len(),
-                    parse_errors
+                    parse_errors,
+                    discovery.skipped_files.len()
                 ))?;
+            }
+            if !discovery.explicit_roots_all_skipped.is_empty() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[error] explicit source(s) contained only oversized/skipped files: {}",
+                    discovery
+                        .explicit_roots_all_skipped
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -894,7 +930,7 @@ fn atomic_write_file(path: &PathBuf, content: &str) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
     fs::write(&tmp, content)?;
     fs::rename(&tmp, path)?;
     Ok(())

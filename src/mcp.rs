@@ -315,12 +315,7 @@ fn process_single_value(
         }
     };
 
-    if id.is_none() {
-        // Notifications (including `notifications/initialized` and `notifications/cancelled`) emit no response.
-        // Note: `notifications/initialized` alone never sets `initialized = true`; `initialize` request must run first.
-        return None;
-    }
-    let id = id.unwrap();
+    let id = id?;
 
     if method == "initialize" {
         *initialized = true;
@@ -655,8 +650,9 @@ fn dispatch_tool(
         "engram_status" => {
             validate_allowed_keys(args, &[])?;
             let gate = load_gate(kb_root);
-            let sources = adapters::discover(&cfg.sources, !cfg.sources_only);
-            let src_summary: Vec<Value> = sources
+            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let src_summary: Vec<Value> = discovery
+                .sources
                 .iter()
                 .map(|s| {
                     json!({
@@ -685,12 +681,30 @@ fn dispatch_tool(
                         "graph_edges": graph_edges
                     })
                 });
-            let payload = json!({
+            let mut payload = json!({
                 "kb_root": shorten_home(kb_root),
                 "gate": gate,
                 "stats": stats,
                 "sources": src_summary
             });
+            if !discovery.skipped_files.is_empty() {
+                let skipped_summary: Vec<Value> = discovery
+                    .skipped_files
+                    .iter()
+                    .map(|sk| {
+                        json!({
+                            "agent": sk.agent,
+                            "path": shorten_home(&sk.path),
+                            "size_bytes": sk.size_bytes,
+                            "limit_bytes": sk.limit_bytes,
+                            "reason": sk.reason
+                        })
+                    })
+                    .collect();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("skipped_files".to_string(), Value::Array(skipped_summary));
+                }
+            }
             let serialized = serde_json::to_string_pretty(&payload)
                 .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
             Ok(text_ok(enforce_token_budget(

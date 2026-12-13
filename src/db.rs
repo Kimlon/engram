@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SCHEMA_VERSION: &str = "2";
+
+pub type SessionTagUpdate = (i64, Vec<String>, Vec<String>, Vec<String>, bool);
+pub type DbLeakEntry = (String, Vec<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaState {
@@ -182,7 +185,7 @@ impl Database {
             .conn
             .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
             .context("failed switching staging sqlite journal_mode to DELETE")?;
-        if mode.to_ascii_lowercase() != "delete" {
+        if !mode.eq_ignore_ascii_case("delete") {
             bail!("failed switching sqlite journal_mode to delete (got {mode})");
         }
         drop(self.conn);
@@ -193,6 +196,10 @@ impl Database {
     /// Falls back to `immutable=1` URI open if the database lives on read-only media where `-shm` cannot be created.
     pub fn open_readonly(kb_root: &Path) -> Result<Self> {
         let db_path = kb_root.join("_system").join("engram.db");
+        Self::open_readonly_at_path(&db_path)
+    }
+
+    pub fn open_readonly_at_path(db_path: &Path) -> Result<Self> {
         if !db_path.exists() {
             bail!(
                 "archive database not found at {} (run `engram build` first)",
@@ -200,7 +207,7 @@ impl Database {
             );
         }
         let primary = Connection::open_with_flags(
-            &db_path,
+            db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         );
         let conn = match primary {
@@ -210,14 +217,14 @@ impl Database {
                 {
                     c
                 } else {
-                    open_immutable_uri(&db_path)?
+                    open_immutable_uri(db_path)?
                 }
             }
-            Err(_) => open_immutable_uri(&db_path)?,
+            Err(_) => open_immutable_uri(db_path)?,
         };
         Ok(Self {
             conn,
-            path: db_path,
+            path: db_path.to_path_buf(),
         })
     }
 
@@ -236,7 +243,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS file_secret_cache (
                 path TEXT PRIMARY KEY,
                 dep_sig TEXT NOT NULL,
-                secrets_json TEXT NOT NULL
+                has_secrets INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS source_records (
                 source_path TEXT NOT NULL,
@@ -882,7 +889,7 @@ impl Database {
     /// using O(log N) integer `rowid`!
     pub fn update_session_tags_and_pages(
         &mut self,
-        updates: &[(i64, Vec<String>, Vec<String>, Vec<String>, bool)],
+        updates: &[SessionTagUpdate],
         tokenizer: &Tokenizer,
     ) -> Result<()> {
         let tx = self
@@ -1180,8 +1187,9 @@ impl Database {
         Ok(out)
     }
 
-    /// Per-file cached secret collection (keyed by dep_sig) so incremental builds don't re-scan unchanged files.
-    pub fn load_file_secret_cache(&self) -> Result<HashMap<String, (String, Vec<String>)>> {
+    /// Per-file cached secret flag (`has_secrets`, never plaintext!) keyed by `dep_sig` so unchanged
+    /// clean files are skipped while secret-bearing files are re-scanned in memory on demand.
+    pub fn load_file_secret_cache(&self) -> Result<HashMap<String, (String, bool)>> {
         let mut map = HashMap::new();
         let has_tbl: bool = self
             .conn
@@ -1195,24 +1203,40 @@ impl Database {
         if !has_tbl {
             return Ok(map);
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, dep_sig, secrets_json FROM file_secret_cache")?;
-        let rows = stmt.query_map([], |r| {
-            let path: String = r.get(0)?;
-            let dep_sig: String = r.get(1)?;
-            let sec_json: String = r.get(2)?;
-            let secrets: Vec<String> = parse_json_col(&sec_json, 2)?;
-            Ok((path, dep_sig, secrets))
-        })?;
-        for r in rows {
-            let (p, sig, secs) = r?;
-            map.insert(p, (sig, secs));
+        if table_has_column(&self.conn, "file_secret_cache", "has_secrets")? {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, dep_sig, has_secrets FROM file_secret_cache")?;
+            let rows = stmt.query_map([], |r| {
+                let path: String = r.get(0)?;
+                let dep_sig: String = r.get(1)?;
+                let has_secrets: i64 = r.get(2)?;
+                Ok((path, dep_sig, has_secrets != 0))
+            })?;
+            for r in rows {
+                let (p, sig, flag) = r?;
+                map.insert(p, (sig, flag));
+            }
+        } else if table_has_column(&self.conn, "file_secret_cache", "secrets_json")? {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, dep_sig, secrets_json FROM file_secret_cache")?;
+            let rows = stmt.query_map([], |r| {
+                let path: String = r.get(0)?;
+                let dep_sig: String = r.get(1)?;
+                let sec_json: String = r.get(2)?;
+                let secrets: Vec<String> = parse_json_col(&sec_json, 2)?;
+                Ok((path, dep_sig, !secrets.is_empty()))
+            })?;
+            for r in rows {
+                let (p, sig, flag) = r?;
+                map.insert(p, (sig, flag));
+            }
         }
         Ok(map)
     }
 
-    pub fn upsert_file_secret_cache(&mut self, entries: &[(String, String, Vec<String>)]) -> Result<()> {
+    pub fn upsert_file_secret_cache(&mut self, entries: &[(String, String, bool)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -1221,30 +1245,86 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut ins = tx.prepare(
-                "INSERT INTO file_secret_cache (path, dep_sig, secrets_json)
+                "INSERT INTO file_secret_cache (path, dep_sig, has_secrets)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(path) DO UPDATE SET
                    dep_sig = excluded.dep_sig,
-                   secrets_json = excluded.secrets_json",
+                   has_secrets = excluded.has_secrets",
             )?;
-            for (path, sig, secs) in entries {
-                ins.execute(params![path, sig, serde_json::to_string(secs)?])?;
+            for (path, sig, has_secrets) in entries {
+                let flag: i64 = if *has_secrets { 1 } else { 0 };
+                ins.execute(params![path, sig, flag])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Audit ALL persisted tables (`sessions`, `source_records`, `entity_edges`, `topic_pages`, `sessions_fts`)
-    /// for credential leaks. Optionally also checks against a collected `Redactor` secret set.
-    pub fn scan_db_for_leaks(&self) -> Result<(usize, Vec<(String, Vec<String>)>)> {
+    pub fn has_legacy_plaintext_secret_cache(&self) -> Result<bool> {
+        if !table_has_column(&self.conn, "file_secret_cache", "secrets_json")? {
+            return Ok(false);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT secrets_json FROM file_secret_cache")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let sec_json = r?;
+            let non_empty = serde_json::from_str::<Vec<String>>(&sec_json)
+                .map(|v| !v.is_empty())
+                .unwrap_or_else(|_| !sec_json.trim().is_empty() && sec_json.trim() != "[]");
+            if non_empty {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Scrub legacy plaintext `file_secret_cache.secrets_json` from an existing DB (e.g. migration backup).
+    /// Drops the legacy table, vacuums, and removes SQLite sidecar files so no plaintext lingers on disk.
+    pub fn scrub_legacy_secret_cache_at_path(db_path: &Path) -> Result<bool> {
+        if !db_path.exists() {
+            return Ok(false);
+        }
+        let scrubbed = {
+            let conn = Connection::open(db_path)
+                .with_context(|| format!("failed to open sqlite db for scrubbing at {}", db_path.display()))?;
+            if !table_has_column(&conn, "file_secret_cache", "secrets_json")? {
+                false
+            } else {
+                conn.execute_batch(
+                    "PRAGMA busy_timeout = 5000;
+                     PRAGMA secure_delete = ON;
+                     PRAGMA journal_mode = DELETE;
+                     DELETE FROM file_secret_cache;
+                     DROP TABLE IF EXISTS file_secret_cache;
+                     VACUUM;",
+                )?;
+                true
+            }
+        };
+        if scrubbed {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                if sidecar.exists() {
+                    let _ = fs::remove_file(&sidecar);
+                }
+            }
+        }
+        Ok(scrubbed)
+    }
+
+    /// Audit ALL persisted tables (`sessions`, `source_records`, `entity_edges`, `topic_pages`,
+    /// `sessions_fts`, and any legacy `file_secret_cache.secrets_json`) for credential leaks.
+    /// Optionally also checks against a collected `Redactor` secret set.
+    pub fn scan_db_for_leaks(&self) -> Result<(usize, Vec<DbLeakEntry>)> {
         self.scan_db_for_leaks_with_redactor(None)
     }
 
     pub fn scan_db_for_leaks_with_redactor(
         &self,
         redactor: Option<&Redactor>,
-    ) -> Result<(usize, Vec<(String, Vec<String>)>)> {
+    ) -> Result<(usize, Vec<DbLeakEntry>)> {
         let mut checked = 0usize;
         let mut leaks = Vec::new();
         let scan_blob = |blob: &str| -> Vec<String> {
@@ -1381,8 +1461,44 @@ impl Database {
             }
         }
 
+        // Audit legacy `file_secret_cache.secrets_json` (never emit plaintext secret values!).
+        if table_has_column(&self.conn, "file_secret_cache", "secrets_json")? {
+            let mut fsc_stmt = self
+                .conn
+                .prepare("SELECT path, secrets_json FROM file_secret_cache")?;
+            let fsc_rows = fsc_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in fsc_rows {
+                let (path, sec_json) = row?;
+                checked += 1;
+                let has_entries = serde_json::from_str::<Vec<String>>(&sec_json)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or_else(|_| !sec_json.trim().is_empty() && sec_json.trim() != "[]");
+                let mut cats = scan_blob(&sec_json);
+                if has_entries || !cats.is_empty() {
+                    if !cats.iter().any(|c| c == "legacy_plaintext_secret_cache") {
+                        cats.push("legacy_plaintext_secret_cache".to_string());
+                    }
+                    leaks.push((format!("db:file_secret_cache/{path}"), cats));
+                }
+            }
+        }
+
         Ok((checked, leaks))
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for r in rows {
+        if r? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn open_immutable_uri(db_path: &Path) -> Result<Connection> {

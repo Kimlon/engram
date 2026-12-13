@@ -177,15 +177,23 @@ impl Config {
             .join("config.json")
     }
 
-    /// Load config. When an explicit `--config` path is passed and `allow_missing_explicit` is
-    /// false, a missing file returns an error instead of silently falling back to global discovery.
-    /// `ENGRAM_KB` only applies when no explicit `--config` path was passed (explicit `--kb`
+    /// Load config. When an explicit `--config` path or non-empty `ENGRAM_CONFIG` env var is passed
+    /// and `allow_missing_explicit` is false, a missing file returns an error instead of silently
+    /// falling back to global discovery.
+    /// `ENGRAM_KB` only applies when no explicit config path was passed (explicit `--kb`
     /// always overrides via `kb_dir`).
     pub fn load_with_mode(path: Option<&Path>, allow_missing_explicit: bool) -> Result<Self> {
-        let is_explicit = path.is_some();
+        let env_cfg = env::var("ENGRAM_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_explicit = path.is_some() || env_cfg.is_some();
         let cfg_path = match path {
             Some(p) => expand_tilde(&p.to_string_lossy()),
-            None => Self::default_config_path(),
+            None => match env_cfg {
+                Some(ref p) => expand_tilde(p),
+                None => Self::default_config_path(),
+            },
         };
         let mut cfg = if cfg_path.exists() {
             let text = fs::read_to_string(&cfg_path)
@@ -200,7 +208,7 @@ impl Config {
             })?
         } else if is_explicit && !allow_missing_explicit {
             bail!(
-                "explicit config file does not exist: {} (run `engram init --config {}` to create it)",
+                "explicit config file does not exist: {} (pass valid --config / ENGRAM_CONFIG or run `engram init --config {}` to create it)",
                 cfg_path.display(),
                 cfg_path.display()
             );
@@ -266,7 +274,7 @@ impl Config {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("config.json");
-        let tmp = cfg_path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+        let tmp = cfg_path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
         fs::write(&tmp, &body)?;
         fs::rename(&tmp, &cfg_path)?;
         Ok(cfg_path)

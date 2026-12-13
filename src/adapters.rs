@@ -418,10 +418,44 @@ fn read_json_checked(path: &Path) -> Result<Value> {
     serde_json::from_str(&text).with_context(|| format!("invalid JSON in {}", path.display()))
 }
 
+#[derive(Debug)]
+pub enum ParseOutcome {
+    Sessions(Vec<RawSession>),
+    Excluded,
+    Empty,
+}
+
+fn has_malformed_json_line(path: &Path) -> Result<bool> {
+    let mut bad = false;
+    for_each_lossy_line(path, |line| {
+        if bad || line.trim().is_empty() {
+            return;
+        }
+        if serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+            bad = true;
+        }
+    })?;
+    Ok(bad)
+}
+
+fn outcome_from_session(opt: Option<RawSession>) -> ParseOutcome {
+    match opt {
+        Some(s) => ParseOutcome::Sessions(vec![s]),
+        None => ParseOutcome::Empty,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Antigravity Native Adapter
 // ---------------------------------------------------------------------------
 pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
+    match parse_antigravity_outcome(path)? {
+        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+    }
+}
+
+fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
     let sid = path
         .ancestors()
         .nth(3)
@@ -435,14 +469,23 @@ pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
     let mut start = None;
     let mut end = None;
     let mut msgs = 0usize;
+    let mut non_empty_lines = 0usize;
+    let mut valid_json_lines = 0usize;
+    let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
+        if line.trim().is_empty() {
+            return;
+        }
+        non_empty_lines += 1;
         if !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
             return;
         };
+        valid_json_lines += 1;
         let Some(rtype) = rec.get("type").and_then(|v| v.as_str()) else {
             return;
         };
@@ -475,7 +518,22 @@ pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
         }
     })?;
 
-    Ok(make_session(
+    if prompts.is_empty() && asst.is_empty() {
+        if bad_json_lines > 0 {
+            bail!(
+                "incomplete or malformed JSONL in {} ({bad_json_lines} malformed line(s), 0 messages)",
+                path.display()
+            );
+        }
+        if non_empty_lines > 0 && valid_json_lines == 0 && has_malformed_json_line(path)? {
+            bail!(
+                "incomplete or malformed JSONL in {} (0 valid records)",
+                path.display()
+            );
+        }
+    }
+
+    Ok(outcome_from_session(make_session(
         path,
         "antigravity",
         sid,
@@ -487,7 +545,7 @@ pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
         end,
         msgs,
         20,
-    ))
+    )))
 }
 
 fn extract_antigravity_user_request(raw: &str) -> &str {
@@ -507,6 +565,13 @@ fn extract_antigravity_user_request(raw: &str) -> &str {
 // 2. Codex CLI / Desktop JSONL (turn-aware dedup of event_msg + response_item)
 // ---------------------------------------------------------------------------
 pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
+    match parse_codex_outcome(path)? {
+        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+    }
+}
+
+fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sid = CODEX_UUID_RE
         .captures(fname)
@@ -523,11 +588,15 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     let mut is_subagent = false;
     // Tracks whether the current turn already recorded a user prompt via `event_msg` before any assistant reply
     let mut last_event_prompt_pending: Option<String> = None;
+    let mut non_empty_lines = 0usize;
+    let mut valid_json_lines = 0usize;
+    let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
-        if is_subagent {
+        if is_subagent || line.trim().is_empty() {
             return;
         }
+        non_empty_lines += 1;
         if !line.contains("\"response_item\"")
             && !line.contains("\"session_meta\"")
             && !line.contains("\"user_message\"")
@@ -535,8 +604,10 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
             return;
         };
+        valid_json_lines += 1;
         update_range(&mut start, &mut end, parse_ts(rec.get("timestamp")));
         let t = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let Some(p) = rec.get("payload").and_then(|v| v.as_object()) else {
@@ -603,7 +674,7 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
                 if role == "user" {
                     // Deduplicate ONLY against an immediately preceding event_msg in the same turn
                     // (including when response_item wraps context around event_msg).
-                    let is_dup = last_event_prompt_pending.as_deref().map_or(false, |prev| {
+                    let is_dup = last_event_prompt_pending.as_deref().is_some_and(|prev| {
                         prev == trimmed || trimmed.contains(prev) || prev.contains(trimmed)
                     });
                     if !is_dup {
@@ -622,10 +693,25 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     })?;
 
     if is_subagent {
-        return Ok(None);
+        return Ok(ParseOutcome::Excluded);
     }
 
-    Ok(make_session(
+    if prompts.is_empty() && asst.is_empty() {
+        if bad_json_lines > 0 {
+            bail!(
+                "incomplete or malformed JSONL in {} ({bad_json_lines} malformed line(s), 0 messages)",
+                path.display()
+            );
+        }
+        if non_empty_lines > 0 && valid_json_lines == 0 && has_malformed_json_line(path)? {
+            bail!(
+                "incomplete or malformed JSONL in {} (0 valid records)",
+                path.display()
+            );
+        }
+    }
+
+    Ok(outcome_from_session(make_session(
         path,
         "codex",
         sid,
@@ -637,7 +723,7 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
         end,
         msgs,
         20,
-    ))
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -693,11 +779,9 @@ fn codex_catalog(db_path: &Path) -> Result<HashMap<String, (String, String)>> {
         let cwd = value_ref_to_string(r.get_ref(2)?).unwrap_or_default();
         Ok((tid, title, cwd))
     })?;
-    for row in rows {
-        if let Ok((tid, title, cwd)) = row {
-            if !tid.is_empty() {
-                map.insert(tid, (title, cwd));
-            }
+    for (tid, title, cwd) in rows.flatten() {
+        if !tid.is_empty() {
+            map.insert(tid, (title, cwd));
         }
     }
     Ok(map)
@@ -770,6 +854,13 @@ pub fn parse_codex_db(path: &Path) -> Result<Vec<RawSession>> {
 // 4. Claude Code JSONL
 // ---------------------------------------------------------------------------
 pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
+    match parse_claude_outcome(path)? {
+        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+    }
+}
+
+fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut sid = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -782,12 +873,14 @@ pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
     let mut start = None;
     let mut end = None;
     let mut msgs = 0usize;
+    let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
         if line.trim().is_empty() {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
             return;
         };
         update_range(&mut start, &mut end, parse_ts(rec.get("timestamp")));
@@ -843,9 +936,16 @@ pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
         }
     })?;
 
-    Ok(make_session(
+    if prompts.is_empty() && asst.is_empty() && bad_json_lines > 0 {
+        bail!(
+            "incomplete or malformed JSONL in {} ({bad_json_lines} malformed line(s), 0 messages)",
+            path.display()
+        );
+    }
+
+    Ok(outcome_from_session(make_session(
         path, "claude", sid, title, cwd, prompts, asst, start, end, msgs, 20,
-    ))
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -965,6 +1065,13 @@ fn workbuddy_catalog_lookup(jsonl_path: &Path, sid: &str) -> Option<(String, Str
 }
 
 pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
+    match parse_workbuddy_outcome(path)? {
+        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+    }
+}
+
+fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut sid = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -977,12 +1084,14 @@ pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
     let mut start = None;
     let mut end = None;
     let mut msgs = 0usize;
+    let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
         if line.trim().is_empty() {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
             return;
         };
         update_range(
@@ -1078,6 +1187,13 @@ pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
         }
     })?;
 
+    if prompts.is_empty() && asst.is_empty() && bad_json_lines > 0 {
+        bail!(
+            "incomplete or malformed JSONL in {} ({bad_json_lines} malformed line(s), 0 messages)",
+            path.display()
+        );
+    }
+
     // Enrich title & cwd from `~/.workbuddy/workbuddy.db` when present:
     // user-edited `custom_title` takes highest priority, otherwise fall back to `ai-title` -> DB `title`.
     if let Some((custom_title, db_title, db_cwd)) = workbuddy_catalog_lookup(path, &sid) {
@@ -1091,9 +1207,9 @@ pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
         }
     }
 
-    Ok(make_session(
+    Ok(outcome_from_session(make_session(
         path, "workbuddy", sid, title, cwd, prompts, asst, start, end, msgs, 15,
-    ))
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1806,12 +1922,14 @@ pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
     let mut start = None;
     let mut end = None;
     let mut n = 0usize;
+    let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
         if line.trim().is_empty() {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
             return;
         };
         let Some((is_user, text, ts)) = generic_record(&rec) else {
@@ -1828,6 +1946,13 @@ pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
             asst.push(text);
         }
     })?;
+
+    if prompts.is_empty() && asst.is_empty() && bad_json_lines > 0 {
+        bail!(
+            "incomplete or malformed JSONL in {} ({bad_json_lines} malformed line(s), 0 messages)",
+            path.display()
+        );
+    }
 
     Ok(make_session(
         path,
@@ -1940,9 +2065,17 @@ pub fn sniff(path: &Path) -> &'static str {
 
 /// Checked session parser: enforces regular-file & size caps uniformly for ALL routes,
 /// honors explicit `hint_agent` BEFORE sniffing, and propagates I/O/SQLite errors.
-pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Vec<RawSession>> {
+pub fn iter_sessions_with_outcome(
+    path: &Path,
+    hint_agent: Option<&str>,
+) -> Result<ParseOutcome> {
     if path.is_dir() {
-        return parse_opencode_dir(path);
+        let sessions = parse_opencode_dir(path)?;
+        return Ok(if sessions.is_empty() {
+            ParseOutcome::Empty
+        } else {
+            ParseOutcome::Sessions(sessions)
+        });
     }
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("failed stat on {}", path.display()))?;
@@ -1954,11 +2087,7 @@ pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Ve
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let max_bytes = match ext.as_str() {
-        "sqlite" | "db" => MAX_SQLITE_BYTES,
-        "jsonl" => MAX_JSONL_BYTES,
-        _ => MAX_JSON_BYTES,
-    };
+    let max_bytes = size_cap_for(path);
     if meta.len() > max_bytes {
         bail!(
             "source file {} exceeds size cap ({} > {} bytes)",
@@ -1975,6 +2104,15 @@ pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Ve
         _ => sniff(path),
     };
 
+    let wrap_many = |res: Result<Vec<RawSession>>| -> Result<ParseOutcome> {
+        let v = res?;
+        Ok(if v.is_empty() {
+            ParseOutcome::Empty
+        } else {
+            ParseOutcome::Sessions(v)
+        })
+    };
+
     match mode {
         "codex_db" => {
             if path
@@ -1983,24 +2121,31 @@ pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Ve
                 .map(|s| s.contains("thread_history"))
                 .unwrap_or(false)
             {
-                parse_codex_db(path)
+                wrap_many(parse_codex_db(path))
             } else {
-                Ok(Vec::new())
+                Ok(ParseOutcome::Empty)
             }
         }
-        "chatgpt" => parse_chatgpt_many(path),
-        "claude_web" => parse_claude_web_many(path),
-        "antigravity" => Ok(parse_antigravity(path)?.into_iter().collect()),
-        "codex" => Ok(parse_codex(path)?.into_iter().collect()),
-        "claude" => Ok(parse_claude(path)?.into_iter().collect()),
-        "gemini" => Ok(parse_gemini(path, "gemini")?.into_iter().collect()),
-        "qwen" => Ok(parse_gemini(path, "qwen")?.into_iter().collect()),
-        "workbuddy" => Ok(parse_workbuddy(path)?.into_iter().collect()),
-        "copilot" => Ok(parse_copilot(path)?.into_iter().collect()),
-        "aider" => Ok(parse_aider_md(path)?.into_iter().collect()),
-        "continue" => Ok(parse_continue(path)?.into_iter().collect()),
-        "cline" => Ok(parse_cline(path)?.into_iter().collect()),
-        _ => Ok(parse_generic(path)?.into_iter().collect()),
+        "chatgpt" => wrap_many(parse_chatgpt_many(path)),
+        "claude_web" => wrap_many(parse_claude_web_many(path)),
+        "antigravity" => parse_antigravity_outcome(path),
+        "codex" => parse_codex_outcome(path),
+        "claude" => parse_claude_outcome(path),
+        "gemini" => Ok(outcome_from_session(parse_gemini(path, "gemini")?)),
+        "qwen" => Ok(outcome_from_session(parse_gemini(path, "qwen")?)),
+        "workbuddy" => parse_workbuddy_outcome(path),
+        "copilot" => Ok(outcome_from_session(parse_copilot(path)?)),
+        "aider" => Ok(outcome_from_session(parse_aider_md(path)?)),
+        "continue" => Ok(outcome_from_session(parse_continue(path)?)),
+        "cline" => Ok(outcome_from_session(parse_cline(path)?)),
+        _ => Ok(outcome_from_session(parse_generic(path)?)),
+    }
+}
+
+pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Vec<RawSession>> {
+    match iter_sessions_with_outcome(path, hint_agent)? {
+        ParseOutcome::Sessions(v) => Ok(v),
+        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(Vec::new()),
     }
 }
 
@@ -2113,27 +2258,71 @@ pub fn default_roots() -> Vec<(&'static str, PathBuf)> {
     roots
 }
 
-fn within_size_cap(p: &Path) -> bool {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkippedSourceFile {
+    pub agent: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub limit_bytes: u64,
+    pub explicit_source: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveryReport {
+    pub sources: Vec<DiscoveredSource>,
+    pub skipped_files: Vec<SkippedSourceFile>,
+    pub explicit_roots_all_skipped: Vec<PathBuf>,
+}
+
+fn size_cap_for(p: &Path) -> u64 {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "sqlite" | "db" => MAX_SQLITE_BYTES,
+        "jsonl" => MAX_JSONL_BYTES,
+        _ => MAX_JSON_BYTES,
+    }
+}
+
+fn check_size_cap(
+    p: &Path,
+    agent: &str,
+    explicit_source: bool,
+    skipped: &mut Vec<SkippedSourceFile>,
+) -> bool {
     let Ok(meta) = fs::symlink_metadata(p) else {
         return false;
     };
     if !meta.file_type().is_file() {
         return false;
     }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let limit = match ext.as_str() {
-        "sqlite" | "db" => MAX_SQLITE_BYTES,
-        "jsonl" => MAX_JSONL_BYTES,
-        _ => MAX_JSON_BYTES,
-    };
-    meta.len() <= limit
+    let limit = size_cap_for(p);
+    if meta.len() <= limit {
+        return true;
+    }
+    if !skipped.iter().any(|s| s.path == p) {
+        skipped.push(SkippedSourceFile {
+            agent: agent.to_string(),
+            path: p.to_path_buf(),
+            size_bytes: meta.len(),
+            limit_bytes: limit,
+            explicit_source,
+            reason: format!("exceeds size limit ({} bytes > {} bytes)", meta.len(), limit),
+        });
+    }
+    false
 }
 
-fn walk_generic(root: &Path) -> Vec<PathBuf> {
+fn walk_generic(
+    root: &Path,
+    agent: &str,
+    explicit_source: bool,
+    skipped: &mut Vec<SkippedSourceFile>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
         let p = entry.path();
@@ -2152,7 +2341,7 @@ fn walk_generic(root: &Path) -> Vec<PathBuf> {
         if ext != "jsonl" && ext != "json" && ext != "md" {
             continue;
         }
-        if within_size_cap(p) {
+        if check_size_cap(p, agent, explicit_source, skipped) {
             out.push(p.to_path_buf());
         }
     }
@@ -2161,12 +2350,17 @@ fn walk_generic(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
+fn files_under(
+    root: &Path,
+    agent: &str,
+    explicit_source: bool,
+    skipped: &mut Vec<SkippedSourceFile>,
+) -> Vec<PathBuf> {
     if !root.exists() {
         return Vec::new();
     }
     if root.is_file() {
-        return if within_size_cap(root) {
+        return if check_size_cap(root, agent, explicit_source, skipped) {
             vec![root.to_path_buf()]
         } else {
             Vec::new()
@@ -2182,7 +2376,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                         .join(".system_generated")
                         .join("logs")
                         .join("transcript.jsonl");
-                    if within_size_cap(&cand) {
+                    if check_size_cap(&cand, agent, explicit_source, skipped) {
                         got.push(cand);
                     }
                 }
@@ -2191,9 +2385,12 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
         "codex" => {
             for e in WalkDir::new(root).max_depth(6).into_iter().flatten() {
                 let p = e.path();
-                if e.file_type().is_file() && within_size_cap(p) {
+                if e.file_type().is_file() {
                     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                    if name.starts_with("rollout-")
+                        && name.ends_with(".jsonl")
+                        && check_size_cap(p, agent, explicit_source, skipped)
+                    {
                         got.push(p.to_path_buf());
                     }
                 }
@@ -2204,7 +2401,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                 let p = e.path();
                 if e.file_type().is_file()
                     && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2217,7 +2414,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
                     && p.parent().and_then(|x| x.file_name()).and_then(|s| s.to_str())
                         == Some("chats")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2228,7 +2425,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                 let p = e.path();
                 if e.file_type().is_file()
                     && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2240,7 +2437,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                 if e.file_type().is_file()
                     && p.file_name().and_then(|s| s.to_str())
                         == Some("api_conversation_history.json")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2253,7 +2450,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
                     && p.parent().and_then(|x| x.file_name()).and_then(|s| s.to_str())
                         == Some("chatSessions")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2264,7 +2461,7 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
                 let p = e.path();
                 if e.file_type().is_file()
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && within_size_cap(p)
+                    && check_size_cap(p, agent, explicit_source, skipped)
                 {
                     got.push(p.to_path_buf());
                 }
@@ -2280,18 +2477,20 @@ fn files_under(root: &Path, agent: &str) -> Vec<PathBuf> {
     }
 
     if got.is_empty() && !matches!(agent, "antigravity" | "copilot" | "cline" | "opencode") {
-        got = walk_generic(root);
+        got = walk_generic(root, agent, explicit_source, skipped);
     }
     got.sort();
     got.dedup();
     got
 }
 
-pub fn discover(extra: &[SourceConfig], use_defaults: bool) -> Vec<DiscoveredSource> {
-    let mut out = Vec::new();
+pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> DiscoveryReport {
+    let mut sources = Vec::new();
+    let mut skipped_files = Vec::new();
+    let mut explicit_roots_all_skipped = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut add = |agent: &str, root: PathBuf| {
+    let mut add = |agent: &str, root: PathBuf, explicit_source: bool| {
         let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let mut key = format!("{}:{}", agent, canon.display());
         if cfg!(windows) {
@@ -2300,24 +2499,35 @@ pub fn discover(extra: &[SourceConfig], use_defaults: bool) -> Vec<DiscoveredSou
         if !seen.insert(key) {
             return;
         }
-        let files = files_under(&root, agent);
+        let skipped_before = skipped_files.len();
+        let files = files_under(&root, agent, explicit_source, &mut skipped_files);
         if !files.is_empty() {
-            out.push(DiscoveredSource {
+            sources.push(DiscoveredSource {
                 agent: agent.to_string(),
                 root,
                 files,
             });
+        } else if explicit_source && skipped_files.len() > skipped_before {
+            explicit_roots_all_skipped.push(root);
         }
     };
 
     if use_defaults {
         for (agent, root) in default_roots() {
-            add(agent, root);
+            add(agent, root, false);
         }
     }
     for item in extra {
         let root = expand_tilde(&item.root);
-        add(&item.agent, root);
+        add(&item.agent, root, true);
     }
-    out
+    DiscoveryReport {
+        sources,
+        skipped_files,
+        explicit_roots_all_skipped,
+    }
+}
+
+pub fn discover(extra: &[SourceConfig], use_defaults: bool) -> Vec<DiscoveredSource> {
+    discover_with_report(extra, use_defaults).sources
 }
