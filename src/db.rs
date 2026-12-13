@@ -1374,6 +1374,14 @@ impl Database {
                 None => Redactor::scan(blob),
             }
         };
+        // JSON escapes can turn a trailing newline into part of a value or
+        // hide a quoted value. Scan the same message boundaries used at ingest.
+        let scan_messages = |encoded: &str| -> Vec<String> {
+            match serde_json::from_str::<Vec<String>>(encoded) {
+                Ok(messages) => messages.iter().flat_map(|text| scan_blob(text)).collect(),
+                Err(_) => scan_blob(encoded),
+            }
+        };
 
         let mut stmt = self.conn.prepare(
             "SELECT canonical_id, id, title, cwd, source_path, raw_md_path,
@@ -1401,10 +1409,11 @@ impl Database {
         for row in rows {
             let (cid, id, title, cwd, sp, rmp, p, a, c, art, tags, ents, pages) = row?;
             checked += 1;
-            let blob = format!(
-                "{id}\n{title}\n{cwd}\n{sp}\n{rmp}\n{p}\n{a}\n{c}\n{art}\n{tags}\n{ents}\n{pages}"
-            );
-            let hits = scan_blob(&blob);
+            let blob =
+                format!("{id}\n{title}\n{cwd}\n{sp}\n{rmp}\n{c}\n{art}\n{tags}\n{ents}\n{pages}");
+            let mut hits = scan_blob(&blob);
+            hits.extend(scan_messages(&p));
+            hits.extend(scan_messages(&a));
             if !hits.is_empty() {
                 leaks.push((format!("db:sessions/{cid}"), hits));
             }
@@ -1428,8 +1437,9 @@ impl Database {
         for row in sr_rows {
             let (sp, cid, nid, title, cwd, p, a) = row?;
             checked += 1;
-            let blob = format!("{sp}\n{nid}\n{title}\n{cwd}\n{p}\n{a}");
-            let hits = scan_blob(&blob);
+            let mut hits = scan_blob(&format!("{sp}\n{nid}\n{title}\n{cwd}"));
+            hits.extend(scan_messages(&p));
+            hits.extend(scan_messages(&a));
             if !hits.is_empty() {
                 leaks.push((format!("db:source_records/{cid}"), hits));
             }

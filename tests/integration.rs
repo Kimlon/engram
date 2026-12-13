@@ -1049,6 +1049,50 @@ fn jsonl_escaped_quote_cross_batch_secret_and_source_records_lint() {
 }
 
 #[test]
+fn lint_scans_decoded_message_text_instead_of_json_escapes() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("rollout-lint.jsonl");
+    let kb = dir.path().join("kb");
+    write_codex_jsonl(
+        &src,
+        "lint",
+        "/repo/test",
+        1_765_000_000,
+        &[("Review a type", "OK")],
+    );
+    let cfg = Config {
+        sources: vec![SourceConfig {
+            agent: "codex".into(),
+            root: src.to_string_lossy().into_owned(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    let db = Database::open(&kb).unwrap();
+    for (table, replies) in [
+        ("source_records", "asst_json"),
+        ("sessions", "asst_tail_json"),
+    ] {
+        let update = format!("UPDATE {table} SET prompts_json = ?1, {replies} = ?2");
+        let code = json!(["token: string\n", "next field"]).to_string();
+        db.conn.execute(&update, [&code, &code]).unwrap();
+        assert!(
+            db.scan_db_for_leaks().unwrap().1.is_empty(),
+            "{table} flagged escaped newlines"
+        );
+
+        let quoted = json!([r#"password="Fake Test Only 42!""#]).to_string();
+        db.conn.execute(&update, [&code, &quoted]).unwrap();
+        let (_, leaks) = db.scan_db_for_leaks().unwrap();
+        assert_eq!(leaks.len(), 1);
+        assert_eq!(leaks[0].0, format!("db:{table}/codex:lint"));
+        assert_eq!(leaks[0].1, ["kv_en_secret×1"]);
+        db.conn.execute(&update, [&code, &code]).unwrap();
+    }
+}
+
+#[test]
 fn crash_recovery_reconciles_sessions_and_staging_force_preserves_live_db_on_error() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
