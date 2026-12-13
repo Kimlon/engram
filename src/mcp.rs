@@ -665,10 +665,14 @@ fn dispatch_tool(
                     })
                 })
                 .collect();
+            let mut build_incomplete = kb_root.join("_system").join("build.intent").exists();
             let stats = KbReadLock::acquire(kb_root)
                 .ok()
                 .and_then(|_l| Database::open_readonly(kb_root).ok())
                 .map(|db| {
+                    if db.ensure_consistent_for_read(kb_root).is_err() {
+                        build_incomplete = true;
+                    }
                     let sessions = db.count_sessions().unwrap_or(0);
                     let topics = db.load_topics(true).unwrap_or_default();
                     let topic_pages = topics.iter().filter(|t| !t.is_archive).count();
@@ -690,6 +694,11 @@ fn dispatch_tool(
                 "stats": stats,
                 "sources": src_summary
             });
+            if build_incomplete {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("build_incomplete".to_string(), Value::Bool(true));
+                }
+            }
             if !discovery.skipped_files.is_empty() {
                 let skipped_summary: Vec<Value> = discovery
                     .skipped_files
@@ -871,7 +880,10 @@ fn dispatch_tool(
             }
             let res = KbReadLock::acquire(kb_root)
                 .and_then(|_l| Database::open_readonly(kb_root))
-                .and_then(|db| db.related_entities(entity, limit));
+                .and_then(|db| {
+                    db.ensure_consistent_for_read(kb_root)?;
+                    db.related_entities(entity, limit)
+                });
             match res {
                 Ok(mut edges) => {
                     for e in &mut edges {

@@ -671,6 +671,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Topics { archives, json } => {
             let _read_lock = KbReadLock::acquire(&kb_root)?;
             let db = Database::open_readonly(&kb_root)?;
+            db.ensure_consistent_for_read(&kb_root)?;
             let topics = db.load_topics(archives)?;
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&topics)?)?;
@@ -749,6 +750,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let _read_lock = KbReadLock::acquire(&kb_root)?;
             let db = Database::open_readonly(&kb_root)?;
+            db.ensure_consistent_for_read(&kb_root)?;
             let edges = db.related_entities(&entity, limit.clamp(1, 100))?;
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&edges)?)?;
@@ -777,6 +779,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Report { json } => {
             let _read_lock = KbReadLock::acquire(&kb_root)?;
             let db = Database::open_readonly(&kb_root)?;
+            db.ensure_consistent_for_read(&kb_root)?;
             let gate = load_gate(&kb_root);
             let topics = db.load_topics(false)?;
             let archives = db.load_topics(true)?;
@@ -874,6 +877,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Stats { json } => {
             let _read_lock = KbReadLock::acquire(&kb_root)?;
             let db = Database::open_readonly(&kb_root)?;
+            db.ensure_consistent_for_read(&kb_root)?;
             let sessions = db.load_all_sessions()?;
             let topics = db.load_topics(true)?;
             let gate = load_gate(&kb_root);

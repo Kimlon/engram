@@ -2144,7 +2144,8 @@ fn v101_secret_cache_never_stores_plaintext_handles_cross_file_offline_and_legac
 
 #[test]
 fn v101_unified_deletion_and_offline_protection_across_force_migration_and_mcp() {
-    assert_eq!(engram::db::SCHEMA_VERSION, "2");
+    assert_eq!(engram::db::SCHEMA_VERSION, "3");
+    assert_ne!(engram::db::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"));
 
     let dir = TempDir::new().unwrap();
     let src_a = dir.path().join("src_a");
@@ -2743,4 +2744,375 @@ fn v101_deleting_empty_or_subagent_files_does_not_trip_circuit_breaker() {
     .unwrap();
     assert_eq!(b_force.sessions_total, 3);
     assert_eq!(b_force.sessions_deleted, 0);
+}
+
+#[test]
+fn v110_truly_incremental_wiki_preserves_unrelated_pages_and_same_length_content_hash() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    // Build 4 distinct topic clusters (3 sessions each -> 4 separate topic pages).
+    let topics = ["rustasync", "sqlitewal", "k8singress", "reactquery"];
+    for (ti, tok) in topics.iter().enumerate() {
+        for j in 0..3 {
+            let sid = format!("t{ti}-{j}");
+            write_codex_jsonl(
+                &src.join(format!("rollout-{sid}.jsonl")),
+                &sid,
+                &format!("/repo/{tok}"),
+                1_765_000_000 + (ti as i64) * 1000 + (j as i64) * 60,
+                &[(
+                    &format!("Deep dive {tok} architecture"),
+                    "结论：InitialBodyToken_AAAA 正常。",
+                )],
+            );
+        }
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.sessions_total, 12);
+    assert!(b1.topic_pages >= 4);
+
+    let db1 = Database::open_readonly(&kb).unwrap();
+    let old_hash = db1
+        .get_session_by_id_or_prefix("t0-0")
+        .unwrap()
+        .unwrap()
+        .content_hash;
+    let all_topics = db1.load_topics(false).unwrap();
+    drop(db1);
+
+    let mut mtimes_before = Vec::new();
+    for t in &all_topics {
+        let m = fs::metadata(kb.join(&t.file_path))
+            .unwrap()
+            .modified()
+            .unwrap();
+        mtimes_before.push((t.slug.clone(), kb.join(&t.file_path), m));
+    }
+
+    // Sleep so filesystem mtime granularity (even 1s/10ms) clearly distinguishes rewritten files.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Make a SAME-LENGTH edit to only `t0-0` assistant reply!
+    write_codex_jsonl(
+        &src.join("rollout-t0-0.jsonl"),
+        "t0-0",
+        "/repo/rustasync",
+        1_765_000_000,
+        &[(
+            "Deep dive rustasync architecture",
+            "结论：UpdatedBodyToken_BBBB 正常。",
+        )],
+    );
+
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.files_parsed, 1);
+    assert_eq!(b2.files_skipped_cached, 11);
+
+    let db2 = Database::open_readonly(&kb).unwrap();
+    let new_hash = db2
+        .get_session_by_id_or_prefix("t0-0")
+        .unwrap()
+        .unwrap()
+        .content_hash;
+    assert_ne!(
+        old_hash, new_hash,
+        "same-length body edit must invalidate content_hash"
+    );
+
+    let mut preserved = 0usize;
+    for (_slug, path, before) in &mtimes_before {
+        let after = fs::metadata(path).unwrap().modified().unwrap();
+        if after == *before {
+            preserved += 1;
+        }
+    }
+    assert!(
+        preserved >= mtimes_before.len() / 2,
+        "expected unrelated topic pages to NOT be rewritten (preserved {preserved}/{})",
+        mtimes_before.len()
+    );
+}
+
+#[test]
+fn v110_parser_version_upgrade_and_codex_dual_source_subagent_unification() {
+    let dir = TempDir::new().unwrap();
+    let codex_jsonl_dir = dir.path().join("codex_sessions");
+    let codex_db_dir = dir.path().join("codex_db");
+    let agy_dir = dir.path().join("agy_brain");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&codex_jsonl_dir).unwrap();
+    fs::create_dir_all(&codex_db_dir).unwrap();
+    let agy_conv = agy_dir
+        .join("conv-agy-keep")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&agy_conv).unwrap();
+
+    fs::write(
+        agy_conv.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"USER_INPUT","created_at":1765000000,"content":"Keep AGY cached"}),
+            json!({"type":"PLANNER_RESPONSE","created_at":1765000005,"content":"结论：Antigravity 保持缓存。"})
+        ),
+    )
+    .unwrap();
+
+    // Parent thread in BOTH Codex JSONL & Codex SQLite, plus subagent thread in BOTH!
+    write_codex_jsonl(
+        &codex_jsonl_dir.join("rollout-parent-1.jsonl"),
+        "parent-1",
+        "/repo/main",
+        1_765_000_010,
+        &[("Parent prompt", "结论：保留父会话。")],
+    );
+    write_codex_sqlite(
+        &codex_db_dir,
+        "parent-1",
+        "Parent SQLite",
+        "/repo/main",
+        &[("userMessage", "Parent prompt")],
+    );
+
+    let sub_jsonl = codex_jsonl_dir.join("rollout-sub-dual.jsonl");
+    fs::write(
+        &sub_jsonl,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","timestamp":1765000020,"payload":{"session_id":"sub-dual","source":{"subagent":"worker"}}}),
+            json!({"type":"response_item","timestamp":1765000021,"payload":{"type":"message","role":"user","content":"Subagent dual task"}})
+        ),
+    )
+    .unwrap();
+    write_codex_sqlite(
+        &codex_db_dir,
+        "sub-dual",
+        "Subagent SQLite leak",
+        "/repo/main",
+        &[
+            ("userMessage", "Subagent dual task"),
+            ("agentMessage", "结论：不应从 SQLite 收录子代理。"),
+        ],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![
+            SourceConfig {
+                agent: "antigravity".to_string(),
+                root: agy_dir.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: codex_jsonl_dir.to_string_lossy().to_string(),
+            },
+            SourceConfig {
+                agent: "codex".to_string(),
+                root: codex_db_dir
+                    .join("thread_history_1.sqlite")
+                    .to_string_lossy()
+                    .to_string(),
+            },
+        ],
+        sources_only: true,
+        ..Config::default()
+    };
+
+    // 1. Fresh build must exclude `codex:sub-dual` across BOTH JSONL and SQLite!
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(
+        b1.sessions_total, 2,
+        "only agy + codex parent should remain"
+    );
+    let db1 = Database::open_readonly(&kb).unwrap();
+    assert!(db1
+        .get_session_by_id_or_prefix("codex:sub-dual")
+        .unwrap()
+        .is_none());
+    drop(db1);
+
+    // 2. Simulate an older parser_ver = 1 on `sub_jsonl` with an erroneously archived `codex:sub-dual`
+    //    while `agy` stays at current parser_ver -> normal incremental build must re-parse ONLY `sub_jsonl`,
+    //    keep `agy` cache-skipped, and delete `codex:sub-dual`!
+    {
+        let con = Connection::open(kb.join("_system").join("engram.db")).unwrap();
+        con.execute(
+            "UPDATE file_cache SET parser_ver = 1, excluded_ids = '[]', session_ids = '[\"codex:sub-dual\"]' WHERE path = ?1",
+            rusqlite::params![sub_jsonl.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO sessions (
+                canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs, raw_chars, tokens,
+                source_path, raw_md_path, prompts_json, asst_tail_json, conclusions_json,
+                artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
+             ) VALUES (
+                'codex:sub-dual', 'sub-dual', 'codex', 'Old Subagent', 'agent', '/repo/main',
+                1765000020, 1765000021, 1, 10, 5, ?1, 'raw/2025-12/s-dummy.md',
+                '[\"Subagent\"]', '[]', '[]', '[]', '[]', '[]', '[]', 'dummyhash'
+             )",
+            rusqlite::params![sub_jsonl.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    }
+
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(
+        b2.files_parsed, 1,
+        "only outdated parser_ver file should re-parse"
+    );
+    assert!(b2.files_skipped_cached >= 3, "other files must stay cached");
+    assert_eq!(b2.sessions_total, 2);
+    let db2 = Database::open_readonly(&kb).unwrap();
+    assert!(db2
+        .get_session_by_id_or_prefix("codex:sub-dual")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn v110_atomic_staging_failure_preserves_live_files_and_read_guard_blocks_mixed_reads() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    let sess_file = src.join("rollout-s1.jsonl");
+    write_codex_jsonl(
+        &sess_file,
+        "s1",
+        "/repo/atom",
+        1_765_000_000,
+        &[("Old Title V1", "结论：Old Body V1。")],
+    );
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    // Update session to V2 AND introduce a corrupt file so `build --force` fails during staging!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_codex_jsonl(
+        &sess_file,
+        "s1",
+        "/repo/atom",
+        1_765_000_100,
+        &[("New Title V2", "结论：New Body V2。")],
+    );
+    let corrupt_file = src.join("rollout-bad.jsonl");
+    fs::write(&corrupt_file, "{\"type\":\"session_meta\",\"payload\":").unwrap();
+
+    let failed = builder::run_build(
+        &cfg,
+        &kb,
+        &BuildOptions {
+            force: true,
+            quiet: true,
+            allow_prune: false,
+        },
+    );
+    assert!(failed.is_err());
+    assert!(
+        !kb.join("_system").join("staging").exists(),
+        "staging dir must be cleaned up on failure"
+    );
+
+    // Live DB AND live raw/ snapshot must BOTH remain at V1 (no mixed DB + Markdown)!
+    let shown_v1 = show_session(&kb, "codex:s1", "full", 4000)
+        .unwrap()
+        .unwrap();
+    assert!(shown_v1.contains("Old Body V1"));
+    assert!(!shown_v1.contains("New Body V2"));
+    let db = Database::open_readonly(&kb).unwrap();
+    assert!(db
+        .get_session_by_id_or_prefix("codex:s1")
+        .unwrap()
+        .unwrap()
+        .title
+        .contains("Old Title V1"));
+    drop(db);
+
+    // Clean corrupt file, then simulate interrupted build via `build.intent` -> read paths must refuse!
+    fs::remove_file(&corrupt_file).unwrap();
+    fs::write(kb.join("_system").join("build.intent"), "pid=99999\n").unwrap();
+    assert!(recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "Old".to_string(),
+            force_gate: true,
+            ..SearchOptions::default()
+        }
+    )
+    .is_err());
+    assert!(show_session(&kb, "codex:s1", "summary", 2000).is_err());
+    assert!(builder::run_lint(&kb).unwrap().structural_errors >= 1);
+
+    // Incremental build repairs interrupted build cleanly so reads succeed with V2!
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    let shown_v2 = show_session(&kb, "codex:s1", "full", 4000)
+        .unwrap()
+        .unwrap();
+    assert!(shown_v2.contains("New Body V2"));
+}
+
+#[test]
+fn v110_config_only_change_reuses_cleaned_source_records() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    for i in 1..=4 {
+        write_codex_jsonl(
+            &src.join(format!("rollout-c{i}.jsonl")),
+            &format!("c{i}"),
+            "/repo/cfg",
+            1_765_000_000 + i * 60,
+            &[(
+                &format!("Config reuse rust sqlite {i}"),
+                "结论：配置变更复用。",
+            )],
+        );
+    }
+
+    let mut cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.files_parsed, 4);
+    assert_eq!(b1.sessions_total, 4);
+
+    // Change clustering config -> `files_parsed` must be 0 (reuses cached `source_records`!).
+    cfg.clustering.max_topics = 10;
+    let b2 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b2.files_parsed, 0);
+    assert_eq!(b2.files_skipped_cached, 4);
+    assert_eq!(b2.sessions_total, 4);
 }

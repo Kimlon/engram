@@ -6,6 +6,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const INDEX_RULES_VERSION: &str = "1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
     #[serde(default = "default_generic_agent")]
@@ -292,7 +294,7 @@ impl Config {
     pub fn pipeline_fingerprint(&self) -> String {
         let mut h = Sha256::new();
         h.update(b"pipeline-");
-        h.update(env!("CARGO_PKG_VERSION").as_bytes());
+        h.update(INDEX_RULES_VERSION.as_bytes());
         h.update(b"-redact-");
         h.update(REDACT_RULES_VERSION.as_bytes());
         if let Ok(j) = serde_json::to_string(&(
@@ -302,6 +304,17 @@ impl Config {
             &self.read_hint,
             &self.clustering,
         )) {
+            h.update(j.as_bytes());
+        }
+        format!("{:x}", h.finalize())[..16].to_string()
+    }
+
+    /// Stable hash of tokenizer-affecting configuration & indexing rules for clustering term caching.
+    pub fn tokenizer_fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"tok-");
+        h.update(INDEX_RULES_VERSION.as_bytes());
+        if let Ok(j) = serde_json::to_string(&(&self.domain_words, &self.synonyms)) {
             h.update(j.as_bytes());
         }
         format!("{:x}", h.finalize())[..16].to_string()

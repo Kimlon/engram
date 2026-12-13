@@ -18,9 +18,18 @@ use walkdir::WalkDir;
 
 const MAX_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_SQLITE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SQLITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MSG_CHARS: usize = 32_768;
+
+/// Per-client parser rule version. Bump ONLY for clients whose parser behavior changes so upgrades
+/// selectively re-parse affected files without invalidating unaffected client caches.
+pub fn parser_version(agent: &str) -> u32 {
+    match agent {
+        "codex" | "antigravity" => 2,
+        _ => 1,
+    }
+}
 
 static CODEX_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})").unwrap()
@@ -420,7 +429,7 @@ fn read_json_checked(path: &Path) -> Result<Value> {
 #[derive(Debug)]
 pub enum ParseOutcome {
     Sessions(Vec<RawSession>),
-    Excluded,
+    Excluded(Vec<String>),
     Empty,
 }
 
@@ -450,7 +459,7 @@ fn outcome_from_session(opt: Option<RawSession>) -> ParseOutcome {
 pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
     match parse_antigravity_outcome(path)? {
         ParseOutcome::Sessions(mut v) => Ok(v.pop()),
-        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+        ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
 
@@ -566,7 +575,7 @@ fn extract_antigravity_user_request(raw: &str) -> &str {
 pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     match parse_codex_outcome(path)? {
         ParseOutcome::Sessions(mut v) => Ok(v.pop()),
-        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+        ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
 
@@ -616,6 +625,15 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
             "session_meta" => {
                 if !seen_meta {
                     seen_meta = true;
+                    if let Some(id) = p
+                        .get("session_id")
+                        .or_else(|| p.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !id.is_empty() {
+                            sid = id.to_string();
+                        }
+                    }
                     if p.get("source")
                         .and_then(|v| v.as_object())
                         .map(|o| o.contains_key("subagent"))
@@ -627,15 +645,6 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
                     if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
                         if !c.is_empty() {
                             cwd = c.to_string();
-                        }
-                    }
-                    if let Some(id) = p
-                        .get("session_id")
-                        .or_else(|| p.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if !id.is_empty() {
-                            sid = id.to_string();
                         }
                     }
                 }
@@ -692,7 +701,7 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
     })?;
 
     if is_subagent {
-        return Ok(ParseOutcome::Excluded);
+        return Ok(ParseOutcome::Excluded(vec![format!("codex:{sid}")]));
     }
 
     if prompts.is_empty() && asst.is_empty() {
@@ -855,7 +864,7 @@ pub fn parse_codex_db(path: &Path) -> Result<Vec<RawSession>> {
 pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
     match parse_claude_outcome(path)? {
         ParseOutcome::Sessions(mut v) => Ok(v.pop()),
-        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+        ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
 
@@ -1070,7 +1079,7 @@ fn workbuddy_catalog_lookup(jsonl_path: &Path, sid: &str) -> Option<(String, Str
 pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
     match parse_workbuddy_outcome(path)? {
         ParseOutcome::Sessions(mut v) => Ok(v.pop()),
-        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(None),
+        ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
 
@@ -2160,7 +2169,7 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
 pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Vec<RawSession>> {
     match iter_sessions_with_outcome(path, hint_agent)? {
         ParseOutcome::Sessions(v) => Ok(v),
-        ParseOutcome::Excluded | ParseOutcome::Empty => Ok(Vec::new()),
+        ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(Vec::new()),
     }
 }
 

@@ -1,8 +1,8 @@
 use crate::adapters::{self, DiscoveredSource, ParseOutcome};
-use crate::config::Config;
+use crate::config::{Config, INDEX_RULES_VERSION};
 use crate::db::{
-    clip_str, CachedFileMeta, Database, SchemaState, SessionTagUpdate, SourceRecordRow,
-    StoredSession,
+    clip_str, CachedClusterTerms, CachedFileMeta, Database, DirtyFileUpdate, SchemaState,
+    SessionTagUpdate, SourceRecordRow, StoredSession,
 };
 use crate::extract::{clean_text, est_tokens, extract_artifacts, extract_conclusions};
 use crate::model::{
@@ -12,7 +12,7 @@ use crate::model::{
 
 type SessionUpsertEntry = (CleanSession, String, Vec<String>);
 type WinnerResolution = (Vec<SessionUpsertEntry>, Vec<String>);
-use crate::redact::{line_may_contain_secret_context, Redactor};
+use crate::redact::{line_may_contain_secret_context, Redactor, REDACT_RULES_VERSION};
 use crate::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
 use chrono::{Local, TimeZone};
@@ -165,9 +165,104 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
     atomic_write_impl(path, content, false)
 }
 
+fn atomic_write_if_changed(path: &Path, content: &str) -> Result<()> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    atomic_write(path, content)
+}
+
+fn atomic_write_if_normalized_changed(
+    path: &Path,
+    content: &str,
+    normalize: fn(&str) -> String,
+) -> Result<()> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if normalize(&existing) == normalize(content) {
+            return Ok(());
+        }
+    }
+    atomic_write(path, content)
+}
+
+fn normalize_wiki_for_diff(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_changelog = false;
+    for line in md.lines() {
+        if line.trim() == "## 更新日志" {
+            in_changelog = true;
+            out.push_str(line);
+        } else if in_changelog && line.starts_with("- ") {
+            if let Some(idx) = line.find(" 由 `") {
+                out.push_str("- <ts>");
+                out.push_str(&line[idx..]);
+            } else {
+                out.push_str(line);
+            }
+            in_changelog = false;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn normalize_index_for_diff(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    for line in md.lines() {
+        if line.starts_with("> 生成时间：") {
+            if let Some(idx) = line.find(" ｜ ") {
+                out.push_str("> 生成时间：<ts>");
+                out.push_str(&line[idx..]);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn normalize_graph_for_diff(json_str: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(json_str) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("built_at");
+            }
+            serde_json::to_string(&v).unwrap_or_else(|_| json_str.to_string())
+        }
+        Err(_) => json_str.to_string(),
+    }
+}
+
 /// Durable fsync'd atomic write for critical state/metadata files (`manifest.json`, `gate.json`, `build.intent`).
 fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
     atomic_write_impl(path, content, true)
+}
+
+struct StagingDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl StagingDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref d) = self.dir {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 }
 
 /// Reject any manifest path that attempts traversal (`..`), absolute paths, or escapes `raw/` / `wiki/`.
@@ -563,10 +658,20 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     let use_staging = opts.force || needs_migration;
 
     let live_db_path = kb_root.join("_system").join("engram.db");
-    let staging_db_path = kb_root.join("_system").join("engram.db.staging");
+    let legacy_staging_db_path = kb_root.join("_system").join("engram.db.staging");
+    let staging_dir = kb_root.join("_system").join("staging");
+    let staging_db_path = staging_dir.join("_system").join("engram.db");
 
     // Always clean leftover staging artifacts while holding the exclusive KB lock.
-    remove_staging_files(&staging_db_path)?;
+    remove_staging_files(&legacy_staging_db_path)?;
+    if staging_dir.exists() {
+        fs::remove_dir_all(&staging_dir).with_context(|| {
+            format!(
+                "failed removing leftover staging dir {}",
+                staging_dir.display()
+            )
+        })?;
+    }
 
     // Snapshot live DB inventory BEFORE opening staging so staging/migration builds enforce the
     // exact same offline-root & deletion circuit-breaker protections as incremental builds!
@@ -590,6 +695,15 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     }
 
+    let mut staging_guard = if use_staging {
+        fs::create_dir_all(staging_dir.join("raw"))?;
+        fs::create_dir_all(staging_dir.join("wiki"))?;
+        fs::create_dir_all(staging_dir.join("_system"))?;
+        Some(StagingDirGuard::new(staging_dir.clone()))
+    } else {
+        None
+    };
+
     let mut db = if use_staging {
         Database::open_at_path(&staging_db_path)?
     } else {
@@ -612,6 +726,12 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     } else {
         db.get_meta("redact_fingerprint")?.unwrap_or_default()
     };
+    let prev_redact_rules_ver = if use_staging {
+        String::new()
+    } else {
+        db.get_meta("redact_rules_version")?.unwrap_or_default()
+    };
+    let redact_rules_changed = prev_redact_rules_ver != REDACT_RULES_VERSION;
     let gate_path = kb_root.join("_system").join("gate.json");
     let existing_gate: Option<GateState> = fs::read_to_string(&gate_path)
         .ok()
@@ -643,10 +763,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 )
             })
             .collect();
-        if use_staging {
-            drop(db);
-            let _ = remove_staging_files(&staging_db_path);
-        }
+        drop(db);
         bail!(
             "aborting build: explicit source(s) contained only oversized files exceeding size limits: {}",
             skipped_desc.join("; ")
@@ -716,7 +833,6 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         .collect();
     if use_staging && !opts.allow_prune && !populated_unavailable.is_empty() {
         drop(db);
-        let _ = remove_staging_files(&staging_db_path);
         bail!(
             "aborting full/migration build: {} cached source(s) with archived sessions temporarily unavailable (live archive preserved; reconnect sources or pass --allow-prune): {}",
             populated_unavailable.len(),
@@ -734,7 +850,10 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         let key = item.1.to_string_lossy().to_string();
         if !use_staging {
             if let Some(cached) = file_cache.get(&key) {
-                if cached.dep_sig == item.2 && cached.agent == item.0 {
+                if cached.dep_sig == item.2
+                    && cached.agent == item.0
+                    && cached.parser_ver == adapters::parser_version(&item.0)
+                {
                     files_skipped_cached += 1;
                     continue;
                 }
@@ -771,6 +890,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && dirty_files.is_empty()
         && removed_paths.is_empty()
         && !config_changed
+        && !redact_rules_changed
         && !needs_repair
     {
         if let Some(gate) = existing_gate {
@@ -810,6 +930,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && dirty_files.is_empty()
         && removed_paths.is_empty()
         && !config_changed
+        && !redact_rules_changed
         && !prev_in_progress
         && !prev_intent_leftover
         && !manifest_corrupt
@@ -825,6 +946,8 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             rebuild_wiki_and_graph(
                 cfg,
                 kb_root,
+                &kb_root.join("wiki"),
+                true,
                 &mut db,
                 &all_sessions,
                 &tokenizer,
@@ -870,7 +993,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
     // Step A: Build incremental global redaction context FIRST (fail-closed: never parse/write files
     // when secret scan failed or a previously secret-bearing source is unavailable!).
-    let secret_cache = if use_staging || config_changed {
+    let secret_cache = if use_staging || redact_rules_changed {
         HashMap::new()
     } else {
         db.load_file_secret_cache().unwrap_or_default()
@@ -893,7 +1016,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         &all_files,
         &secret_cache,
         &unavailable_secret_paths,
-        use_staging || config_changed,
+        use_staging || redact_rules_changed,
     );
     let mut redactor = scan_out.redactor;
     let mut new_secret_cache_entries = scan_out.cache_entries;
@@ -903,12 +1026,15 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     if scan_out.incomplete_context {
         if use_staging {
             drop(db);
-            let _ = remove_staging_files(&staging_db_path);
             bail!(
                 "aborting full/migration build: secret-scan context incomplete (live archive preserved): {}",
                 warnings.join("; ")
             );
-        } else if !dirty_files.is_empty() || !removed_paths.is_empty() || config_changed {
+        } else if !dirty_files.is_empty()
+            || !removed_paths.is_empty()
+            || config_changed
+            || redact_rules_changed
+        {
             let topics = db.load_topics(true).unwrap_or_default();
             let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
             let a_cnt = topics.iter().filter(|t| t.is_archive).count();
@@ -1005,7 +1131,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             || (!prev_redact_fp.is_empty() && prev_redact_fp != redact_fp));
 
     let mut files_parsed = 0usize;
-    let mut dirty_db_updates: Vec<(String, String, String, Vec<SourceRecordRow>)> = Vec::new();
+    let mut dirty_db_updates: Vec<DirtyFileUpdate> = Vec::new();
     let mut affected_canonicals: HashSet<String> = HashSet::new();
 
     for rp in &removed_paths {
@@ -1013,10 +1139,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             for cid in &c.session_ids {
                 affected_canonicals.insert(cid.clone());
             }
+            for cid in &c.excluded_ids {
+                affected_canonicals.insert(cid.clone());
+            }
         }
     }
 
     for (path_str, agent, dep_sig, res) in parsed_results {
+        let pver = adapters::parser_version(&agent);
         match res {
             Err(err) => {
                 files_failed += 1;
@@ -1035,17 +1165,34 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                     ));
                 } else {
                     files_parsed += 1;
-                    dirty_db_updates.push((path_str, agent, dep_sig, Vec::new()));
+                    dirty_db_updates.push(DirtyFileUpdate {
+                        path: path_str,
+                        agent,
+                        dep_sig,
+                        parser_ver: pver,
+                        excluded_ids: Vec::new(),
+                        rows: Vec::new(),
+                    });
                 }
             }
-            Ok(ParseOutcome::Excluded) => {
+            Ok(ParseOutcome::Excluded(ex_ids)) => {
                 files_parsed += 1;
                 if let Some(prev) = file_cache.get(&path_str) {
                     for cid in &prev.session_ids {
                         affected_canonicals.insert(cid.clone());
                     }
                 }
-                dirty_db_updates.push((path_str, agent, dep_sig, Vec::new()));
+                for cid in &ex_ids {
+                    affected_canonicals.insert(cid.clone());
+                }
+                dirty_db_updates.push(DirtyFileUpdate {
+                    path: path_str,
+                    agent,
+                    dep_sig,
+                    parser_ver: pver,
+                    excluded_ids: ex_ids,
+                    rows: Vec::new(),
+                });
             }
             Ok(ParseOutcome::Sessions(batch)) => {
                 files_parsed += 1;
@@ -1091,7 +1238,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                         asst,
                     });
                 }
-                dirty_db_updates.push((path_str, agent, dep_sig, rows));
+                dirty_db_updates.push(DirtyFileUpdate {
+                    path: path_str,
+                    agent,
+                    dep_sig,
+                    parser_ver: pver,
+                    excluded_ids: Vec::new(),
+                    rows,
+                });
             }
         }
     }
@@ -1099,14 +1253,13 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     // Never publish an incomplete archive on destructive `--force` or schema migration!
     if use_staging && files_failed > 0 {
         drop(db);
-        let _ = remove_staging_files(&staging_db_path);
         bail!(
             "aborting full/migration build because {files_failed} source file(s) failed to scan/parse (live archive preserved): {}",
             warnings.join("; ")
         );
     }
 
-    if redact_changed || use_staging || config_changed || needs_repair {
+    if redact_changed || use_staging || config_changed || redact_rules_changed || needs_repair {
         for cid in db.load_all_canonical_ids_in_sources()? {
             affected_canonicals.insert(cid);
         }
@@ -1115,21 +1268,37 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     }
 
+    let collect_active_exclusions = |fc: &HashMap<String, CachedFileMeta>,
+                                     rem: &[String],
+                                     dirty: &[DirtyFileUpdate]|
+     -> HashSet<String> {
+        let rem_set: HashSet<&str> = rem.iter().map(|s| s.as_str()).collect();
+        let dirty_set: HashSet<&str> = dirty.iter().map(|u| u.path.as_str()).collect();
+        let mut ex = HashSet::new();
+        for (p, meta) in fc {
+            if !rem_set.contains(p.as_str()) && !dirty_set.contains(p.as_str()) {
+                ex.extend(meta.excluded_ids.iter().cloned());
+            }
+        }
+        for u in dirty {
+            ex.extend(u.excluded_ids.iter().cloned());
+        }
+        ex
+    };
+
     // Resolve winners & deletions in memory BEFORE mutating any KB files or writing `build.intent`!
     let resolve_winners = |db_ref: &Database,
                            affected: &HashSet<String>,
                            rem_paths: &[String],
-                           dirty_updates: &[(String, String, String, Vec<SourceRecordRow>)],
+                           dirty_updates: &[DirtyFileUpdate],
+                           excluded_canonicals: &HashSet<String>,
                            red: &Redactor|
      -> Result<WinnerResolution> {
         let removed_set: HashSet<&str> = rem_paths.iter().map(|s| s.as_str()).collect();
-        let dirty_path_set: HashSet<&str> = dirty_updates
-            .iter()
-            .map(|(p, _, _, _)| p.as_str())
-            .collect();
+        let dirty_path_set: HashSet<&str> = dirty_updates.iter().map(|u| u.path.as_str()).collect();
         let mut dirty_by_cid: HashMap<String, Vec<SourceRecordRow>> = HashMap::new();
-        for (_, _, _, rows) in dirty_updates {
-            for r in rows {
+        for u in dirty_updates {
+            for r in &u.rows {
                 dirty_by_cid
                     .entry(r.canonical_id.clone())
                     .or_default()
@@ -1142,6 +1311,10 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         sorted.sort();
 
         for cid in &sorted {
+            if excluded_canonicals.contains(cid) {
+                deletes.push(cid.clone());
+                continue;
+            }
             let mut candidates: Vec<SourceRecordRow> = db_ref
                 .load_source_records_for_canonical(cid)?
                 .into_iter()
@@ -1174,11 +1347,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         Ok((upserts, deletes))
     };
 
+    let mut active_excluded =
+        collect_active_exclusions(&file_cache, &removed_paths, &dirty_db_updates);
     let (mut to_upsert, mut to_delete) = resolve_winners(
         &db,
         &affected_canonicals,
         &removed_paths,
         &dirty_db_updates,
+        &active_excluded,
         &redactor,
     )?;
 
@@ -1192,6 +1368,10 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             .iter()
             .filter(|cid| !new_ids.contains(cid.as_str()))
             .count();
+        let non_excluded_staging_deletes = prev_live_session_ids
+            .iter()
+            .filter(|cid| !new_ids.contains(cid.as_str()) && !active_excluded.contains(*cid))
+            .count();
         if !opts.allow_prune {
             let (prev_populated, vanished_populated) =
                 count_populated_files(&prev_live_file_cache, &removed_paths);
@@ -1199,41 +1379,51 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 prev_populated,
                 vanished_populated,
                 prev_live_session_ids.len(),
-                staging_deleted_count,
+                non_excluded_staging_deletes,
             ) {
                 drop(db);
-                let _ = remove_staging_files(&staging_db_path);
                 bail!("aborting full/migration build: {reason}");
             }
         }
     } else if !opts.allow_prune {
         let (prev_populated, vanished_populated) =
             count_populated_files(&file_cache, &removed_paths);
+        let non_excluded_deletes = to_delete
+            .iter()
+            .filter(|cid| !active_excluded.contains(*cid))
+            .count();
         if let Some(reason) = check_deletion_circuit_breaker(
             prev_populated,
             vanished_populated,
             existing_sessions_count,
-            to_delete.len(),
+            non_excluded_deletes,
         ) {
             warnings.push(reason);
-            let del_set: HashSet<String> = to_delete.iter().cloned().collect();
+            let del_set: HashSet<String> = to_delete
+                .iter()
+                .filter(|cid| !active_excluded.contains(*cid))
+                .cloned()
+                .collect();
             let mut preserved_affected: HashSet<String> = HashSet::new();
             for cid in &affected_canonicals {
                 if !del_set.contains(cid) {
                     preserved_affected.insert(cid.clone());
                 }
             }
-            dirty_db_updates.retain(|(p, _, _, _)| {
+            dirty_db_updates.retain(|u| {
                 !file_cache
-                    .get(p)
+                    .get(&u.path)
                     .is_some_and(|meta| meta.session_ids.iter().any(|cid| del_set.contains(cid)))
             });
             removed_paths.clear();
+            active_excluded =
+                collect_active_exclusions(&file_cache, &removed_paths, &dirty_db_updates);
             let (u2, d2) = resolve_winners(
                 &db,
                 &preserved_affected,
                 &removed_paths,
                 &dirty_db_updates,
+                &active_excluded,
                 &redactor,
             )?;
             to_upsert = u2;
@@ -1241,9 +1431,13 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     }
 
-    // Write durable build intent marker BEFORE mutating any KB files or live DB!
-    atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
-    db.set_meta("build_in_progress", "1")?;
+    // In incremental mode, mark build_in_progress BEFORE mutating live files or live DB.
+    // In staging mode, ALL staged files & staged DB are built inside `_system/staging` first
+    // so `kb_root` stays 100% untouched if anything fails before promotion!
+    if !use_staging {
+        atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
+        db.set_meta("build_in_progress", "1")?;
+    }
 
     if !new_secret_cache_entries.is_empty() {
         db.upsert_file_secret_cache(&new_secret_cache_entries)?;
@@ -1257,15 +1451,25 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             &affected_canonicals,
             &removed_paths,
             &dirty_db_updates,
+            &active_excluded,
             &redactor,
         )?;
         to_upsert = u2;
         to_delete = d2;
     }
 
+    let out_root = if use_staging {
+        staging_dir.as_path()
+    } else {
+        kb_root
+    };
     for (clean, rel_raw, _) in &to_upsert {
         let raw_md = render_raw_snapshot(clean, &redactor);
-        atomic_write(&kb_root.join(rel_raw), &raw_md)?;
+        if use_staging {
+            atomic_write(&out_root.join(rel_raw), &raw_md)?;
+        } else {
+            atomic_write_if_changed(&out_root.join(rel_raw), &raw_md)?;
+        }
     }
 
     let sessions_upserted = to_upsert.len();
@@ -1289,7 +1493,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     let (topic_pages_count, archive_pages_count, graph_edges_count, gate, new_wiki_files) =
         rebuild_wiki_and_graph(
             cfg,
-            kb_root,
+            out_root,
+            &kb_root.join("wiki"),
+            !use_staging,
             &mut db,
             &all_sessions,
             &tokenizer,
@@ -1298,10 +1504,13 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             manifest_corrupt,
         )?;
 
-    // Reconcile and prune stale raw snapshots safely (validating manifest paths against traversal!).
+    // Compute retained raw files & pending cleanup
     let active_raw_set: HashSet<String> =
         all_sessions.iter().map(|s| s.raw_md_path.clone()).collect();
     let mut retained_raw_files: Vec<String> = active_raw_set.iter().cloned().collect();
+    retained_raw_files.sort();
+    retained_raw_files.dedup();
+
     let mut pending_cleanup: Vec<String> = Vec::new();
     let mut prune_candidates: HashSet<String> = HashSet::new();
     for old_raw in prev_manifest
@@ -1312,8 +1521,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     {
         prune_candidates.insert(old_raw.clone());
     }
-    // On repair / corrupt manifest, also scan `raw/` on disk so orphaned snapshots are cleaned up!
-    if manifest_corrupt || needs_repair {
+    if use_staging || manifest_corrupt || needs_repair {
         let raw_dir = kb_root.join("raw");
         if raw_dir.is_dir() {
             for entry in WalkDir::new(&raw_dir).into_iter().flatten() {
@@ -1329,49 +1537,34 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     }
 
-    for old_raw in prune_candidates {
-        if !is_safe_manifest_rel_path(&old_raw) {
-            warnings.push(format!("ignored unsafe manifest path: {old_raw}"));
-            continue;
-        }
-        if !active_raw_set.contains(&old_raw) && !new_wiki_files.contains(&old_raw) {
-            if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warnings.push(format!("failed removing stale file {old_raw}: {e}"));
-                    pending_cleanup.push(old_raw);
-                }
-            }
-        }
-    }
-    retained_raw_files.sort();
-    retained_raw_files.dedup();
-    pending_cleanup.sort();
-    pending_cleanup.dedup();
-    save_manifest(
-        kb_root,
-        &ManagedManifest {
-            raw_files: retained_raw_files,
-            wiki_files: new_wiki_files,
-            pending_cleanup,
-        },
-    )?;
-
     if redact_changed || sessions_deleted > 0 {
         let _ = db.optimize_fts();
     }
 
     db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
     db.set_meta("redact_fingerprint", &redact_fp)?;
+    db.set_meta("redact_rules_version", REDACT_RULES_VERSION)?;
     db.set_meta("build_in_progress", "0")?;
 
-    // Flush WAL after re-redaction so old unredacted pages never linger in WAL!
     if !use_staging && redact_changed {
         let _ = db.checkpoint_truncate();
     }
 
-    // Atomically promote staging DB -> live DB on `--force` or schema migration (holding exclusive lock!)
     if use_staging {
+        // Save staged manifest and flush/close staged DB BEFORE touching live `kb_root`!
+        save_manifest(
+            &staging_dir,
+            &ManagedManifest {
+                raw_files: retained_raw_files.clone(),
+                wiki_files: new_wiki_files.clone(),
+                pending_cleanup: Vec::new(),
+            },
+        )?;
         db.checkpoint_and_close()?;
+
+        // Promotion phase: mark `build.intent` ONLY when switching the verified staging generation live!
+        atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
+
         if live_db_path.exists() {
             let bak_path = kb_root.join("_system").join("engram.db.bak");
             if fs::copy(&live_db_path, &bak_path).is_ok() {
@@ -1393,6 +1586,109 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             }
         }
         fs::rename(&staging_db_path, &live_db_path)?;
+
+        let promote_file = |rel: &str| -> Result<()> {
+            let src = staging_dir.join(rel);
+            if src.exists() {
+                let dst = kb_root.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&src, &dst)?;
+            }
+            Ok(())
+        };
+        for rel in &retained_raw_files {
+            if is_safe_manifest_rel_path(rel) {
+                promote_file(rel)?;
+            }
+        }
+        for rel in &new_wiki_files {
+            if is_safe_manifest_rel_path(rel) {
+                promote_file(rel)?;
+            }
+        }
+        for rel in [
+            "index.md",
+            "_system/graph.json",
+            "_system/gate.json",
+            "_system/manifest.json",
+        ] {
+            promote_file(rel)?;
+        }
+
+        // Prune obsolete managed wiki pages & stale raw snapshots from live KB (preserving unmanaged wiki files!)
+        let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
+        let mut managed_prev_wiki: HashSet<String> =
+            prev_manifest.wiki_files.iter().cloned().collect();
+        if manifest_corrupt {
+            collect_generated_wiki_files(&kb_root.join("wiki"), &mut managed_prev_wiki);
+        }
+        for old_w in managed_prev_wiki {
+            if !new_wiki_set.contains(&old_w) && is_safe_manifest_rel_path(&old_w) {
+                if let Err(e) = fs::remove_file(kb_root.join(&old_w)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warnings.push(format!("failed removing stale wiki {old_w}: {e}"));
+                        pending_cleanup.push(old_w);
+                    }
+                }
+            }
+        }
+        for old_raw in prune_candidates {
+            if !is_safe_manifest_rel_path(&old_raw) {
+                warnings.push(format!("ignored unsafe manifest path: {old_raw}"));
+                continue;
+            }
+            if !active_raw_set.contains(&old_raw) && !new_wiki_set.contains(&old_raw) {
+                if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warnings.push(format!("failed removing stale file {old_raw}: {e}"));
+                        pending_cleanup.push(old_raw);
+                    }
+                }
+            }
+        }
+        if !pending_cleanup.is_empty() {
+            pending_cleanup.sort();
+            pending_cleanup.dedup();
+            save_manifest(
+                kb_root,
+                &ManagedManifest {
+                    raw_files: retained_raw_files,
+                    wiki_files: new_wiki_files,
+                    pending_cleanup,
+                },
+            )?;
+        }
+        if let Some(mut g) = staging_guard.take() {
+            g.disarm();
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+    } else {
+        for old_raw in prune_candidates {
+            if !is_safe_manifest_rel_path(&old_raw) {
+                warnings.push(format!("ignored unsafe manifest path: {old_raw}"));
+                continue;
+            }
+            if !active_raw_set.contains(&old_raw) && !new_wiki_files.contains(&old_raw) {
+                if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warnings.push(format!("failed removing stale file {old_raw}: {e}"));
+                        pending_cleanup.push(old_raw);
+                    }
+                }
+            }
+        }
+        pending_cleanup.sort();
+        pending_cleanup.dedup();
+        save_manifest(
+            kb_root,
+            &ManagedManifest {
+                raw_files: retained_raw_files,
+                wiki_files: new_wiki_files,
+                pending_cleanup,
+            },
+        )?;
     }
 
     // Clear build intent ONLY after DB + files + manifest are fully consistent!
@@ -1490,10 +1786,48 @@ fn merge_and_extract_winner(
     let artifacts = extract_artifacts(&prompts, &asst, 12);
 
     let mut hasher = Sha256::new();
+    hasher.update(INDEX_RULES_VERSION.as_bytes());
+    hasher.update(b"|");
+    hasher.update(REDACT_RULES_VERSION.as_bytes());
+    hasher.update(b"|");
     hasher.update(winner.canonical_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(winner.agent.as_bytes());
+    hasher.update(b"|");
     hasher.update(title.as_bytes());
+    hasher.update(b"|");
+    hasher.update(title_src.as_bytes());
+    hasher.update(b"|");
+    hasher.update(cwd.as_bytes());
+    hasher.update(start.to_bits().to_le_bytes());
+    hasher.update(end.to_bits().to_le_bytes());
     hasher.update(winner.msgs.to_le_bytes());
     hasher.update(raw_chars.to_le_bytes());
+    hasher.update(tokens.to_le_bytes());
+    hasher.update(prompts.len().to_le_bytes());
+    for p in &prompts {
+        hasher.update(p.len().to_le_bytes());
+        hasher.update(p.as_bytes());
+    }
+    hasher.update(asst.len().to_le_bytes());
+    for a in &asst {
+        hasher.update(a.len().to_le_bytes());
+        hasher.update(a.as_bytes());
+    }
+    hasher.update(conclusions.len().to_le_bytes());
+    for c in &conclusions {
+        hasher.update(c.kind.len().to_le_bytes());
+        hasher.update(c.kind.as_bytes());
+        hasher.update(c.text.len().to_le_bytes());
+        hasher.update(c.text.as_bytes());
+    }
+    hasher.update(artifacts.len().to_le_bytes());
+    for a in &artifacts {
+        hasher.update(a.kind.len().to_le_bytes());
+        hasher.update(a.kind.as_bytes());
+        hasher.update(a.value.len().to_le_bytes());
+        hasher.update(a.value.as_bytes());
+    }
     let content_hash = format!("{:x}", hasher.finalize())[..16].to_string();
 
     Some(CleanSession {
@@ -1519,10 +1853,34 @@ fn merge_and_extract_winner(
     })
 }
 
+fn collect_generated_wiki_files(wiki_dir: &Path, out: &mut HashSet<String>) {
+    if let Ok(rd) = fs::read_dir(wiki_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+            {
+                if let Ok(head) = fs::read_to_string(&p) {
+                    if head.starts_with("---\n") && head.contains("generated_by: engram/") {
+                        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                            out.insert(format!("wiki/{fname}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_wiki_and_graph(
     cfg: &Config,
-    kb_root: &Path,
+    out_root: &Path,
+    live_wiki_dir: &Path,
+    incremental_diff: bool,
     db: &mut Database,
     sessions: &[StoredSession],
     tokenizer: &Tokenizer,
@@ -1537,9 +1895,36 @@ fn rebuild_wiki_and_graph(
     let mut display_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut per_session_terms: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
+    let tok_fp = cfg.tokenizer_fingerprint();
+    let cached_terms = db.load_session_cluster_terms()?;
+    let mut new_term_upserts: Vec<(String, CachedClusterTerms)> = Vec::new();
+    let active_cids: HashSet<&str> = sessions.iter().map(|s| s.canonical_id.as_str()).collect();
+    let stale_term_cids: Vec<String> = cached_terms
+        .keys()
+        .filter(|cid| !active_cids.contains(cid.as_str()))
+        .cloned()
+        .collect();
+
     for s in sessions {
-        let title_terms = tokenizer.extract_topic_terms(&s.title);
-        let prompt_terms = tokenizer.extract_topic_terms(&s.prompts.join("\n"));
+        let (title_terms, prompt_terms) = match cached_terms.get(&s.canonical_id) {
+            Some(c) if c.content_hash == s.content_hash && c.tok_fp == tok_fp => {
+                (c.title_terms.clone(), c.prompt_terms.clone())
+            }
+            _ => {
+                let tt = tokenizer.extract_topic_terms(&s.title);
+                let pt = tokenizer.extract_topic_terms(&s.prompts.join("\n"));
+                new_term_upserts.push((
+                    s.canonical_id.clone(),
+                    CachedClusterTerms {
+                        content_hash: s.content_hash.clone(),
+                        tok_fp: tok_fp.clone(),
+                        title_terms: tt.clone(),
+                        prompt_terms: pt.clone(),
+                    },
+                ));
+                (tt, pt)
+            }
+        };
 
         let mut combined_low: HashMap<String, f64> = HashMap::new();
         let mut seen_title_low: HashSet<String> = HashSet::new();
@@ -1570,6 +1955,7 @@ fn rebuild_wiki_and_graph(
         }
         per_session_terms.insert(s.canonical_id.clone(), combined_low);
     }
+    db.sync_session_cluster_terms(&new_term_upserts, &stale_term_cids)?;
 
     let display_name: HashMap<String, String> = display_votes
         .into_iter()
@@ -1809,28 +2195,10 @@ fn rebuild_wiki_and_graph(
     let mut managed_prev_set: HashSet<String> = prev_wiki_files.iter().cloned().collect();
     if manifest_corrupt {
         // Recover which existing wiki files were generated by engram by checking frontmatter `generated_by:`.
-        if let Ok(rd) = fs::read_dir(kb_root.join("wiki")) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("md"))
-                        .unwrap_or(false)
-                {
-                    if let Ok(head) = fs::read_to_string(&p) {
-                        if head.starts_with("---\n") && head.contains("generated_by: engram/") {
-                            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                                managed_prev_set.insert(format!("wiki/{fname}"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        collect_generated_wiki_files(live_wiki_dir, &mut managed_prev_set);
     }
 
-    if let Ok(rd) = fs::read_dir(kb_root.join("wiki")) {
+    if let Ok(rd) = fs::read_dir(live_wiki_dir) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_file()
@@ -1879,7 +2247,15 @@ fn rebuild_wiki_and_graph(
             false,
             redactor,
         );
-        atomic_write(&kb_root.join(&rel_path), &md)?;
+        if incremental_diff {
+            atomic_write_if_normalized_changed(
+                &out_root.join(&rel_path),
+                &md,
+                normalize_wiki_for_diff,
+            )?;
+        } else {
+            atomic_write(&out_root.join(&rel_path), &md)?;
+        }
         new_wiki_files.push(rel_path);
         for cid in cids {
             session_wiki_links
@@ -1919,7 +2295,15 @@ fn rebuild_wiki_and_graph(
             true,
             redactor,
         );
-        atomic_write(&kb_root.join(&rel_path), &md)?;
+        if incremental_diff {
+            atomic_write_if_normalized_changed(
+                &out_root.join(&rel_path),
+                &md,
+                normalize_wiki_for_diff,
+            )?;
+        } else {
+            atomic_write(&out_root.join(&rel_path), &md)?;
+        }
         new_wiki_files.push(rel_path);
         for cid in cids {
             session_wiki_links
@@ -1931,13 +2315,15 @@ fn rebuild_wiki_and_graph(
     }
     let archive_pages_count = all_pages.len() - topic_pages_count;
 
-    // Remove ONLY stale wiki files that belonged to the managed set (validated against traversal!).
-    let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
-    for old_w in &managed_prev_set {
-        if !new_wiki_set.contains(old_w) && is_safe_manifest_rel_path(old_w) {
-            if let Err(e) = fs::remove_file(kb_root.join(old_w)) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    new_wiki_files.push(old_w.clone());
+    // In incremental mode, remove stale managed wiki files directly; staging mode prunes during promotion.
+    if incremental_diff {
+        let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
+        for old_w in &managed_prev_set {
+            if !new_wiki_set.contains(old_w) && is_safe_manifest_rel_path(old_w) {
+                if let Err(e) = fs::remove_file(out_root.join(old_w)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        new_wiki_files.push(old_w.clone());
+                    }
                 }
             }
         }
@@ -1945,7 +2331,7 @@ fn rebuild_wiki_and_graph(
 
     let tag_updates: Vec<SessionTagUpdate> = sessions
         .iter()
-        .map(|s| {
+        .filter_map(|s| {
             let tags = session_to_topics
                 .get(&s.canonical_id)
                 .cloned()
@@ -1958,29 +2344,59 @@ fn rebuild_wiki_and_graph(
                 .get(&s.canonical_id)
                 .cloned()
                 .unwrap_or_default();
-            let changed = tags != s.tags || ents != s.entities;
-            (s.doc_id, tags, ents, pages, changed)
+            let tags_changed = tags != s.tags || ents != s.entities;
+            if tags_changed || pages != s.wiki_pages {
+                Some((s.doc_id, tags, ents, pages, tags_changed))
+            } else {
+                None
+            }
         })
         .collect();
     db.update_session_tags_and_pages(&tag_updates, tokenizer)?;
-    db.replace_graph_and_topics(&graph_edges, &all_pages)?;
+
+    let gt_hash = {
+        let mut h = Sha256::new();
+        if let Ok(j) = serde_json::to_string(&(&graph_edges, &all_pages)) {
+            h.update(j.as_bytes());
+        }
+        format!("{:x}", h.finalize())[..16].to_string()
+    };
+    let prev_gt_hash = db.get_meta("graph_topics_hash")?.unwrap_or_default();
+    if prev_gt_hash != gt_hash {
+        db.replace_graph_and_topics(&graph_edges, &all_pages)?;
+        db.set_meta("graph_topics_hash", &gt_hash)?;
+    }
 
     let graph = EntityGraph {
         built_at: now_str(),
         nodes: node_counts,
         edges: graph_edges.clone(),
     };
-    atomic_write(
-        &kb_root.join("_system").join("graph.json"),
-        &serde_json::to_string_pretty(&graph)?,
-    )?;
+    let graph_json = serde_json::to_string_pretty(&graph)?;
+    if incremental_diff {
+        atomic_write_if_normalized_changed(
+            &out_root.join("_system").join("graph.json"),
+            &graph_json,
+            normalize_graph_for_diff,
+        )?;
+    } else {
+        atomic_write(&out_root.join("_system").join("graph.json"), &graph_json)?;
+    }
 
     let index_md = render_index(&all_pages, &graph_edges, sessions.len());
-    atomic_write(&kb_root.join("index.md"), &index_md)?;
+    if incremental_diff {
+        atomic_write_if_normalized_changed(
+            &out_root.join("index.md"),
+            &index_md,
+            normalize_index_for_diff,
+        )?;
+    } else {
+        atomic_write(&out_root.join("index.md"), &index_md)?;
+    }
 
     let gate = compute_gate(cfg, sessions, &all_pages);
     atomic_write_durable(
-        &kb_root.join("_system").join("gate.json"),
+        &out_root.join("_system").join("gate.json"),
         &serde_json::to_string_pretty(&gate)?,
     )?;
 
@@ -2480,7 +2896,11 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
     }
 
     // Check crash/staging residue markers
-    for residue in ["_system/build.intent", "_system/engram.db.staging"] {
+    for residue in [
+        "_system/build.intent",
+        "_system/engram.db.staging",
+        "_system/staging",
+    ] {
         if kb_root.join(residue).exists() {
             structural_errors += 1;
             issues.push(LintIssue {

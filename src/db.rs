@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 pub type SessionTagUpdate = (i64, Vec<String>, Vec<String>, Vec<String>, bool);
 pub type DbLeakEntry = (String, Vec<String>);
@@ -31,6 +31,26 @@ pub struct CachedFileMeta {
     pub agent: String,
     pub dep_sig: String,
     pub session_ids: Vec<String>,
+    pub parser_ver: u32,
+    pub excluded_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirtyFileUpdate {
+    pub path: String,
+    pub agent: String,
+    pub dep_sig: String,
+    pub parser_ver: u32,
+    pub excluded_ids: Vec<String>,
+    pub rows: Vec<SourceRecordRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedClusterTerms {
+    pub content_hash: String,
+    pub tok_fp: String,
+    pub title_terms: HashMap<String, usize>,
+    pub prompt_terms: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +259,16 @@ impl Database {
                 path TEXT PRIMARY KEY,
                 agent TEXT NOT NULL,
                 dep_sig TEXT NOT NULL,
-                session_ids TEXT NOT NULL
+                session_ids TEXT NOT NULL,
+                parser_ver INTEGER NOT NULL DEFAULT 0,
+                excluded_ids TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS session_cluster_terms (
+                canonical_id TEXT PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                tok_fp TEXT NOT NULL,
+                title_terms_json TEXT NOT NULL,
+                prompt_terms_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS file_secret_cache (
                 path TEXT PRIMARY KEY,
@@ -350,29 +379,73 @@ impl Database {
             .map_err(Into::into)
     }
 
+    pub fn ensure_consistent_for_read(&self, kb_root: &Path) -> Result<()> {
+        if kb_root.join("_system").join("build.intent").exists() {
+            bail!("archive has an interrupted build (build.intent present); run `engram build` to repair before reading");
+        }
+        if self.get_meta("build_in_progress")?.as_deref() == Some("1") {
+            bail!("archive has an interrupted build (build_in_progress=1); run `engram build` to repair before reading");
+        }
+        Ok(())
+    }
+
     pub fn load_file_cache(&self) -> Result<HashMap<String, CachedFileMeta>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, agent, dep_sig, session_ids FROM file_cache")?;
+        let has_parser_ver = table_has_column(&self.conn, "file_cache", "parser_ver")?;
+        let has_excluded_ids = table_has_column(&self.conn, "file_cache", "excluded_ids")?;
         let mut map = HashMap::new();
-        let rows = stmt.query_map([], |r| {
-            let path: String = r.get(0)?;
-            let agent: String = r.get(1)?;
-            let dep_sig: String = r.get(2)?;
-            let sids_json: String = r.get(3)?;
-            let session_ids: Vec<String> = parse_json_col(&sids_json, 3)?;
-            Ok((
-                path,
-                CachedFileMeta {
-                    agent,
-                    dep_sig,
-                    session_ids,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (k, v) = row?;
-            map.insert(k, v);
+        if has_parser_ver && has_excluded_ids {
+            let mut stmt = self.conn.prepare(
+                "SELECT path, agent, dep_sig, session_ids, parser_ver, excluded_ids FROM file_cache",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let path: String = r.get(0)?;
+                let agent: String = r.get(1)?;
+                let dep_sig: String = r.get(2)?;
+                let sids_json: String = r.get(3)?;
+                let parser_ver: i64 = r.get(4)?;
+                let ex_json: String = r.get(5)?;
+                let session_ids: Vec<String> = parse_json_col(&sids_json, 3)?;
+                let excluded_ids: Vec<String> = parse_json_col(&ex_json, 5)?;
+                Ok((
+                    path,
+                    CachedFileMeta {
+                        agent,
+                        dep_sig,
+                        session_ids,
+                        parser_ver: parser_ver.max(0) as u32,
+                        excluded_ids,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, agent, dep_sig, session_ids FROM file_cache")?;
+            let rows = stmt.query_map([], |r| {
+                let path: String = r.get(0)?;
+                let agent: String = r.get(1)?;
+                let dep_sig: String = r.get(2)?;
+                let sids_json: String = r.get(3)?;
+                let session_ids: Vec<String> = parse_json_col(&sids_json, 3)?;
+                Ok((
+                    path,
+                    CachedFileMeta {
+                        agent,
+                        dep_sig,
+                        session_ids,
+                        parser_ver: 0,
+                        excluded_ids: Vec::new(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
         }
         Ok(map)
     }
@@ -386,6 +459,7 @@ impl Database {
             "DELETE FROM file_cache;
              DELETE FROM file_secret_cache;
              DELETE FROM source_records;
+             DELETE FROM session_cluster_terms;
              DELETE FROM sessions_fts;
              DELETE FROM sessions;
              DELETE FROM entity_edges;
@@ -534,7 +608,7 @@ impl Database {
     pub fn commit_incremental_atomically(
         &mut self,
         removed_paths: &[String],
-        dirty_updates: &[(String, String, String, Vec<SourceRecordRow>)],
+        dirty_updates: &[DirtyFileUpdate],
         to_delete: &[String],
         to_upsert: &[(CleanSession, String, Vec<String>)],
         tokenizer: &Tokenizer,
@@ -548,12 +622,14 @@ impl Database {
             let mut del_fsc = tx.prepare("DELETE FROM file_secret_cache WHERE path = ?1")?;
             let mut del_sr = tx.prepare("DELETE FROM source_records WHERE source_path = ?1")?;
             let mut ins_fc = tx.prepare(
-                "INSERT INTO file_cache (path, agent, dep_sig, session_ids)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO file_cache (path, agent, dep_sig, session_ids, parser_ver, excluded_ids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(path) DO UPDATE SET
                    agent = excluded.agent,
                    dep_sig = excluded.dep_sig,
-                   session_ids = excluded.session_ids",
+                   session_ids = excluded.session_ids,
+                   parser_ver = excluded.parser_ver,
+                   excluded_ids = excluded.excluded_ids",
             )?;
             let mut ins_sr = tx.prepare(
                 "INSERT INTO source_records (
@@ -580,13 +656,20 @@ impl Database {
                 del_fsc.execute(params![p])?;
                 del_sr.execute(params![p])?;
             }
-            for (path, agent, dep_sig, rows) in dirty_updates {
-                del_sr.execute(params![path])?;
-                let mut cids: Vec<String> = rows.iter().map(|r| r.canonical_id.clone()).collect();
+            for u in dirty_updates {
+                del_sr.execute(params![u.path])?;
+                let mut cids: Vec<String> = u.rows.iter().map(|r| r.canonical_id.clone()).collect();
                 cids.sort();
                 cids.dedup();
-                ins_fc.execute(params![path, agent, dep_sig, serde_json::to_string(&cids)?])?;
-                for r in rows {
+                ins_fc.execute(params![
+                    u.path,
+                    u.agent,
+                    u.dep_sig,
+                    serde_json::to_string(&cids)?,
+                    u.parser_ver as i64,
+                    serde_json::to_string(&u.excluded_ids)?,
+                ])?;
+                for r in &u.rows {
                     ins_sr.execute(params![
                         r.source_path,
                         r.canonical_id,
@@ -610,7 +693,10 @@ impl Database {
                 tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
             let mut del_sess = tx.prepare("DELETE FROM sessions WHERE doc_id = ?1")?;
+            let mut del_terms =
+                tx.prepare("DELETE FROM session_cluster_terms WHERE canonical_id = ?1")?;
             for cid in to_delete {
+                del_terms.execute(params![cid])?;
                 if let Some((doc_id, raw_md)) = get_del
                     .query_row(params![cid], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -622,109 +708,12 @@ impl Database {
                     removed_raw_paths.push(raw_md);
                 }
             }
+            drop(get_del);
+            drop(del_fts);
+            drop(del_sess);
+            drop(del_terms);
 
-            let mut upsert_sess = tx.prepare(
-                "INSERT INTO sessions (
-                    canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs, raw_chars, tokens,
-                    source_path, raw_md_path, prompts_json, asst_tail_json, conclusions_json,
-                    artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
-                )
-                ON CONFLICT(canonical_id) DO UPDATE SET
-                    id = excluded.id,
-                    agent = excluded.agent,
-                    title = excluded.title,
-                    title_src = excluded.title_src,
-                    cwd = excluded.cwd,
-                    start_ts = excluded.start_ts,
-                    end_ts = excluded.end_ts,
-                    msgs = excluded.msgs,
-                    raw_chars = excluded.raw_chars,
-                    tokens = excluded.tokens,
-                    source_path = excluded.source_path,
-                    raw_md_path = excluded.raw_md_path,
-                    prompts_json = excluded.prompts_json,
-                    asst_tail_json = excluded.asst_tail_json,
-                    conclusions_json = excluded.conclusions_json,
-                    artifacts_json = excluded.artifacts_json,
-                    tags_json = excluded.tags_json,
-                    entities_json = excluded.entities_json,
-                    wiki_pages_json = excluded.wiki_pages_json,
-                    content_hash = excluded.content_hash",
-            )?;
-            let mut get_doc_id =
-                tx.prepare("SELECT doc_id FROM sessions WHERE canonical_id = ?1")?;
-            let mut ins_fts = tx.prepare(
-                "INSERT INTO sessions_fts (
-                    rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-
-            for (s, raw_md_path, wiki_pages) in to_upsert {
-                let prompts_sample = sample_prompts(&s.prompts, 16);
-                let asst_tail: Vec<String> = s
-                    .asst
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .rev()
-                    .map(|a| clip_str(a, 1200))
-                    .collect();
-
-                upsert_sess.execute(params![
-                    s.canonical_id,
-                    s.id,
-                    s.agent,
-                    s.title,
-                    s.title_src,
-                    s.cwd,
-                    s.start,
-                    s.end,
-                    s.msgs as i64,
-                    s.raw_chars as i64,
-                    s.tokens as i64,
-                    s.source_path,
-                    raw_md_path,
-                    serde_json::to_string(&prompts_sample)?,
-                    serde_json::to_string(&asst_tail)?,
-                    serde_json::to_string(&s.conclusions)?,
-                    serde_json::to_string(&s.artifacts)?,
-                    serde_json::to_string(&s.tags)?,
-                    serde_json::to_string(&s.entities)?,
-                    serde_json::to_string(wiki_pages)?,
-                    s.content_hash,
-                ])?;
-
-                let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
-
-                let title_tok = safe_fts_tokens(tokenizer, &s.title);
-                let tags_tok = safe_fts_tokens(
-                    tokenizer,
-                    &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
-                );
-                let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
-                let conclusions_text: Vec<&str> =
-                    s.conclusions.iter().map(|c| c.text.as_str()).collect();
-                let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
-                let artifacts_text: Vec<&str> =
-                    s.artifacts.iter().map(|a| a.value.as_str()).collect();
-                let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
-                let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
-                let body_tok = safe_fts_tokens(tokenizer, &body_joined);
-
-                del_fts.execute(params![doc_id])?;
-                ins_fts.execute(params![
-                    doc_id,
-                    title_tok,
-                    tags_tok,
-                    prompts_tok,
-                    conclusions_tok,
-                    artifacts_tok,
-                    body_tok,
-                ])?;
-            }
+            upsert_sessions_in_tx(&tx, to_upsert, tokenizer)?;
         }
         tx.commit()?;
         Ok(removed_raw_paths)
@@ -747,8 +736,11 @@ impl Database {
                 tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
             let mut del_sess = tx.prepare("DELETE FROM sessions WHERE doc_id = ?1")?;
+            let mut del_terms =
+                tx.prepare("DELETE FROM session_cluster_terms WHERE canonical_id = ?1")?;
 
             for cid in canonical_ids {
+                del_terms.execute(params![cid])?;
                 if let Some((doc_id, raw_md)) = get_row
                     .query_row(params![cid], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -777,108 +769,88 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_sessions_in_tx(&tx, sessions, tokenizer)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_session_cluster_terms(&self) -> Result<HashMap<String, CachedClusterTerms>> {
+        let mut map = HashMap::new();
+        let has_tbl: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_cluster_terms'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_tbl {
+            return Ok(map);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT canonical_id, content_hash, tok_fp, title_terms_json, prompt_terms_json
+             FROM session_cluster_terms",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let cid: String = r.get(0)?;
+            let content_hash: String = r.get(1)?;
+            let tok_fp: String = r.get(2)?;
+            let title_json: String = r.get(3)?;
+            let prompt_json: String = r.get(4)?;
+            let title_terms: HashMap<String, usize> = parse_json_col(&title_json, 3)?;
+            let prompt_terms: HashMap<String, usize> = parse_json_col(&prompt_json, 4)?;
+            Ok((
+                cid,
+                CachedClusterTerms {
+                    content_hash,
+                    tok_fp,
+                    title_terms,
+                    prompt_terms,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (cid, entry) = r?;
+            map.insert(cid, entry);
+        }
+        Ok(map)
+    }
+
+    pub fn sync_session_cluster_terms(
+        &mut self,
+        upserts: &[(String, CachedClusterTerms)],
+        stale_cids: &[String],
+    ) -> Result<()> {
+        if upserts.is_empty() && stale_cids.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut upsert_sess = tx.prepare(
-                "INSERT INTO sessions (
-                    canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs, raw_chars, tokens,
-                    source_path, raw_md_path, prompts_json, asst_tail_json, conclusions_json,
-                    artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
-                )
-                ON CONFLICT(canonical_id) DO UPDATE SET
-                    id = excluded.id,
-                    agent = excluded.agent,
-                    title = excluded.title,
-                    title_src = excluded.title_src,
-                    cwd = excluded.cwd,
-                    start_ts = excluded.start_ts,
-                    end_ts = excluded.end_ts,
-                    msgs = excluded.msgs,
-                    raw_chars = excluded.raw_chars,
-                    tokens = excluded.tokens,
-                    source_path = excluded.source_path,
-                    raw_md_path = excluded.raw_md_path,
-                    prompts_json = excluded.prompts_json,
-                    asst_tail_json = excluded.asst_tail_json,
-                    conclusions_json = excluded.conclusions_json,
-                    artifacts_json = excluded.artifacts_json,
-                    tags_json = excluded.tags_json,
-                    entities_json = excluded.entities_json,
-                    wiki_pages_json = excluded.wiki_pages_json,
-                    content_hash = excluded.content_hash",
+            let mut del =
+                tx.prepare("DELETE FROM session_cluster_terms WHERE canonical_id = ?1")?;
+            for cid in stale_cids {
+                del.execute(params![cid])?;
+            }
+            let mut ins = tx.prepare(
+                "INSERT INTO session_cluster_terms (
+                    canonical_id, content_hash, tok_fp, title_terms_json, prompt_terms_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(canonical_id) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    tok_fp = excluded.tok_fp,
+                    title_terms_json = excluded.title_terms_json,
+                    prompt_terms_json = excluded.prompt_terms_json",
             )?;
-            let mut get_doc_id =
-                tx.prepare("SELECT doc_id FROM sessions WHERE canonical_id = ?1")?;
-            let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
-            let mut ins_fts = tx.prepare(
-                "INSERT INTO sessions_fts (
-                    rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-
-            for (s, raw_md_path, wiki_pages) in sessions {
-                let prompts_sample = sample_prompts(&s.prompts, 16);
-                let asst_tail: Vec<String> = s
-                    .asst
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .rev()
-                    .map(|a| clip_str(a, 1200))
-                    .collect();
-
-                upsert_sess.execute(params![
-                    s.canonical_id,
-                    s.id,
-                    s.agent,
-                    s.title,
-                    s.title_src,
-                    s.cwd,
-                    s.start,
-                    s.end,
-                    s.msgs as i64,
-                    s.raw_chars as i64,
-                    s.tokens as i64,
-                    s.source_path,
-                    raw_md_path,
-                    serde_json::to_string(&prompts_sample)?,
-                    serde_json::to_string(&asst_tail)?,
-                    serde_json::to_string(&s.conclusions)?,
-                    serde_json::to_string(&s.artifacts)?,
-                    serde_json::to_string(&s.tags)?,
-                    serde_json::to_string(&s.entities)?,
-                    serde_json::to_string(wiki_pages)?,
-                    s.content_hash,
-                ])?;
-
-                let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
-
-                let title_tok = safe_fts_tokens(tokenizer, &s.title);
-                let tags_tok = safe_fts_tokens(
-                    tokenizer,
-                    &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
-                );
-                let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
-                let conclusions_text: Vec<&str> =
-                    s.conclusions.iter().map(|c| c.text.as_str()).collect();
-                let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
-                let artifacts_text: Vec<&str> =
-                    s.artifacts.iter().map(|a| a.value.as_str()).collect();
-                let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
-                let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
-                let body_tok = safe_fts_tokens(tokenizer, &body_joined);
-
-                del_fts.execute(params![doc_id])?;
-                ins_fts.execute(params![
-                    doc_id,
-                    title_tok,
-                    tags_tok,
-                    prompts_tok,
-                    conclusions_tok,
-                    artifacts_tok,
-                    body_tok,
+            for (cid, entry) in upserts {
+                ins.execute(params![
+                    cid,
+                    entry.content_hash,
+                    entry.tok_fp,
+                    serde_json::to_string(&entry.title_terms)?,
+                    serde_json::to_string(&entry.prompt_terms)?,
                 ])?;
             }
         }
@@ -893,6 +865,9 @@ impl Database {
         updates: &[SessionTagUpdate],
         tokenizer: &Tokenizer,
     ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1498,6 +1473,117 @@ impl Database {
 
         Ok((checked, leaks))
     }
+}
+
+fn upsert_sessions_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    sessions: &[(CleanSession, String, Vec<String>)],
+    tokenizer: &Tokenizer,
+) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let mut upsert_sess = tx.prepare(
+        "INSERT INTO sessions (
+            canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs, raw_chars, tokens,
+            source_path, raw_md_path, prompts_json, asst_tail_json, conclusions_json,
+            artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+        )
+        ON CONFLICT(canonical_id) DO UPDATE SET
+            id = excluded.id,
+            agent = excluded.agent,
+            title = excluded.title,
+            title_src = excluded.title_src,
+            cwd = excluded.cwd,
+            start_ts = excluded.start_ts,
+            end_ts = excluded.end_ts,
+            msgs = excluded.msgs,
+            raw_chars = excluded.raw_chars,
+            tokens = excluded.tokens,
+            source_path = excluded.source_path,
+            raw_md_path = excluded.raw_md_path,
+            prompts_json = excluded.prompts_json,
+            asst_tail_json = excluded.asst_tail_json,
+            conclusions_json = excluded.conclusions_json,
+            artifacts_json = excluded.artifacts_json,
+            tags_json = excluded.tags_json,
+            entities_json = excluded.entities_json,
+            wiki_pages_json = excluded.wiki_pages_json,
+            content_hash = excluded.content_hash",
+    )?;
+    let mut get_doc_id = tx.prepare("SELECT doc_id FROM sessions WHERE canonical_id = ?1")?;
+    let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
+    let mut ins_fts = tx.prepare(
+        "INSERT INTO sessions_fts (
+            rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+
+    for (s, raw_md_path, wiki_pages) in sessions {
+        let prompts_sample = sample_prompts(&s.prompts, 16);
+        let asst_tail: Vec<String> = s
+            .asst
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|a| clip_str(a, 1200))
+            .collect();
+
+        upsert_sess.execute(params![
+            s.canonical_id,
+            s.id,
+            s.agent,
+            s.title,
+            s.title_src,
+            s.cwd,
+            s.start,
+            s.end,
+            s.msgs as i64,
+            s.raw_chars as i64,
+            s.tokens as i64,
+            s.source_path,
+            raw_md_path,
+            serde_json::to_string(&prompts_sample)?,
+            serde_json::to_string(&asst_tail)?,
+            serde_json::to_string(&s.conclusions)?,
+            serde_json::to_string(&s.artifacts)?,
+            serde_json::to_string(&s.tags)?,
+            serde_json::to_string(&s.entities)?,
+            serde_json::to_string(wiki_pages)?,
+            s.content_hash,
+        ])?;
+
+        let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
+
+        let title_tok = safe_fts_tokens(tokenizer, &s.title);
+        let tags_tok = safe_fts_tokens(
+            tokenizer,
+            &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
+        );
+        let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
+        let conclusions_text: Vec<&str> = s.conclusions.iter().map(|c| c.text.as_str()).collect();
+        let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
+        let artifacts_text: Vec<&str> = s.artifacts.iter().map(|a| a.value.as_str()).collect();
+        let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
+        let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
+        let body_tok = safe_fts_tokens(tokenizer, &body_joined);
+
+        del_fts.execute(params![doc_id])?;
+        ins_fts.execute(params![
+            doc_id,
+            title_tok,
+            tags_tok,
+            prompts_tok,
+            conclusions_tok,
+            artifacts_tok,
+            body_tok,
+        ])?;
+    }
+    Ok(())
 }
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {

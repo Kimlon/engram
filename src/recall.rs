@@ -303,6 +303,7 @@ pub fn run_search(
     let since_ts = parse_since_strict(opts.since.as_deref())?;
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
+    db.ensure_consistent_for_read(kb_root)?;
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
     let now_ts = Utc::now().timestamp() as f64;
     let limit = opts.limit.clamp(1, 100);
@@ -650,6 +651,7 @@ pub fn show_session(
 ) -> Result<Option<String>> {
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
+    db.ensure_consistent_for_read(kb_root)?;
     let Some(s) = db.get_session_by_id_or_prefix(session_id)? else {
         return Ok(None);
     };
@@ -754,6 +756,7 @@ pub fn read_topic_page(
     }
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
+    db.ensure_consistent_for_read(kb_root)?;
     let Some(meta) = db.find_topic(topic_query)? else {
         return Ok(None);
     };
