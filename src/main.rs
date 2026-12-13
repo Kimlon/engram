@@ -1,11 +1,5 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::Instant;
 use engram::adapters;
 use engram::builder::{self, BuildOptions, KbReadLock};
 use engram::config::{abs_path, Config, SourceConfig};
@@ -15,6 +9,12 @@ use engram::recall::{
     self, check_gate, enforce_token_budget, format_search_report, load_gate, read_topic_page,
     show_session, GateCheck, SearchOptions,
 };
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -232,7 +232,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return run_benchmark(sessions);
     }
 
-    let is_init = matches!(cli.command, Commands::Init { .. } | Commands::Install { .. });
+    let is_init = matches!(
+        cli.command,
+        Commands::Init { .. } | Commands::Install { .. }
+    );
     // Explicit missing `--config` fails on all commands EXCEPT `init` (prevents widening archive scope!)
     let mut cfg = Config::load_with_mode(cli.config.as_deref(), is_init)?;
     let kb_root = abs_path(&cfg.kb_dir(cli.kb.as_deref()));
@@ -318,7 +321,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "workbuddy" | "wb" => vec!["workbuddy"],
                 "codebuddy" | "cb" | "cbc" => vec!["codebuddy"],
                 "all" => vec!["workbuddy", "codebuddy"],
-                other => bail!("unsupported install target `{other}` (expected: workbuddy, codebuddy, or all)"),
+                other => bail!(
+                    "unsupported install target `{other}` (expected: workbuddy, codebuddy, or all)"
+                ),
             };
             let home_dir = match home {
                 Some(h) => abs_path(&h),
@@ -491,7 +496,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }))?)?;
             } else if srcs.is_empty() {
                 if discovery.skipped_files.is_empty() {
-                    writeln_stdout("未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。")?;
+                    writeln_stdout(
+                        "未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。",
+                    )?;
                 } else {
                     writeln_stdout(&format!(
                         "未发现可解析的本地 AI 客户端转录（有 {} 个文件因超出大小上限被跳过）。",
@@ -707,13 +714,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 max_tokens.clamp(200, 12_000)
             };
-            match read_topic_page(
-                &kb_root,
-                &topic,
-                filter.as_deref(),
-                force_full,
-                budget,
-            )? {
+            match read_topic_page(&kb_root, &topic, filter.as_deref(), force_full, budget)? {
                 Some((_, content)) => {
                     write_stdout(&content)?;
                     Ok(ExitCode::SUCCESS)
@@ -832,7 +833,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "读法分布：page={hint_page} ｜ either={hint_either} ｜ grep={hint_grep}"
                 ))?;
                 if !topics.is_empty() {
-                    let sample: Vec<&str> = topics.iter().take(3).map(|t| t.title.as_str()).collect();
+                    let sample: Vec<&str> =
+                        topics.iter().take(3).map(|t| t.title.as_str()).collect();
                     writeln_stdout(&format!("抽查建议：{}", sample.join("、")))?;
                 }
             }
@@ -926,10 +928,7 @@ fn atomic_write_file(path: &PathBuf, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
     fs::write(&tmp, content)?;
     fs::rename(&tmp, path)?;
@@ -968,7 +967,10 @@ fn merge_mcp_json(
         obj.insert("mcpServers".to_string(), serde_json::json!({}));
     }
     let Some(servers) = obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
-        bail!("existing {} `mcpServers` field must be a JSON object", mcp_path.display());
+        bail!(
+            "existing {} `mcpServers` field must be a JSON object",
+            mcp_path.display()
+        );
     };
     servers.insert(server_name.to_string(), entry.clone());
     Ok(root)
@@ -1023,11 +1025,36 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     fs::create_dir_all(&kb_dir)?;
 
     let topics = [
-        ("rust", "sqlite", "fts5", "鉴权登录态优化与 SQLite FTS5 BM25 索引调优"),
-        ("docker", "nginx", "redis", "Docker Compose 部署 Nginx 反向代理与 Redis 缓存"),
-        ("react", "typescript", "vite", "React TypeScript 前端构建 Vite 打包性能优化"),
-        ("postgres", "oauth", "jwt", "PostgreSQL 连接池排查与 OAuth JWT 认证改造"),
-        ("kubernetes", "grafana", "prometheus", "Kubernetes Pod OOM 排查与 Prometheus 告警配置"),
+        (
+            "rust",
+            "sqlite",
+            "fts5",
+            "鉴权登录态优化与 SQLite FTS5 BM25 索引调优",
+        ),
+        (
+            "docker",
+            "nginx",
+            "redis",
+            "Docker Compose 部署 Nginx 反向代理与 Redis 缓存",
+        ),
+        (
+            "react",
+            "typescript",
+            "vite",
+            "React TypeScript 前端构建 Vite 打包性能优化",
+        ),
+        (
+            "postgres",
+            "oauth",
+            "jwt",
+            "PostgreSQL 连接池排查与 OAuth JWT 认证改造",
+        ),
+        (
+            "kubernetes",
+            "grafana",
+            "prometheus",
+            "Kubernetes Pod OOM 排查与 Prometheus 告警配置",
+        ),
     ];
 
     for i in 0..n_sessions {
@@ -1157,7 +1184,10 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     ))?;
 
     for issue in &lint.issues {
-        writeln_stdout(&format!("  [{}] {}: {}", issue.severity, issue.file, issue.message))?;
+        writeln_stdout(&format!(
+            "  [{}] {}: {}",
+            issue.severity, issue.file, issue.message
+        ))?;
     }
 
     if lint.leak_count > 0 {

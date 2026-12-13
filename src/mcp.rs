@@ -349,7 +349,10 @@ fn process_single_value(
             }
         })),
         Err(_) => {
-            eprintln!("[mcp] panic caught while handling method `{}`", clip_echo(method, 64));
+            eprintln!(
+                "[mcp] panic caught while handling method `{}`",
+                clip_echo(method, 64)
+            );
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -735,7 +738,9 @@ fn dispatch_tool(
                     if summary.warnings.len() > 10 {
                         let extra = summary.warnings.len() - 10;
                         summary.warnings.truncate(10);
-                        summary.warnings.push(format!("... and {extra} more warnings"));
+                        summary
+                            .warnings
+                            .push(format!("... and {extra} more warnings"));
                     }
                     let serialized = serde_json::to_string_pretty(&summary)
                         .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
@@ -794,12 +799,8 @@ fn dispatch_tool(
             let t0 = Instant::now();
             match recall::run_search(cfg, kb_root, &opts) {
                 Ok((hits, primary, synonyms)) => {
-                    let report = format_search_report(
-                        &hits,
-                        &primary,
-                        &synonyms,
-                        t0.elapsed().as_millis(),
-                    );
+                    let report =
+                        format_search_report(&hits, &primary, &synonyms, t0.elapsed().as_millis());
                     Ok(text_ok(enforce_token_budget(
                         &report,
                         MAX_SEARCH_REPORT_TOKENS,

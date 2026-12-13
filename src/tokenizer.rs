@@ -24,9 +24,11 @@ static NUM_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:0x[0-9a-fA-F]{2,16}|\d{2,10})\b").unwrap());
 
 static KEEP_POS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    ["n", "ns", "nt", "nz", "nr", "ng", "l", "i", "eng", "j", "s", "f", "x"]
-        .into_iter()
-        .collect()
+    [
+        "n", "ns", "nt", "nz", "nr", "ng", "l", "i", "eng", "j", "s", "f", "x",
+    ]
+    .into_iter()
+    .collect()
 });
 
 static GENERIC_CN: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -113,8 +115,17 @@ static SHORT_TECH_ALLOW: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 static INTERROG_CN: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
-        "是不是", "有没有", "能不能", "可不可以", "要不要", "对不对", "行不行", "为什么",
-        "怎么样", "如何", "是否",
+        "是不是",
+        "有没有",
+        "能不能",
+        "可不可以",
+        "要不要",
+        "对不对",
+        "行不行",
+        "为什么",
+        "怎么样",
+        "如何",
+        "是否",
     ]
     .into_iter()
     .collect()
@@ -124,7 +135,16 @@ const CJK_BIGRAM_STOP_CHARS: &str = "的了在是有不这就人我他她它们�
 
 /// Tightly scoped bilingual synonym cliques (avoids conflating distinct technical concepts).
 const BUILTIN_SYNONYMS: &[&[&str]] = &[
-    &["鉴权", "认证", "登录态", "auth", "authentication", "oauth", "jwt", "sso"],
+    &[
+        "鉴权",
+        "认证",
+        "登录态",
+        "auth",
+        "authentication",
+        "oauth",
+        "jwt",
+        "sso",
+    ],
     &["授权", "权限控制", "authorization", "rbac", "acl"],
     &["缓存", "cache", "caching"],
     &["数据库", "database", "db"],
@@ -135,17 +155,68 @@ const BUILTIN_SYNONYMS: &[&[&str]] = &[
     &["延迟", "latency", "ttft"],
     &["吞吐", "throughput", "qps"],
     &["部署", "发布", "上线", "deploy", "deployment", "release"],
-    &["报错", "故障", "异常", "崩溃", "踩坑", "排查", "bug", "crash", "panic", "exception", "troubleshoot"],
-    &["搜索", "检索", "召回", "全文", "search", "retrieval", "recall", "fts", "fts5", "bm25"],
+    &[
+        "报错",
+        "故障",
+        "异常",
+        "崩溃",
+        "踩坑",
+        "排查",
+        "bug",
+        "crash",
+        "panic",
+        "exception",
+        "troubleshoot",
+    ],
+    &[
+        "搜索",
+        "检索",
+        "召回",
+        "全文",
+        "search",
+        "retrieval",
+        "recall",
+        "fts",
+        "fts5",
+        "bm25",
+    ],
     &["并发", "多线程", "concurrency", "multithreading"],
     &["并行", "parallel", "parallelism"],
     &["异步", "async", "asynchronous"],
-    &["脱敏", "密钥", "凭据", "隐私", "泄露", "redact", "redaction", "secret", "credential", "api_key", "apikey", "leak"],
+    &[
+        "脱敏",
+        "密钥",
+        "凭据",
+        "隐私",
+        "泄露",
+        "redact",
+        "redaction",
+        "secret",
+        "credential",
+        "api_key",
+        "apikey",
+        "leak",
+    ],
     &["跨域", "cors"],
     &["证书", "tls", "ssl", "https"],
-    &["单测", "集成测试", "回归测试", "unittest", "pytest", "vitest"],
+    &[
+        "单测",
+        "集成测试",
+        "回归测试",
+        "unittest",
+        "pytest",
+        "vitest",
+    ],
     &["重构", "refactor", "refactoring"],
-    &["监控", "链路", "告警", "observability", "metrics", "tracing", "telemetry"],
+    &[
+        "监控",
+        "链路",
+        "告警",
+        "observability",
+        "metrics",
+        "tracing",
+        "telemetry",
+    ],
     &["知识库", "档案", "archive", "engram"],
     &["沙箱", "sandbox"],
     &["图谱", "实体", "聚类", "graph", "entity", "clustering"],
@@ -181,9 +252,7 @@ impl Tokenizer {
         let jieba = if clean_domain.is_empty() {
             Arc::clone(&GLOBAL_JIEBA)
         } else {
-            let mut cache = CUSTOM_JIEBA_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = CUSTOM_JIEBA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(&clean_domain) {
                 Arc::clone(existing)
             } else {
@@ -199,10 +268,8 @@ impl Tokenizer {
             }
         };
 
-        let domain_words_lower: HashSet<String> = clean_domain
-            .iter()
-            .map(|w| w.to_lowercase())
-            .collect();
+        let domain_words_lower: HashSet<String> =
+            clean_domain.iter().map(|w| w.to_lowercase()).collect();
 
         // Build custom synonyms FIRST so custom mappings always take top priority ahead of built-ins!
         let mut synonym_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -491,9 +558,9 @@ impl Tokenizer {
         }
 
         // 2. Short explicit user phrases (<= 6 chars) not already covered
-        for piece in bounded.split(|c: char| {
-            c.is_whitespace() || ",，、;；:：()[]{}\"'*".contains(c)
-        }) {
+        for piece in
+            bounded.split(|c: char| c.is_whitespace() || ",，、;；:：()[]{}\"'*".contains(c))
+        {
             let p = piece.trim();
             if p.is_empty() {
                 continue;

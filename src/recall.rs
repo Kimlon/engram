@@ -153,11 +153,7 @@ fn build_filter_clauses(
         }
     }
     if let Some(ref c) = cwd {
-        let norm = c
-            .trim()
-            .replace('\\', "/")
-            .trim_matches('/')
-            .to_lowercase();
+        let norm = c.trim().replace('\\', "/").trim_matches('/').to_lowercase();
         if !norm.is_empty() {
             let needle = format!("/{norm}/");
             params_out.push(SqlValue::Text(needle));
@@ -210,8 +206,10 @@ fn run_fts_candidates(
     );
 
     let mut stmt = db.conn.prepare(&sql)?;
-    let refs: Vec<&dyn rusqlite::ToSql> =
-        bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
     let rows = stmt.query_map(refs.as_slice(), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
     })?;
@@ -279,8 +277,10 @@ fn run_substring_fallback_candidates(
             where_parts.join(" AND ")
         );
         let mut stmt = db.conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::ToSql> =
-            bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, i64>(0))?;
         for row in rows {
             let doc_id = row?;
@@ -311,13 +311,8 @@ pub fn run_search(
     // Empty query -> direct filtered SQL pagination with LIMIT + OFFSET (never loads entire DB!)
     if opts.query.trim().is_empty() {
         let mut bind_vals: Vec<SqlValue> = Vec::new();
-        let where_parts = build_filter_clauses(
-            since_ts,
-            &opts.agent,
-            &opts.cwd,
-            &opts.tag,
-            &mut bind_vals,
-        );
+        let where_parts =
+            build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut bind_vals);
         bind_vals.push(SqlValue::Integer(limit as i64));
         let lim_idx = bind_vals.len();
         bind_vals.push(SqlValue::Integer(offset as i64));
@@ -331,8 +326,10 @@ pub fn run_search(
             "SELECT s.doc_id FROM sessions s {where_sql} ORDER BY s.end_ts DESC, s.canonical_id ASC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
         );
         let mut stmt = db.conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::ToSql> =
-            bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let mut doc_ids = Vec::new();
         for r in stmt.query_map(refs.as_slice(), |row| row.get::<_, i64>(0))? {
             doc_ids.push(r?);
@@ -348,7 +345,17 @@ pub fn run_search(
                     .map(|c| format!("[{}] {}", c.kind, clip_str(&c.text, 200)))
                     .or_else(|| s.prompts.first().map(|p| clip_str(p, 200)))
                     .unwrap_or_default();
-                session_to_hit(s, 0, 0.0, 0.0, 1.0, 1.0, Vec::new(), "recent".to_string(), snip)
+                session_to_hit(
+                    s,
+                    0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    Vec::new(),
+                    "recent".to_string(),
+                    snip,
+                )
             })
             .collect();
         return Ok((hits, Vec::new(), Vec::new()));
@@ -452,11 +459,7 @@ pub fn run_search(
 
         let cwd_boost = match &cwd_norm {
             Some(target) => {
-                let s_cwd = s
-                    .cwd
-                    .replace('\\', "/")
-                    .trim_matches('/')
-                    .to_lowercase();
+                let s_cwd = s.cwd.replace('\\', "/").trim_matches('/').to_lowercase();
                 if s_cwd == *target {
                     1.15
                 } else {
@@ -514,7 +517,9 @@ fn centered_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let low = text.to_lowercase();
-    let match_char_idx = low.find(needle).map(|byte_idx| low[..byte_idx].chars().count());
+    let match_char_idx = low
+        .find(needle)
+        .map(|byte_idx| low[..byte_idx].chars().count());
     let Some(pos) = match_char_idx else {
         return clip_str(text, max_chars);
     };
@@ -530,7 +535,10 @@ fn centered_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
 }
 
 fn find_matching_term<'a>(haystack_low: &str, terms: &[&'a str]) -> Option<&'a str> {
-    terms.iter().copied().find(|t| !t.is_empty() && haystack_low.contains(*t))
+    terms
+        .iter()
+        .copied()
+        .find(|t| !t.is_empty() && haystack_low.contains(*t))
 }
 
 fn extract_best_snippet(

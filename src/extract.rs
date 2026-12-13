@@ -65,33 +65,101 @@ static NEG_PITFALL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const PITFALL_CN: &[&str] = &[
-    "踩坑", "不能用", "不要用", "不要直接", "报错", "坑点", "误判", "误伤", "失效", "冲突",
-    "注意不要", "注意避免", "禁止", "切忌",
+    "踩坑",
+    "不能用",
+    "不要用",
+    "不要直接",
+    "报错",
+    "坑点",
+    "误判",
+    "误伤",
+    "失效",
+    "冲突",
+    "注意不要",
+    "注意避免",
+    "禁止",
+    "切忌",
 ];
 const PITFALL_EN: &[&str] = &[
-    "pitfall", "caveat", "gotcha", "avoid ", "must not", "do not use", "never use", "fails when",
-    "broken when", "warning:", "watch out", "regression bug", "regression introduced",
-    "caused a regression", "deadlock",
+    "pitfall",
+    "caveat",
+    "gotcha",
+    "avoid ",
+    "must not",
+    "do not use",
+    "never use",
+    "fails when",
+    "broken when",
+    "warning:",
+    "watch out",
+    "regression bug",
+    "regression introduced",
+    "caused a regression",
+    "deadlock",
 ];
 
-const FIX_CN: &[&str] = &["根因", "已修复", "修复了", "解决了", "已解决", "纠正", "定位到", "原因是"];
+const FIX_CN: &[&str] = &[
+    "根因",
+    "已修复",
+    "修复了",
+    "解决了",
+    "已解决",
+    "纠正",
+    "定位到",
+    "原因是",
+];
 const FIX_EN: &[&str] = &[
-    "root cause", "fixed by", "resolved by", "workaround", "the fix is", "solved by",
-    "caused by", "bug was",
+    "root cause",
+    "fixed by",
+    "resolved by",
+    "workaround",
+    "the fix is",
+    "solved by",
+    "caused by",
+    "bug was",
 ];
 
 const DECISION_CN: &[&str] = &[
-    "结论", "最终", "定稿", "决定", "改为", "改用", "推翻", "作废", "统一使用", "统一改用",
-    "采用", "选型", "因此决定", "所以改用", "所以采用", "必须先",
+    "结论",
+    "最终",
+    "定稿",
+    "决定",
+    "改为",
+    "改用",
+    "推翻",
+    "作废",
+    "统一使用",
+    "统一改用",
+    "采用",
+    "选型",
+    "因此决定",
+    "所以改用",
+    "所以采用",
+    "必须先",
 ];
 const DECISION_EN: &[&str] = &[
-    "decision:", "decided to", "switched to", "migrated to", "conclusion:", "tl;dr",
-    "takeaway", "we chose", "opted for", "finalized", "settled on", "therefore we",
+    "decision:",
+    "decided to",
+    "switched to",
+    "migrated to",
+    "conclusion:",
+    "tl;dr",
+    "takeaway",
+    "we chose",
+    "opted for",
+    "finalized",
+    "settled on",
+    "therefore we",
 ];
 
 const FINDING_CN: &[&str] = &["实测", "验证通过", "已生效", "发现原因", "结果是"];
 const FINDING_EN: &[&str] = &[
-    "benchmark", "measured", "verified that", "turns out", "confirmed that", "in practice",
+    "benchmark",
+    "measured",
+    "verified that",
+    "turns out",
+    "confirmed that",
+    "in practice",
 ];
 
 // Quoted paths (captures macOS `Application Support` and Windows `Program Files` intact!)
@@ -132,8 +200,7 @@ static CMD_BARE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static VER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b([A-Za-z][A-Za-z0-9_\-]{1,18}\s+v?\d+\.\d+(?:\.\d+)?|v\d+\.\d+\.\d+)\b")
-        .unwrap()
+    Regex::new(r"\b([A-Za-z][A-Za-z0-9_\-]{1,18}\s+v?\d+\.\d+(?:\.\d+)?|v\d+\.\d+\.\d+)\b").unwrap()
 });
 
 static VER_NOISE_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -321,8 +388,7 @@ fn classify_conclusion(s: &str) -> Option<&'static str> {
         return Some("decision");
     }
     if !NEG_FIX_RE.is_match(s)
-        && (FINDING_CN.iter().any(|m| s.contains(m))
-            || FINDING_EN.iter().any(|m| low.contains(m)))
+        && (FINDING_CN.iter().any(|m| s.contains(m)) || FINDING_EN.iter().any(|m| low.contains(m)))
     {
         return Some("finding");
     }
@@ -401,18 +467,24 @@ pub fn extract_artifacts(prompts: &[String], asst: &[String], cap: usize) -> Vec
     let mut seen: HashSet<String> = HashSet::new();
     let mut per_kind: HashMap<String, usize> = HashMap::new();
 
-    let mut push = |kind: &str, val: &str, skip_if_quoted_prefix: bool, max_for_kind: usize, max_len: usize| {
+    let mut push = |kind: &str,
+                    val: &str,
+                    skip_if_quoted_prefix: bool,
+                    max_for_kind: usize,
+                    max_len: usize| {
         let v = if kind == "cmd" {
             // Preserve trailing `.` in CLI commands like `go test ./...` or `docker build .`!
-            val.trim().trim_end_matches(|c: char| ",;）)`'\"".contains(c))
+            val.trim()
+                .trim_end_matches(|c: char| ",;）)`'\"".contains(c))
         } else {
-            val.trim().trim_end_matches(|c: char| ".,;:）)`'\"".contains(c))
+            val.trim()
+                .trim_end_matches(|c: char| ".,;:）)`'\"".contains(c))
         };
         // Only skip unquoted path prefix if an already-captured quoted path has `v` + space (e.g. `Application Support`)
         if skip_if_quoted_prefix
-            && seen.iter().any(|s| {
-                s.starts_with(v) && s.as_bytes().get(v.len()).copied() == Some(b' ')
-            })
+            && seen
+                .iter()
+                .any(|s| s.starts_with(v) && s.as_bytes().get(v.len()).copied() == Some(b' '))
         {
             return;
         }
@@ -474,7 +546,11 @@ pub fn extract_artifacts(prompts: &[String], asst: &[String], cap: usize) -> Vec
     }
     for m in VER_RE.find_iter(&blob) {
         let cand = m.as_str();
-        let first_word = cand.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        let first_word = cand
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !VER_NOISE_PREFIXES.contains(first_word.as_str()) {
             push("version", cand, false, ver_cap, 64);
         }

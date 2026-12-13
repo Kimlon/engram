@@ -84,7 +84,8 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let existed = db_path.exists() && fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
+        let existed =
+            db_path.exists() && fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
         conn.execute_batch(
@@ -166,11 +167,11 @@ impl Database {
 
     /// Run a checked `PRAGMA wal_checkpoint(TRUNCATE)` and fail if SQLite reports `busy != 0`.
     pub fn checkpoint_truncate(&self) -> Result<()> {
-        let (busy, _log, _checkpointed): (i64, i64, i64) = self.conn.query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
         if busy != 0 {
             bail!("sqlite wal_checkpoint(TRUNCATE) blocked by active reader (busy={busy})");
         }
@@ -414,9 +415,9 @@ impl Database {
     }
 
     pub fn load_all_canonical_ids_in_sources(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT canonical_id FROM source_records ORDER BY canonical_id ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT canonical_id FROM source_records ORDER BY canonical_id ASC",
+        )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -696,8 +697,7 @@ impl Database {
                     s.content_hash,
                 ])?;
 
-                let doc_id: i64 =
-                    get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
+                let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
 
                 let title_tok = safe_fts_tokens(tokenizer, &s.title);
                 let tags_tok = safe_fts_tokens(
@@ -731,7 +731,10 @@ impl Database {
     }
 
     /// Delete orphaned sessions and their FTS rows using O(log N) integer `rowid`!
-    pub fn delete_sessions_by_canonical(&mut self, canonical_ids: &[String]) -> Result<Vec<String>> {
+    pub fn delete_sessions_by_canonical(
+        &mut self,
+        canonical_ids: &[String],
+    ) -> Result<Vec<String>> {
         if canonical_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -740,9 +743,8 @@ impl Database {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut get_row = tx.prepare(
-                "SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1",
-            )?;
+            let mut get_row =
+                tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
             let mut del_sess = tx.prepare("DELETE FROM sessions WHERE doc_id = ?1")?;
 
@@ -851,8 +853,7 @@ impl Database {
                     s.content_hash,
                 ])?;
 
-                let doc_id: i64 =
-                    get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
+                let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
 
                 let title_tok = safe_fts_tokens(tokenizer, &s.title);
                 let tags_tok = safe_fts_tokens(
@@ -924,8 +925,13 @@ impl Database {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                         })
                         .optional()?;
-                    if let Some((title_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok)) =
-                        existing
+                    if let Some((
+                        title_tok,
+                        prompts_tok,
+                        conclusions_tok,
+                        artifacts_tok,
+                        body_tok,
+                    )) = existing
                     {
                         let tags_tok = safe_fts_tokens(
                             tokenizer,
@@ -1000,8 +1006,10 @@ impl Database {
     }
 
     pub fn optimize_fts(&self) -> Result<()> {
-        self.conn
-            .execute("INSERT INTO sessions_fts(sessions_fts) VALUES('optimize')", [])?;
+        self.conn.execute(
+            "INSERT INTO sessions_fts(sessions_fts) VALUES('optimize')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1287,8 +1295,12 @@ impl Database {
             return Ok(false);
         }
         let scrubbed = {
-            let conn = Connection::open(db_path)
-                .with_context(|| format!("failed to open sqlite db for scrubbing at {}", db_path.display()))?;
+            let conn = Connection::open(db_path).with_context(|| {
+                format!(
+                    "failed to open sqlite db for scrubbing at {}",
+                    db_path.display()
+                )
+            })?;
             if !table_has_column(&conn, "file_secret_cache", "secrets_json")? {
                 false
             } else {
@@ -1466,9 +1478,8 @@ impl Database {
             let mut fsc_stmt = self
                 .conn
                 .prepare("SELECT path, secrets_json FROM file_secret_cache")?;
-            let fsc_rows = fsc_stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let fsc_rows =
+                fsc_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in fsc_rows {
                 let (path, sec_json) = row?;
                 checked += 1;
@@ -1545,11 +1556,7 @@ fn escape_like(s: &str) -> String {
 
 fn parse_json_col<T: DeserializeOwned>(s: &str, col_idx: usize) -> rusqlite::Result<T> {
     serde_json::from_str(s).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            col_idx,
-            rusqlite::types::Type::Text,
-            Box::new(e),
-        )
+        rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, Box::new(e))
     })
 }
 

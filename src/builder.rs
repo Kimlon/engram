@@ -34,8 +34,7 @@ const MAX_SECRET_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WIKI_TABLE_ROWS: usize = 200;
 
-static SLUG_BAD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\s]+"#).unwrap());
+static SLUG_BAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\s]+"#).unwrap());
 static MULTI_DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-{2,}").unwrap());
 
 static WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -148,10 +147,7 @@ fn atomic_write_impl(path: &Path, content: &str, sync: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
     {
         let mut f = File::create(&tmp)?;
@@ -274,10 +270,12 @@ fn unescape_json_escapes(line: &str) -> String {
 /// size cap, and uses `read_until(b'\n')` + `from_utf8_lossy` so a single invalid UTF-8 byte NEVER
 /// aborts secret collection for the rest of the file!
 fn scan_file_for_secrets(path: &Path, r: &mut Redactor) -> Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("stat {}", path.display()))?;
+    let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !meta.file_type().is_file() {
-        bail!("refusing to secret-scan non-regular file {}", path.display());
+        bail!(
+            "refusing to secret-scan non-regular file {}",
+            path.display()
+        );
     }
     if meta.len() > MAX_SECRET_SCAN_BYTES {
         bail!(
@@ -449,10 +447,7 @@ fn check_deletion_circuit_breaker(
             "deletion circuit breaker tripped: {deleted_sessions} of {prev_sessions} sessions would be deleted (total wipe; pass --allow-prune to force cleanup)"
         ));
     }
-    if prev_sessions >= 3
-        && deleted_sessions >= 2
-        && deleted_sessions * 100 > prev_sessions * 30
-    {
+    if prev_sessions >= 3 && deleted_sessions >= 2 && deleted_sessions * 100 > prev_sessions * 30 {
         return Some(format!(
             "deletion circuit breaker tripped: {deleted_sessions} of {prev_sessions} sessions would be deleted (>30%; pass --allow-prune to force cleanup)"
         ));
@@ -578,9 +573,8 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             if let Ok(sc) = live_ro.load_file_secret_cache() {
                 prev_live_secret_cache = sc;
             }
-            live_had_legacy_secret_cache = live_ro
-                .has_legacy_plaintext_secret_cache()
-                .unwrap_or(false);
+            live_had_legacy_secret_cache =
+                live_ro.has_legacy_plaintext_secret_cache().unwrap_or(false);
         }
     }
 
@@ -628,7 +622,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             .skipped_files
             .iter()
             .filter(|s| s.explicit_source)
-            .map(|s| format!("{} ({} > {} bytes)", s.path.display(), s.size_bytes, s.limit_bytes))
+            .map(|s| {
+                format!(
+                    "{} ({} > {} bytes)",
+                    s.path.display(),
+                    s.size_bytes,
+                    s.limit_bytes
+                )
+            })
             .collect();
         if use_staging {
             drop(db);
@@ -1098,8 +1099,10 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                            red: &Redactor|
      -> Result<WinnerResolution> {
         let removed_set: HashSet<&str> = rem_paths.iter().map(|s| s.as_str()).collect();
-        let dirty_path_set: HashSet<&str> =
-            dirty_updates.iter().map(|(p, _, _, _)| p.as_str()).collect();
+        let dirty_path_set: HashSet<&str> = dirty_updates
+            .iter()
+            .map(|(p, _, _, _)| p.as_str())
+            .collect();
         let mut dirty_by_cid: HashMap<String, Vec<SourceRecordRow>> = HashMap::new();
         for (_, _, _, rows) in dirty_updates {
             for r in rows {
@@ -1193,9 +1196,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 }
             }
             dirty_db_updates.retain(|(p, _, _, _)| {
-                !file_cache.get(p).is_some_and(|meta| {
-                    meta.session_ids.iter().any(|cid| del_set.contains(cid))
-                })
+                !file_cache
+                    .get(p)
+                    .is_some_and(|meta| meta.session_ids.iter().any(|cid| del_set.contains(cid)))
             });
             removed_paths.clear();
             let (u2, d2) = resolve_winners(
@@ -1268,10 +1271,8 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         )?;
 
     // Reconcile and prune stale raw snapshots safely (validating manifest paths against traversal!).
-    let active_raw_set: HashSet<String> = all_sessions
-        .iter()
-        .map(|s| s.raw_md_path.clone())
-        .collect();
+    let active_raw_set: HashSet<String> =
+        all_sessions.iter().map(|s| s.raw_md_path.clone()).collect();
     let mut retained_raw_files: Vec<String> = active_raw_set.iter().cloned().collect();
     let mut pending_cleanup: Vec<String> = Vec::new();
     let mut prune_candidates: HashSet<String> = HashSet::new();
@@ -1346,8 +1347,8 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         if live_db_path.exists() {
             let bak_path = kb_root.join("_system").join("engram.db.bak");
             if fs::copy(&live_db_path, &bak_path).is_ok() {
-                let scrubbed_bak = Database::scrub_legacy_secret_cache_at_path(&bak_path)
-                    .unwrap_or(false);
+                let scrubbed_bak =
+                    Database::scrub_legacy_secret_cache_at_path(&bak_path).unwrap_or(false);
                 if live_had_legacy_secret_cache || scrubbed_bak {
                     warnings.push(
                         "legacy plaintext file_secret_cache was scrubbed from the migrated database and engram.db.bak (please review/clean any older external backups)".to_string(),
@@ -1565,11 +1566,16 @@ fn rebuild_wiki_and_graph(
             continue;
         }
         let td = *title_df_low.get(low).unwrap_or(&0);
-        let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+        let disp = display_name
+            .get(low)
+            .cloned()
+            .unwrap_or_else(|| low.clone());
         if !disp.is_ascii() && disp.chars().count() == 2 && td == 0 && d < 3 {
             continue;
         }
-        let idf = (((n_sessions + 1) as f64) / ((d as f64) + 0.5)).ln().max(0.1);
+        let idf = (((n_sessions + 1) as f64) / ((d as f64) + 0.5))
+            .ln()
+            .max(0.1);
         let len_bonus = ((disp.chars().count() as f64) + 1.0).ln();
         let score = ((td as f64) * 4.0 + (d as f64)) * idf * len_bonus;
         topic_candidates.push((low.clone(), disp, score));
@@ -1596,7 +1602,10 @@ fn rebuild_wiki_and_graph(
             for (low, &w) in tmap {
                 let d = *df_low.get(low).unwrap_or(&1) as f64;
                 let idf = (((n_sessions + 1) as f64) / (d + 0.5)).ln().max(0.1);
-                let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+                let disp = display_name
+                    .get(low)
+                    .cloned()
+                    .unwrap_or_else(|| low.clone());
                 entities.push((disp, w * idf));
                 if let Some((canon_disp, tscore)) = topic_rank.get(low) {
                     matched.push((canon_disp.clone(), w * (1.0 + tscore.ln().max(0.0))));
@@ -1698,7 +1707,10 @@ fn rebuild_wiki_and_graph(
         }
         nodes_low.truncate(6);
         for low in &nodes_low {
-            let disp = display_name.get(low).cloned().unwrap_or_else(|| low.clone());
+            let disp = display_name
+                .get(low)
+                .cloned()
+                .unwrap_or_else(|| low.clone());
             *node_counts.entry(disp).or_insert(0) += 1;
         }
         for i in 0..nodes_low.len() {
@@ -2267,8 +2279,16 @@ pub fn compute_read_hint(
 /// Multi-label-fair economic gate: deduplicates covered sessions by `canonical_id` and measures
 /// median per-page compression (so multi-label overlap neither penalizes nor artificially inflates
 /// compression by 3x).
-pub fn compute_gate(cfg: &Config, sessions: &[StoredSession], pages: &[TopicPageMeta]) -> GateState {
-    let sess_tokens: Vec<usize> = sessions.iter().map(|s| s.tokens).filter(|&t| t > 0).collect();
+pub fn compute_gate(
+    cfg: &Config,
+    sessions: &[StoredSession],
+    pages: &[TopicPageMeta],
+) -> GateState {
+    let sess_tokens: Vec<usize> = sessions
+        .iter()
+        .map(|s| s.tokens)
+        .filter(|&t| t > 0)
+        .collect();
     let page_tokens_vec: Vec<usize> = pages
         .iter()
         .map(|p| p.payload_tokens)
@@ -2547,8 +2567,8 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                                 message: format!("疑似凭据类别: {}", hits.join(", ")),
                             });
                         }
-                        let is_managed = managed_wiki_set.is_empty()
-                            || managed_wiki_set.contains(&rel);
+                        let is_managed =
+                            managed_wiki_set.is_empty() || managed_wiki_set.contains(&rel);
                         if is_managed {
                             let mut probs = Vec::new();
                             match extract_frontmatter_keys(&text) {
@@ -2716,13 +2736,17 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
             });
         }
         for t in db.load_topics(true)? {
-            if !reported_missing_wiki.contains(&t.file_path) && !kb_root.join(&t.file_path).exists() {
+            if !reported_missing_wiki.contains(&t.file_path) && !kb_root.join(&t.file_path).exists()
+            {
                 structural_errors += 1;
                 reported_missing_wiki.insert(t.file_path.clone());
                 issues.push(LintIssue {
                     file: t.file_path.clone(),
                     severity: "error".to_string(),
-                    message: format!("DB 页面 {} 引用的 wiki 文件缺失（请运行 engram build 修复）", t.slug),
+                    message: format!(
+                        "DB 页面 {} 引用的 wiki 文件缺失（请运行 engram build 修复）",
+                        t.slug
+                    ),
                 });
             }
         }

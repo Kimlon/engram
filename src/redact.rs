@@ -25,13 +25,11 @@ static JWE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-+/=]{16,})").unwrap()
-});
+static BEARER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-+/=]{16,})").unwrap());
 
-static BASIC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})\b").unwrap()
-});
+static BASIC_AUTH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})\b").unwrap());
 
 // Allows empty usernames (e.g. `redis://:password@host`, `mongodb+srv://:pw@host`) and broad schemes.
 static URI_CRED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -150,8 +148,10 @@ static KV_YAML_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static KV_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(密码|口令|密钥|验证码)(\s*(?:是|为)?\s*[:：=]?\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})")
-        .unwrap()
+    Regex::new(
+        r"(密码|口令|密钥|验证码)(\s*(?:是|为)?\s*[:：=]?\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})",
+    )
+    .unwrap()
 });
 
 // Require non-path boundary before admin/root/user AND require password-like value
@@ -188,13 +188,11 @@ static FINDER_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}$").unwrap()
-});
+static IPV4_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}$").unwrap());
 
-static DOTTED_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$").unwrap()
-});
+static DOTTED_IDENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$").unwrap());
 
 static ALGO_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:SHA|MD|AES|RSA|HMAC|TLS|SSL|UTF|HTTP|ECDSA|PBKDF|SCRYPT|ARGON|BCRYPT|JWT)[-_0-9A-Z.]*$").unwrap()
@@ -202,10 +200,27 @@ static ALGO_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PLACEHOLDER_VALUES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
-        "true", "false", "none", "null", "undefined", "example", "placeholder",
-        "your_api_key", "your-api-key", "your_token", "your-token", "your_password",
-        "your-password", "changeme", "change_me", "change-me", "localhost",
-        "127.0.0.1", "0.0.0.0", "redacted", "[redacted]",
+        "true",
+        "false",
+        "none",
+        "null",
+        "undefined",
+        "example",
+        "placeholder",
+        "your_api_key",
+        "your-api-key",
+        "your_token",
+        "your-token",
+        "your_password",
+        "your-password",
+        "changeme",
+        "change_me",
+        "change-me",
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "redacted",
+        "[redacted]",
     ]
     .into_iter()
     .collect()
@@ -214,27 +229,66 @@ static PLACEHOLDER_VALUES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 // Type annotations / DDL keywords / common code identifiers that should NOT be redacted as unquoted KV values.
 static CODE_TYPE_OR_DDL: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
-        "optional", "option", "vec", "bytes", "string", "str", "int", "integer", "bigint",
-        "number", "boolean", "bool", "float", "double", "text", "varchar", "char", "nvarchar",
-        "blob", "json", "jsonb", "uuid", "interface", "unknown", "any", "never", "void",
-        "object", "struct", "enum", "not", "null", "primary", "unique", "references",
-        "required", "nullable", "secret", "password", "token", "string[]", "number[]",
+        "optional",
+        "option",
+        "vec",
+        "bytes",
+        "string",
+        "str",
+        "int",
+        "integer",
+        "bigint",
+        "number",
+        "boolean",
+        "bool",
+        "float",
+        "double",
+        "text",
+        "varchar",
+        "char",
+        "nvarchar",
+        "blob",
+        "json",
+        "jsonb",
+        "uuid",
+        "interface",
+        "unknown",
+        "any",
+        "never",
+        "void",
+        "object",
+        "struct",
+        "enum",
+        "not",
+        "null",
+        "primary",
+        "unique",
+        "references",
+        "required",
+        "nullable",
+        "secret",
+        "password",
+        "token",
+        "string[]",
+        "number[]",
     ]
     .into_iter()
     .collect()
 });
 
 static FILE_EXT_SUFFIXES: &[&str] = &[
-    ".md", ".py", ".rs", ".js", ".ts", ".tsx", ".jsx", ".git", ".json", ".jsonl",
-    ".yaml", ".yml", ".toml", ".txt", ".sh", ".go", ".java", ".c", ".cpp", ".h",
-    ".html", ".css", ".sql", ".xml", ".csv", ".log", ".lock", ".env",
+    ".md", ".py", ".rs", ".js", ".ts", ".tsx", ".jsx", ".git", ".json", ".jsonl", ".yaml", ".yml",
+    ".toml", ".txt", ".sh", ".go", ".java", ".c", ".cpp", ".h", ".html", ".css", ".sql", ".xml",
+    ".csv", ".log", ".lock", ".env",
 ];
 
 fn is_already_masked(v: &str) -> bool {
     let trimmed = v.trim_matches(|c| c == '"' || c == '\'' || c == '`');
     trimmed.is_empty()
         || trimmed.starts_with("***")
-        || trimmed.chars().all(|c| c == '*' || c == 'x' || c == 'X' || c == '.')
+        || trimmed
+            .chars()
+            .all(|c| c == '*' || c == 'x' || c == 'X' || c == '.')
         || trimmed.starts_with('<')
         || trimmed.starts_with("${")
         || trimmed.starts_with("env:")
@@ -307,7 +361,10 @@ fn should_redact_kv_value(val: &str, quoted: bool, trailing: &str) -> bool {
         return false;
     }
     if !quoted {
-        if CODE_TYPE_OR_DDL.contains(low.as_str()) || DOTTED_IDENT_RE.is_match(val) || ALGO_NAME_RE.is_match(val) {
+        if CODE_TYPE_OR_DDL.contains(low.as_str())
+            || DOTTED_IDENT_RE.is_match(val)
+            || ALGO_NAME_RE.is_match(val)
+        {
             return false;
         }
         // Skip obvious shell variable expansions like `$MY_SECRET` or `%SECRET%`
@@ -416,7 +473,10 @@ impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
             .field("secrets_count", &self.secrets.len())
-            .field("finalized", &(!self.sorted_secrets.is_empty() || self.secrets.is_empty()))
+            .field(
+                "finalized",
+                &(!self.sorted_secrets.is_empty() || self.secrets.is_empty()),
+            )
             .finish()
     }
 }
@@ -560,7 +620,9 @@ impl Redactor {
         if text.is_empty() {
             return String::new();
         }
-        let mut out = PEM_RE.replace_all(text, "[REDACTED PRIVATE KEY]").into_owned();
+        let mut out = PEM_RE
+            .replace_all(text, "[REDACTED PRIVATE KEY]")
+            .into_owned();
 
         out = URI_CRED_RE
             .replace_all(&out, |caps: &regex::Captures| {
@@ -727,7 +789,9 @@ impl Redactor {
                 }
             }
             // Also purge percent-encoded variant if secret contains URL-reserved chars.
-            if s.bytes().any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' ')) {
+            if s.bytes()
+                .any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' '))
+            {
                 let enc = url_encode_secret(s);
                 if enc != s && out.contains(enc.as_str()) {
                     out = out.replace(enc.as_str(), "***");

@@ -26,9 +26,8 @@ static CODEX_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})").unwrap()
 });
 
-static CLAUDE_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#""type"\s*:\s*"(user|assistant|summary|system)""#).unwrap()
-});
+static CLAUDE_TYPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""type"\s*:\s*"(user|assistant|summary|system)""#).unwrap());
 
 static AIDER_HDR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^####\s+(.*)$").unwrap());
 static AIDER_STARTED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -981,7 +980,11 @@ pub fn parse_gemini(path: &Path, agent: &str) -> Result<Option<RawSession>> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        update_range(&mut start, &mut end, parse_ts(map.get("timestamp")).or(base));
+        update_range(
+            &mut start,
+            &mut end,
+            parse_ts(map.get("timestamp")).or(base),
+        );
         let mut txt = blocks_text(map.get("content"));
         if txt.trim().is_empty() {
             txt = blocks_text(map.get("parts").or_else(|| map.get("text")));
@@ -1208,7 +1211,17 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
     }
 
     Ok(outcome_from_session(make_session(
-        path, "workbuddy", sid, title, cwd, prompts, asst, start, end, msgs, 15,
+        path,
+        "workbuddy",
+        sid,
+        title,
+        cwd,
+        prompts,
+        asst,
+        start,
+        end,
+        msgs,
+        15,
     )))
 }
 
@@ -1347,7 +1360,10 @@ fn parse_chatgpt_conv(conv: &Value, path: &Path) -> Option<RawSession> {
             continue;
         }
         let c = m.get("content");
-        if let Some(ct) = c.and_then(|x| x.get("content_type")).and_then(|v| v.as_str()) {
+        if let Some(ct) = c
+            .and_then(|x| x.get("content_type"))
+            .and_then(|v| v.as_str())
+        {
             if CHATGPT_SKIP_CONTENT_TYPES.contains(&ct) {
                 continue;
             }
@@ -1794,9 +1810,9 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
         }
         if n > 0 {
             let title = titles.get(&sid).cloned().unwrap_or_default();
-            if let Some(mut rec) =
-                make_session(&sd, "opencode", sid, title, cwd, prompts, asst, start, end, n, 15)
-            {
+            if let Some(mut rec) = make_session(
+                &sd, "opencode", sid, title, cwd, prompts, asst, start, end, n, 15,
+            ) {
                 rec.path = sd.to_string_lossy().to_string();
                 out.push(rec);
             }
@@ -2065,10 +2081,7 @@ pub fn sniff(path: &Path) -> &'static str {
 
 /// Checked session parser: enforces regular-file & size caps uniformly for ALL routes,
 /// honors explicit `hint_agent` BEFORE sniffing, and propagates I/O/SQLite errors.
-pub fn iter_sessions_with_outcome(
-    path: &Path,
-    hint_agent: Option<&str>,
-) -> Result<ParseOutcome> {
+pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Result<ParseOutcome> {
     if path.is_dir() {
         let sessions = parse_opencode_dir(path)?;
         return Ok(if sessions.is_empty() {
@@ -2077,8 +2090,8 @@ pub fn iter_sessions_with_outcome(
             ParseOutcome::Sessions(sessions)
         });
     }
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("failed stat on {}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("failed stat on {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!("refusing to parse non-regular file {}", path.display());
     }
@@ -2099,8 +2112,10 @@ pub fn iter_sessions_with_outcome(
 
     let mode = match hint_agent {
         Some("codex") if ext == "sqlite" || ext == "db" => "codex_db",
-        Some(h @ ("antigravity" | "codex" | "claude" | "gemini" | "qwen" | "workbuddy"
-            | "copilot" | "chatgpt" | "claude_web" | "aider" | "continue" | "cline")) => h,
+        Some(
+            h @ ("antigravity" | "codex" | "claude" | "gemini" | "qwen" | "workbuddy" | "copilot"
+            | "chatgpt" | "claude_web" | "aider" | "continue" | "cline"),
+        ) => h,
         _ => sniff(path),
     };
 
@@ -2161,7 +2176,10 @@ pub fn default_roots() -> Vec<(&'static str, PathBuf)> {
         return Vec::new();
     };
     let mut roots: Vec<(&'static str, PathBuf)> = vec![
-        ("antigravity", home.join(".gemini").join("antigravity").join("brain")),
+        (
+            "antigravity",
+            home.join(".gemini").join("antigravity").join("brain"),
+        ),
         ("codex", home.join(".codex").join("sessions")),
         ("claude", home.join(".claude").join("projects")),
         ("gemini", home.join(".gemini").join("tmp")),
@@ -2172,7 +2190,10 @@ pub fn default_roots() -> Vec<(&'static str, PathBuf)> {
         ("continue", home.join(".continue").join("sessions")),
         (
             "opencode",
-            home.join(".local").join("share").join("opencode").join("storage"),
+            home.join(".local")
+                .join("share")
+                .join("opencode")
+                .join("storage"),
         ),
     ];
 
@@ -2216,7 +2237,10 @@ pub fn default_roots() -> Vec<(&'static str, PathBuf)> {
             .join("app")
             .join("com.visualstudio.code")
             .join("config"),
-        home.join("snap").join("code").join("current").join(".config"),
+        home.join("snap")
+            .join("code")
+            .join("current")
+            .join(".config"),
     ] {
         if !editor_bases.contains(&cand) {
             editor_bases.push(cand);
@@ -2311,7 +2335,11 @@ fn check_size_cap(
             size_bytes: meta.len(),
             limit_bytes: limit,
             explicit_source,
-            reason: format!("exceeds size limit ({} bytes > {} bytes)", meta.len(), limit),
+            reason: format!(
+                "exceeds size limit ({} bytes > {} bytes)",
+                meta.len(),
+                limit
+            ),
         });
     }
     false
@@ -2412,7 +2440,9 @@ fn files_under(
                 let p = e.path();
                 if e.file_type().is_file()
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && p.parent().and_then(|x| x.file_name()).and_then(|s| s.to_str())
+                    && p.parent()
+                        .and_then(|x| x.file_name())
+                        .and_then(|s| s.to_str())
                         == Some("chats")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
@@ -2448,7 +2478,9 @@ fn files_under(
                 let p = e.path();
                 if e.file_type().is_file()
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && p.parent().and_then(|x| x.file_name()).and_then(|s| s.to_str())
+                    && p.parent()
+                        .and_then(|x| x.file_name())
+                        .and_then(|s| s.to_str())
                         == Some("chatSessions")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
