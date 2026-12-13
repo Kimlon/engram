@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const INDEX_RULES_VERSION: &str = "1";
+pub const INDEX_RULES_VERSION: &str = "2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {

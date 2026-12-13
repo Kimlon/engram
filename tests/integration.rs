@@ -3,7 +3,10 @@ use engram::builder::{self, BuildOptions};
 use engram::config::{Config, GateConfig, SourceConfig};
 use engram::db::Database;
 use engram::extract::{est_tokens, extract_artifacts, extract_conclusions};
-use engram::recall::{self, check_gate, read_topic_page, show_session, GateCheck, SearchOptions};
+use engram::recall::{
+    self, check_gate, check_gate_with_auto_wake, load_gate, read_topic_page, show_session,
+    show_session_with_query, GateCheck, SearchOptions,
+};
 use engram::redact::Redactor;
 use engram::tokenizer::Tokenizer;
 use rusqlite::Connection;
@@ -2144,7 +2147,7 @@ fn v101_secret_cache_never_stores_plaintext_handles_cross_file_offline_and_legac
 
 #[test]
 fn v101_unified_deletion_and_offline_protection_across_force_migration_and_mcp() {
-    assert_eq!(engram::db::SCHEMA_VERSION, "3");
+    assert_eq!(engram::db::SCHEMA_VERSION, "4");
     assert_ne!(engram::db::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"));
 
     let dir = TempDir::new().unwrap();
@@ -3157,4 +3160,564 @@ fn v110_config_only_change_reuses_cleaned_source_records() {
     let retokenized = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
     assert_eq!(retokenized.files_parsed, 0);
     assert_eq!(retokenized.sessions_upserted, 4);
+}
+
+#[test]
+fn v120_long_body_chunked_search_exact_snippet_and_full_show_recovery() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    let head_pad = "前段初始化上下文与无关日志内容。".repeat(900);
+    let tail_pad = "后段收尾构建与验证测试说明内容。".repeat(900);
+    let needle = "lunarmiddleanchor";
+    // The Turkish dotted I grows by a code point when lowercased.
+    let prefix = format!("{head_pad}\nİ 段落定位 ");
+    let giant_body = format!("{prefix}{needle} 出现在长对话正文中段。\n{tail_pad}");
+    assert!(giant_body.chars().count() > 26_000);
+
+    write_codex_jsonl(
+        &src.join("rollout-long1.jsonl"),
+        "long1",
+        "/repo/long",
+        1_766_000_000,
+        &[("请分析超长会话中段根因", &giant_body)],
+    );
+
+    let cfg = Config {
+        synonyms: vec![vec!["moonalias".into(), needle.into()]],
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let build = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(build.sessions_total, 1);
+
+    let db = Database::open_readonly(&kb).unwrap();
+    let rows: (i64, i64) = db
+        .conn
+        .query_row(
+            "SELECT count(*), count(c.chunk_id) FROM sessions_fts
+         LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
+         WHERE sessions_fts MATCH ?1",
+            [needle],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (1, 1), "only a middle chunk may match this marker");
+    drop(db);
+    // Search hits middle chunk (>12k chars from start & end) and localizes snippet + match_location.
+    let (hits, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: needle.to_string(),
+            limit: 5,
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].tier, 3,
+        "a substring fallback cannot prove FTS coverage"
+    );
+    assert!(hits[0]
+        .snippet
+        .contains("lunarmiddleanchor 出现在长对话正文中段"));
+    assert!(hits[0].matched_terms.iter().any(|t| t == needle));
+    let loc = format!("assistant #0 @ char {}", prefix.chars().count());
+    assert_eq!(hits[0].match_location.as_ref(), Some(&loc));
+
+    // Truncated raw snapshot includes note pointing to `source_records` / `--mode full`.
+    let raw_md = fs::read_to_string(kb.join(&hits[0].raw_path)).unwrap();
+    assert!(raw_md.contains("source_records"));
+
+    // Unlimited full mode recovers full middle text from `source_records`.
+    let full = show_session(&kb, "codex:long1", "full", usize::MAX / 4)
+        .unwrap()
+        .unwrap();
+    assert!(full.contains(needle));
+
+    // Query-focused full mode surfaces matching turn within small token budget.
+    let focused = show_session_with_query(&kb, "codex:long1", "full", Some(needle), 350)
+        .unwrap()
+        .unwrap();
+    assert!(focused.contains("lunarmiddleanchor 出现在长对话正文中段"));
+    assert!(focused.contains(&loc));
+    assert!(est_tokens(&focused) <= 350);
+
+    let mcp = engram::mcp::handle_rpc(
+        &cfg,
+        &kb,
+        "tools/call",
+        &json!({
+            "name": "engram_show", "arguments": {
+                "session_id":"codex:long1","mode":"full", "query":"moonalias",
+                "max_tokens":100,"force_gate":true
+            }
+        }),
+    )
+    .unwrap();
+    let excerpt = mcp["content"][0]["text"].as_str().unwrap();
+    assert!(
+        excerpt.contains(&loc) && excerpt.contains("lunarmiddleanchor 出现在长对话正文中段"),
+        "{excerpt}"
+    );
+    assert!(est_tokens(excerpt) <= 100);
+
+    // Replacing a long answer with a short one must also remove its stale FTS rows.
+    write_codex_jsonl(
+        &src.join("rollout-long1.jsonl"),
+        "long1",
+        "/repo/long",
+        1_766_000_100,
+        &[("这次只有短正文", "已经替换")],
+    );
+    let updated = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(updated.sessions_upserted, 1);
+    let db = Database::open_readonly(&kb).unwrap();
+    let stale: i64 = db.conn.query_row(
+        "SELECT (SELECT count(*) FROM session_chunks) + (SELECT count(*) FROM sessions_fts WHERE rowid < 0)",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        stale, 0,
+        "short answers should not duplicate the weighted index"
+    );
+    drop(db);
+    let lint = builder::run_lint(&kb).unwrap();
+    assert_eq!(lint.leak_count, 0);
+    assert_eq!(lint.structural_errors, 0);
+    assert_eq!(lint.io_errors, 0);
+}
+
+#[test]
+fn v120_pagination_is_consistent_without_duplicates_or_omissions() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+
+    // Create 150 sessions across two workspaces where older sessions match multiple times (higher BM25)
+    // so Rust reranking reorders beyond the old `LIMIT 120` SQL candidate pool!
+    for i in 0..150 {
+        let older_boost = if i < 20 {
+            "PaginationAnchor PaginationAnchor PaginationAnchor"
+        } else {
+            "PaginationAnchor"
+        };
+        let cwd = if i < 20 { "/repo/alpha" } else { "/repo/beta" };
+        write_codex_jsonl(
+            &src.join(format!("rollout-p{i:03}.jsonl")),
+            &format!("p{i:03}"),
+            cwd,
+            1_766_100_000,
+            &[(
+                &format!("Pagination check {older_boost} case"),
+                &format!("结论：{older_boost} 结果记录。"),
+            )],
+        );
+    }
+
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+
+    let (page1, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "PaginationAnchor".to_string(),
+            cwd: Some("/repo/alpha".to_string()),
+            limit: 10,
+            offset: 0,
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    let (page2, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "PaginationAnchor".to_string(),
+            cwd: Some("/repo/alpha".to_string()),
+            limit: 10,
+            offset: 10,
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+    let (combined, _, _) = recall::run_search(
+        &cfg,
+        &kb,
+        &SearchOptions {
+            query: "PaginationAnchor".to_string(),
+            cwd: Some("/repo/alpha".to_string()),
+            limit: 20,
+            offset: 0,
+            force_gate: true,
+            ..SearchOptions::default()
+        },
+    )
+    .unwrap();
+
+    let paged_ids: Vec<&str> = page1
+        .iter()
+        .chain(page2.iter())
+        .map(|h| h.canonical_id.as_str())
+        .collect();
+    let combined_ids: Vec<&str> = combined.iter().map(|h| h.canonical_id.as_str()).collect();
+    assert_eq!(paged_ids.len(), 20);
+    assert_eq!(paged_ids, combined_ids);
+
+    let unique: std::collections::HashSet<&str> = paged_ids.iter().copied().collect();
+    assert_eq!(unique.len(), 20);
+
+    // Insert the lexicographically first of 131 tied hits last. A top-120 candidate
+    // cap used to omit it on page 1 and duplicate another ID on page 2.
+    write_codex_jsonl(
+        &src.join("rollout-late.jsonl"),
+        "late",
+        "/repo/beta",
+        1_766_100_000,
+        &[(
+            "Pagination check PaginationAnchor case",
+            "结论：PaginationAnchor 结果记录。",
+        )],
+    );
+    builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    let mut ids = Vec::new();
+    for offset in (0..140).step_by(10) {
+        let (hits, _, _) = recall::run_search(
+            &cfg,
+            &kb,
+            &SearchOptions {
+                query: "PaginationAnchor".into(),
+                cwd: Some("/repo/beta".into()),
+                limit: 10,
+                offset,
+                ..SearchOptions::default()
+            },
+        )
+        .unwrap();
+        ids.extend(hits.into_iter().map(|h| h.id));
+    }
+    let expected: Vec<String> = std::iter::once("late".to_string())
+        .chain((20..150).map(|i| format!("p{i:03}")))
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn v120_dormant_auto_wake_missing_gate_fail_closed_topic_filter_and_strict_small_budget() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    let empty_kb = dir.path().join("uninit_kb");
+    let cfg_path = dir.path().join("config.json");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&empty_kb).unwrap();
+
+    // Uninitialized KB fails closed cleanly.
+    assert!(matches!(
+        check_gate(&empty_kb, false),
+        GateCheck::Uninitialized(_)
+    ));
+
+    // Seed 1 session -> gate starts dormant, and zero-change check stays dormant without rebuild.
+    write_codex_jsonl(
+        &src.join("rollout-w00.jsonl"),
+        "w00",
+        "/repo/wake",
+        1_766_200_000,
+        &[(
+            "RustAutoWakeToken initial session",
+            "结论：初始休眠会话，用于验证自动唤醒。\n踩坑：初始语料不足。",
+        )],
+    );
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().to_string(),
+        sources: vec![SourceConfig {
+            agent: "codex".to_string(),
+            root: src.to_string_lossy().to_string(),
+        }],
+        sources_only: true,
+        gate: GateConfig {
+            min_sessions: 10,
+            min_compression: 0.0,
+            min_payoff: 0.0,
+            ..GateConfig::default()
+        },
+        ..Config::default()
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    let b1 = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(b1.gate.status, "dormant");
+    let (gc0, woken0) = check_gate_with_auto_wake(&cfg, &kb, false);
+    assert!(matches!(gc0, GateCheck::Dormant(_)));
+    assert!(!woken0);
+
+    // Add 15 more sessions with long conclusions on `rust` -> exceeds gate threshold & makes topic page large.
+    for i in 1..=15 {
+        let mut conclusions = String::new();
+        for j in 0..4 {
+            conclusions.push_str(&format!(
+                "结论：rust sqlite 架构优化方案 第{i}-{j}条，包含详细权衡描述与性能校验细节用于超过摘要阈值 {}。\n",
+                // The topic page includes only the 36 most recent conclusions.
+                if i == 15 && j == 0 {
+                    "RustAutoWakeToken"
+                } else {
+                    "StandardDetail"
+                }
+            ));
+        }
+        write_codex_jsonl(
+            &src.join(format!("rollout-w{i:02}.jsonl")),
+            &format!("w{i:02}"),
+            "/repo/wake",
+            1_766_200_000 + i * 60,
+            &[(
+                &format!("Rust sqlite architecture wake test {i}"),
+                &conclusions,
+            )],
+        );
+    }
+    assert!(builder::has_unindexed_changes(&cfg, &kb).unwrap());
+
+    // Real CLI search auto-wakes dormant gate cleanly without separate manual build!
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let search_out = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "search",
+            "RustAutoWakeToken",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        search_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&search_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert!(!parsed["hits"].as_array().unwrap().is_empty());
+    assert_eq!(load_gate(&kb).unwrap().status, "active");
+
+    // Strict small `--max-tokens 40` CLI budget is honored without lower-bound clamp-up!
+    let show_small = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "show",
+            "codex:w01",
+            "--mode",
+            "full",
+            "--max-tokens",
+            "40",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_small.status.success());
+    let small_txt = String::from_utf8(show_small.stdout).unwrap();
+    assert!(
+        est_tokens(&small_txt) <= 40,
+        "expected <= 40 est tokens, got {}:\n{}",
+        est_tokens(&small_txt),
+        small_txt
+    );
+
+    // Multi-term `read_topic_page` filter: force non-page `either` hint and verify headings are not false body matches!
+    {
+        let db_conn = Connection::open(kb.join("_system").join("engram.db")).unwrap();
+        db_conn
+            .execute(
+                "UPDATE topic_pages SET read_hint = 'either' WHERE slug = 'rust'",
+                [],
+            )
+            .unwrap();
+    }
+    let (_, or_fallback) = read_topic_page(
+        &kb,
+        "rust",
+        Some("RustAutoWakeToken NonExistentZzz999"),
+        false,
+        2000,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        or_fallback.contains("RustAutoWakeToken"),
+        "expected AND->OR fallback to match body line: {or_fallback}"
+    );
+    let (_, zero_hit_filter) = read_topic_page(
+        &kb,
+        "rust",
+        Some("NeverMatchOne NeverMatchTwo"),
+        false,
+        2000,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !zero_hit_filter.contains("\n## "),
+        "headings alone must not count as body filter hits: {zero_hit_filter}"
+    );
+
+    // Missing or corrupt `gate.json` (when DB exists) fails closed with `GateCheck::Corrupt` and exit code 6!
+    let gate_file = kb.join("_system").join("gate.json");
+    fs::remove_file(&gate_file).unwrap();
+    assert!(matches!(check_gate(&kb, false), GateCheck::Corrupt(_)));
+    let missing_cli = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "search",
+            "RustAutoWakeToken",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_cli.status.code(), Some(6));
+
+    fs::write(&gate_file, "{corrupt json").unwrap();
+    assert!(matches!(check_gate(&kb, false), GateCheck::Corrupt(_)));
+    let corrupt_cli = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--kb",
+            kb.to_str().unwrap(),
+            "search",
+            "RustAutoWakeToken",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(corrupt_cli.status.code(), Some(6));
+
+    let restored = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    let mut bad = serde_json::to_value(&restored.gate).unwrap();
+    bad["status"] = json!("unknown");
+    fs::write(&gate_file, bad.to_string()).unwrap();
+    assert!(matches!(check_gate(&kb, true), GateCheck::Corrupt(_)));
+    assert!(builder::run_lint(&kb).unwrap().structural_errors > 0);
+    let repaired = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(repaired.sessions_upserted, 0);
+    assert!(matches!(check_gate(&kb, false), GateCheck::Allowed));
+    fs::create_dir_all(empty_kb.join("_system")).unwrap();
+    fs::copy(gate_file, empty_kb.join("_system/gate.json")).unwrap();
+    assert!(matches!(check_gate(&empty_kb, true), GateCheck::Corrupt(_)));
+}
+
+#[test]
+fn v120_status_is_read_only_and_auto_wake_uses_the_batch_refresh_limit() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+    let cfg = Config {
+        sources: vec![SourceConfig {
+            agent: "codex".into(),
+            root: src.to_string_lossy().into_owned(),
+        }],
+        sources_only: true,
+        gate: GateConfig {
+            min_sessions: 2,
+            min_compression: 0.0,
+            min_payoff: 0.0,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    write_codex_jsonl(
+        &src.join("rollout-first.jsonl"),
+        "first",
+        "/repo/test",
+        1_766_600_000,
+        &[("initial", "answer")],
+    );
+    let init = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(init.gate.status, "dormant");
+    write_codex_jsonl(
+        &src.join("rollout-new.jsonl"),
+        "new",
+        "/repo/test",
+        1_766_600_100,
+        &[("late", "awakenmarker new answer")],
+    );
+
+    let status =
+        engram::mcp::handle_rpc(&cfg, &kb, "tools/call", &json!({"name":"engram_status"})).unwrap();
+    let info: Value = serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["has_unindexed_changes"], true);
+    assert_eq!(info["stats"]["sessions"], 1);
+    assert!(info["wake_hint"].is_string());
+    assert_eq!(load_gate(&kb).unwrap().status, "dormant");
+
+    let batch = json!([
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"engram_search","arguments":{"query":"awakenmarker"}}},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"engram_refresh"}},
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engram_search","arguments":{"query":"awakenmarker","offset":501}}}
+    ]);
+    let result = engram::mcp::process_json_line(&cfg, &kb, &batch.to_string(), &mut true).unwrap();
+    assert_eq!(result[0]["result"]["isError"], false);
+    assert!(result[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("new answer"));
+    assert_eq!(result[1]["result"]["isError"], true);
+    assert!(result[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("rate-limited"));
+    assert_eq!(result[2]["error"]["code"], -32602);
+    assert_eq!(load_gate(&kb).unwrap().status, "active");
+    assert!(!builder::has_unindexed_changes(&cfg, &kb).unwrap());
+}
+
+#[test]
+fn v120_retrieval_quality_eval_suite() {
+    let bin = env!("CARGO_BIN_EXE_engram");
+    // Session 120 has a version number matching only the numeric part of the
+    // long-body marker. A full identifier must outrank this partial match.
+    for (sessions, expected) in [("1", "1/1"), ("122", "5/5")] {
+        let out = Command::new(bin)
+            .args(["bench", "--sessions", sessions])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "bench --sessions {sessions}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains(&format!("检索质量评测：Top-5 命中率 {expected}")),
+            "stdout:\n{stdout}"
+        );
+        assert!(stdout.contains("长正文分块定位=true"), "stdout:\n{stdout}");
+        assert!(stdout.contains("full原文恢复=true"), "stdout:\n{stdout}");
+        assert!(stdout.contains("分页一致=true"), "stdout:\n{stdout}");
+    }
 }

@@ -657,6 +657,73 @@ fn ensure_redact_salt(db: &Database, kb_root: &Path) -> Result<String> {
     Ok(salt)
 }
 
+/// Lightweight read-only check whether configured sources have unindexed changes relative
+/// to `_system/engram.db`, without initializing Jieba or parsing session files.
+pub fn has_unindexed_changes(cfg: &Config, kb_root: &Path) -> Result<bool> {
+    let _lock = KbReadLock::acquire(kb_root)?;
+    let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+    has_changes_in_sources(cfg, kb_root, &discovery.sources)
+}
+
+/// The caller holds a read lock and may already have discovered the sources for status reporting.
+pub(crate) fn has_changes_in_sources(
+    cfg: &Config,
+    kb_root: &Path,
+    sources: &[DiscoveredSource],
+) -> Result<bool> {
+    match Database::schema_state(kb_root) {
+        SchemaState::Fresh => return Ok(sources.iter().any(|s| !s.files.is_empty())),
+        SchemaState::Outdated(_) | SchemaState::Corrupt(_) => return Ok(true),
+        SchemaState::Current => {}
+    }
+    let db = Database::open_readonly(kb_root)?;
+    if kb_root.join("_system/build.intent").exists()
+        || db.get_meta("build_in_progress")?.as_deref() == Some("1")
+        || db.get_meta("pipeline_fingerprint")?.as_deref() != Some(&cfg.pipeline_fingerprint())
+        || db.get_meta("tokenizer_fingerprint")?.as_deref() != Some(&cfg.tokenizer_fingerprint())
+        || db.get_meta("redact_rules_version")?.as_deref() != Some(REDACT_RULES_VERSION)
+    {
+        return Ok(true);
+    }
+
+    let file_cache = db.load_file_cache()?;
+    let mut current_paths = HashSet::new();
+    for src in sources {
+        let pver = adapters::parser_version(&src.agent);
+        for f in &src.files {
+            let key = f.to_string_lossy().to_string();
+            if !current_paths.insert(key.clone()) {
+                continue;
+            }
+            let dep_sig = adapters::dependency_signature(f, &src.agent);
+            match file_cache.get(&key) {
+                Some(cached)
+                    if cached.dep_sig == dep_sig
+                        && cached.agent == src.agent
+                        && cached.parser_ver == pver => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    let mut active_roots: Vec<PathBuf> = Vec::new();
+    if !cfg.sources_only {
+        for (_, r) in adapters::default_roots() {
+            active_roots.push(r);
+        }
+    }
+    for sc in &cfg.sources {
+        active_roots.push(crate::config::expand_tilde(&sc.root));
+    }
+    for cached_path in file_cache.keys() {
+        if !current_paths.contains(cached_path) && is_confirmed_removed(cached_path, &active_roots)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
     let t0 = Instant::now();
     fs::create_dir_all(kb_root.join("raw"))?;
@@ -2682,6 +2749,12 @@ fn render_raw_snapshot(s: &CleanSession, redactor: &Redactor) -> String {
         for a in &s.asst[start..] {
             out.push_str(&format!("{}\n\n---\n\n", clip_str(a, 1500)));
         }
+    }
+
+    let prompts_truncated = s.prompts.iter().any(|p| p.chars().count() > 1000);
+    let asst_truncated = s.asst.len() > 3 || s.asst.iter().any(|a| a.chars().count() > 1500);
+    if prompts_truncated || asst_truncated {
+        out.push_str("> 此快照最多保留每条请求的前 1,000 个字符和最后 3 条回复的前 1,500 个字符。使用 `engram show <id> --mode full --query <关键词>` 可在 `source_records` 已归档的脱敏正文中定位。\n\n");
     }
 
     redactor.redact_page(&out)

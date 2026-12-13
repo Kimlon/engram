@@ -268,21 +268,44 @@ pub fn is_boilerplate(text: &str) -> bool {
     prefixes.iter().any(|p| head.starts_with(p))
 }
 
-/// Conservative token estimator (tuned so dense CJK, code, and hex are not under-counted).
-pub fn est_tokens(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let mut cjk = 0usize;
-    let mut other = 0usize;
-    for ch in text.chars() {
+#[derive(Default)]
+struct TokenEstimate {
+    cjk: usize,
+    other: usize,
+}
+
+impl TokenEstimate {
+    fn add(&mut self, ch: char) {
         if is_cjk(ch) {
-            cjk += 1;
+            self.cjk += 1;
         } else {
-            other += 1;
+            self.other += 1;
         }
     }
-    ((cjk as f64 / 1.15) + (other as f64 / 3.2)).ceil() as usize
+
+    fn tokens(&self) -> usize {
+        ((self.cjk as f64 / 1.15) + (self.other as f64 / 3.2)).ceil() as usize
+    }
+}
+
+pub fn est_tokens(text: &str) -> usize {
+    let mut estimate = TokenEstimate::default();
+    for ch in text.chars() {
+        estimate.add(ch);
+    }
+    estimate.tokens()
+}
+
+/// Long lines after a heading can still fill the remaining budget.
+pub(crate) fn budget_prefix(text: &str, max_tokens: usize) -> &str {
+    let mut estimate = TokenEstimate::default();
+    for (offset, ch) in text.char_indices() {
+        estimate.add(ch);
+        if estimate.tokens() > max_tokens {
+            return &text[..offset];
+        }
+    }
+    text
 }
 
 /// Split text into sentences while PRESERVING sentence-ending punctuation (`？`, `?`, `。`, `！`)

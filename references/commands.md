@@ -2,33 +2,80 @@
 
 ## CLI 命令
 
+全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认来源可用，沿用原配置运行 `engram build` 和 `engram lint`。1.1 起，客户端解析规则、索引规则和数据库结构分别管理版本。升级到 1.2 时会按需迁移数据库并建立长正文索引。
+
 ```bash
-engram init [--no-build] [--json]               # 初始化配置、首次构建并打印 MCP 接入片段
-engram install workbuddy [--dry-run] [--no-build]  # 一键安装 Skill 到 ~/.workbuddy/skills/ 并安全合并 ~/.workbuddy/mcp.json（支持 workbuddy | codebuddy | all）
-engram probe [--json]                           # 探测本机所有 AI 客户端转录（零写入）
-engram build [--force] [--allow-prune] [--quiet] [--json]  # 增量刷新（未变文件直接跳过，>30% 批量删除需 --allow-prune）
-engram search "登录态" --since 90d --limit 6     # SQLite FTS5 BM25 + 双语同义词 + 时间衰减 + CWD 加权
-engram show <id> --mode conclusions             # 极简结论视图（mode: summary | conclusions | full，默认 1500 tok）
-engram topics [--archives] [--json]             # 列出多标签主题页及 read_hint
-engram read-topic rust --filter "WAL"           # 按 read_hint 安全读取主题页（默认 3000 tok）
-engram related sqlite [--limit 10] [--json]     # 查询实体/主题共现图谱
-engram report [--json]                          # 输出审核报告
-engram lint [--json]                            # 统一脱敏扫描 + 结构/DB 对账（泄露返回码 5，结构/IO 错误返回码 6）
-engram stats [--json]                           # 查看库统计与门禁详情
-engram mcp                                      # 启动 JSON-RPC 2.0 Stdio MCP Server
-engram bench --sessions 250                     # 自带合成基准测试（冷建/增量/BM25 延迟，不依赖用户配置）
+engram probe --json                          # 查看来源、会话数和超限跳过的文件
+engram init                                  # 初始化配置、首次建库并打印 MCP 接入片段
+engram install workbuddy --dry-run           # 预览安装，也可选 codebuddy 或 all
+engram build --json                          # 增量更新并查看统计与警告
+engram stats --json                          # 统计与门禁详情
+engram report                                # 可读的审核报告
+engram lint --json                           # 扫描疑似凭据并检查结构
+engram mcp                                   # 启动 stdio MCP 服务
+engram bench --sessions 250                  # 合成数据性能与检索质量评测
 ```
+
+- `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
+- `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
+- `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
+
+### 检索与展开
+
+```bash
+engram search "登录态" --since 90d --limit 5 --offset 0 --json
+engram search "登录态" --since 90d --limit 5 --offset 5 --json
+engram search "WAL" --agent codex --cwd my-project --tag rust
+engram show 'codex:example' --mode conclusions
+engram show 'codex:example' --mode full --query "登录态" --max-tokens 1200
+engram topics --archives --json
+engram read-topic rust --filter "WAL SQLite"
+engram related sqlite --limit 10 --json
+```
+
+- `search` 默认返回 6 条，最多 100 条。省略关键词可列出最近会话。`--offset` 从 0 开始计数，翻页时保持查询条件、过滤项和知识库版本一致。`--no-synonyms` 可关闭同义词扩展。
+- 将示例 ID 换为 `search --json` 返回的 `hits[].canonical_id`。若结果有 `match_location`，如 `assistant #0 @ char 1780`，编号按角色从 0 开始，偏移按该消息的字符数计算。
+- `show` 默认 `summary`。用 `conclusions` 看结论与产物，用 `full` 读已归档的脱敏正文。`--query` 仅用于 `full`，优先展示关键词周围的段落。单条消息归档时最多保留 32,768 个字符的正文。
+- `read-topic` 按 `read_hint` 控制展开。对 `either` 或 `grep` 页，`--filter` 接受空格分隔的词，先找同时包含全部词的行，无匹配时再找包含任一词的行。
 
 ## MCP 工具（`engram mcp`）
 
-| 工具名 | 作用 |
+| 工具名 | 参数与返回内容 |
 |---|---|
-| `engram_status` | 查看 `gate.json` 状态、统计与客户端来源 |
-| `engram_refresh` | 增量 CPU 刷新索引与 Wiki |
-| `engram_search` | FTS5 BM25 + 双语同义词检索（支持 `since`/`agent`/`cwd`/`tag`/`limit`） |
-| `engram_show` | 带 `max_tokens` 预算控制的会话展开（全端统一且强制脱敏） |
-| `engram_read_topic` | 按 `read_hint` 保护读取主题页 |
-| `engram_related` | 实体共现图谱查询 |
+| `engram_status` | 无参数。返回 `gate`、`has_unindexed_changes`、统计与客户端来源 |
+| `engram_refresh` | 默认增量刷新，`force=true` 强制重建。每批 JSON-RPC 请求最多刷新一次，含休眠时的自动刷新 |
+| `engram_search` | 必填 `query`。支持 `since`、`agent`、`cwd`、`tag`、`limit`（1–20）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
+| `engram_show` | 必填 `session_id`。支持 `mode`、`max_tokens`，`full` 模式可加 `query` |
+| `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens` 和 `force_full` |
+| `engram_related` | 必填 `entity`。可传 `limit`（1–50）控制关联数 |
+
+示例调用为 `engram_show(session_id="codex:example", mode="full", query="登录态", max_tokens=1200)`。
+
+### 预算与门禁
+
+预算按字符估算。CLI 使用 `--max-tokens`，MCP 使用 `max_tokens`，最小值为 1。预算过小时可能只返回部分文字。CLI 的 `search --json` 按结果条数返回结构化数据，文本预算不裁剪 JSON。
+
+| 文本输出 | 默认估算 Token | CLI 上限 | MCP 上限 |
+|---|---:|---:|---:|
+| 检索报告 | 4,000 | 16,000 | 固定 4,000 |
+| 会话展开 | 1,500 | 12,000 | 6,000 |
+| 主题阅读 | 3,000 | 12,000 | 5,000 |
+
+CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输出预算。该参数无法恢复归档时裁掉的内容。
+
+`engram_status` 只读状态。若 `gate.status` 为 `dormant` 且 `has_unindexed_changes` 为真，下一次检索、展开会话、读取主题或查询关联会尝试刷新并重算门禁。仍休眠时停止读取。仅在用户明确要求时用 `--force-gate` 或 `force_gate=true` 跳过本次休眠判断。门禁缺失或损坏时，先执行 `engram build` 或 `engram_refresh`。
+
+### CLI 常见退出码
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 命令完成。检索成功但没有命中时，`hits` 为空 |
+| 1 | 执行失败，如显式配置不存在，或基准质量检查未通过 |
+| 2 | 命令行参数解析错误 |
+| 3 | 门禁仍在休眠 |
+| 4 | `show` 未找到唯一会话，或 `read-topic` 未找到主题 |
+| 5 | `lint` 或 `bench` 检出疑似凭据 |
+| 6 | 门禁未初始化或损坏，或 `lint`、`bench` 报告结构或 I/O 错误 |
 
 ## `config.json` 完整配置项
 

@@ -1,14 +1,16 @@
-use crate::builder::{format_ymdhms, now_str, KbReadLock};
+use crate::builder::{
+    format_ymdhms, has_changes_in_sources, now_str, run_build, BuildOptions, KbReadLock,
+};
 use crate::config::Config;
-use crate::db::{clip_str, Database, StoredSession};
-use crate::extract::est_tokens;
+use crate::db::{clip_str, Database, SourceRecordRow, StoredSession};
+use crate::extract::{budget_prefix, est_tokens};
 use crate::model::{GateState, SearchHit, TopicPageMeta};
 use crate::redact::Redactor;
 use crate::tokenizer::Tokenizer;
 use anyhow::{bail, Result};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::types::Value as SqlValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -45,23 +47,103 @@ impl Default for SearchOptions {
 pub enum GateCheck {
     Allowed,
     Dormant(String),
+    Uninitialized(String),
+    Corrupt(String),
 }
 
 pub fn check_gate(kb_root: &Path, force_gate: bool) -> GateCheck {
-    if force_gate {
-        return GateCheck::Allowed;
+    match KbReadLock::acquire(kb_root) {
+        Ok(_lock) => check_gate_locked(kb_root, force_gate),
+        Err(e) => GateCheck::Corrupt(e.to_string()),
     }
+}
+
+fn check_gate_locked(kb_root: &Path, force_gate: bool) -> GateCheck {
+    let db_path = kb_root.join("_system").join("engram.db");
     let gate_path = kb_root.join("_system").join("gate.json");
-    let Ok(text) = fs::read_to_string(&gate_path) else {
-        return GateCheck::Allowed;
+    let text = match fs::read_to_string(&gate_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !db_path.is_file() {
+                return GateCheck::Uninitialized(
+                    "知识库尚未构建（缺少 _system/engram.db 与 _system/gate.json），请先执行 engram build。".to_string(),
+                );
+            }
+            return GateCheck::Corrupt(
+                "门禁文件 _system/gate.json 缺失，请先执行 engram build 修复。".to_string(),
+            );
+        }
+        Err(e) => {
+            return GateCheck::Corrupt(format!("读取门禁文件 _system/gate.json 失败: {e}"));
+        }
     };
-    let Ok(gate) = serde_json::from_str::<GateState>(&text) else {
-        return GateCheck::Allowed;
+    let gate = match serde_json::from_str::<GateState>(&text) {
+        Ok(g) => g,
+        Err(e) => {
+            return GateCheck::Corrupt(format!("门禁文件 _system/gate.json 损坏: {e}"));
+        }
     };
-    if gate.status == "dormant" {
+    if !db_path.is_file() {
+        return GateCheck::Corrupt("主数据库缺失，请先执行 engram build 修复。".into());
+    }
+    if let Err(e) =
+        Database::open_readonly(kb_root).and_then(|db| db.ensure_consistent_for_read(kb_root))
+    {
+        return GateCheck::Corrupt(e.to_string());
+    }
+    if gate.status == "dormant" && !force_gate {
         return GateCheck::Dormant(gate.reason);
     }
     GateCheck::Allowed
+}
+
+/// Keep the gate decision and the actual read on the same published archive.
+/// Release the shared lock before requesting a build, then check the new gate.
+pub fn gate_for_read(
+    cfg: &Config,
+    kb_root: &Path,
+    force_gate: bool,
+    refresh_count: &mut usize,
+) -> Result<(GateCheck, KbReadLock)> {
+    let lock = KbReadLock::acquire(kb_root)?;
+    let initial = check_gate_locked(kb_root, force_gate);
+    if !matches!(initial, GateCheck::Dormant(_)) || *refresh_count != 0 {
+        return Ok((initial, lock));
+    }
+    let discovery = crate::adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+    if !has_changes_in_sources(cfg, kb_root, &discovery.sources)? {
+        return Ok((initial, lock));
+    }
+    drop(lock);
+    *refresh_count += 1;
+    let summary = run_build(
+        cfg,
+        kb_root,
+        &BuildOptions {
+            quiet: true,
+            ..Default::default()
+        },
+    )?;
+    if summary.files_failed > 0 {
+        bail!(
+            "自动刷新有 {} 个文件未能处理，请执行 engram build 检查来源。",
+            summary.files_failed
+        );
+    }
+    let lock = KbReadLock::acquire(kb_root)?;
+    Ok((check_gate_locked(kb_root, force_gate), lock))
+}
+
+pub fn check_gate_with_auto_wake(
+    cfg: &Config,
+    kb_root: &Path,
+    force_gate: bool,
+) -> (GateCheck, bool) {
+    let mut count = 0;
+    match gate_for_read(cfg, kb_root, force_gate, &mut count) {
+        Ok((check, _lock)) => (check, count > 0),
+        Err(e) => (GateCheck::Corrupt(e.to_string()), false),
+    }
 }
 
 pub fn load_gate(kb_root: &Path) -> Option<GateState> {
@@ -176,123 +258,83 @@ fn build_filter_clauses(
     clauses
 }
 
+/// FTS5 requires bm25() to run on the matching row, before any aggregation.
+/// Merge overlapping chunks by session, keeping only the strongest hit.
 fn run_fts_candidates(
     db: &Database,
     fts_query: &str,
     since_ts: Option<f64>,
     opts: &SearchOptions,
-    max_candidates: usize,
-) -> Result<Vec<(i64, f64)>> {
-    let mut bind_vals: Vec<SqlValue> = vec![SqlValue::Text(fts_query.to_string())];
-    let mut where_parts = vec!["sessions_fts MATCH ?1".to_string()];
-    where_parts.extend(build_filter_clauses(
-        since_ts,
-        &opts.agent,
-        &opts.cwd,
-        &opts.tag,
-        &mut bind_vals,
-    ));
-    bind_vals.push(SqlValue::Integer(max_candidates as i64));
-    let lim_idx = bind_vals.len();
-
-    let sql = format!(
-        "SELECT s.doc_id, -bm25(sessions_fts, 10.0, 8.0, 5.0, 6.0, 4.0, 1.5) AS rank
-         FROM sessions_fts
-         JOIN sessions s ON s.doc_id = sessions_fts.rowid
-         WHERE {}
-         ORDER BY rank DESC, s.end_ts DESC
-         LIMIT ?{lim_idx}",
-        where_parts.join(" AND ")
-    );
-
-    let mut stmt = db.conn.prepare(&sql)?;
-    let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+) -> Result<HashMap<i64, f64>> {
+    let mut values = vec![SqlValue::Text(fts_query.to_string())];
+    let filters = build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut values);
+    let filter_sql = filters
         .iter()
-        .map(|v| v as &dyn rusqlite::ToSql)
-        .collect();
-    let rows = stmt.query_map(refs.as_slice(), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+        .map(|f| format!(" AND {f}"))
+        .collect::<String>();
+    let sql = format!(
+        "SELECT s.doc_id, -bm25(sessions_fts, 10.0, 8.0, 5.0, 6.0, 4.0, 1.5)
+         FROM sessions_fts
+         LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
+         JOIN sessions s ON s.doc_id = COALESCE(c.doc_id, sessions_fts.rowid)
+         WHERE sessions_fts MATCH ?1{filter_sql}"
+    );
+    let mut stmt = db.conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(&values))?;
+    let mut scores = HashMap::<i64, f64>::new();
+    while let Some(row) = rows.next()? {
+        let score = row.get::<_, f64>(1)?;
+        let best = scores.entry(row.get(0)?).or_default();
+        *best = (*best).max(score);
     }
-    Ok(out)
+    Ok(scores)
 }
 
-/// Multi-piece SQL substring fallback: tries AND of all pieces first, then OR of pieces,
-/// searching title, prompts, conclusions, artifacts, AND `asst_tail_json`!
+/// Use the same winning source as full mode. A discarded copy must never
+/// produce a result that the user cannot open.
 fn run_substring_fallback_candidates(
     db: &Database,
     raw_low: &str,
     since_ts: Option<f64>,
     opts: &SearchOptions,
-    exclude: &HashSet<i64>,
-    need: usize,
+    scan_source_records: bool,
 ) -> Result<Vec<i64>> {
-    if raw_low.is_empty() || need == 0 {
-        return Ok(Vec::new());
-    }
-    let mut pieces: Vec<String> = raw_low
+    let mut values = Vec::new();
+    let mut terms = Vec::new();
+    for piece in raw_low
         .split(|c: char| c.is_whitespace() || ",，、;；".contains(c))
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .take(6)
-        .collect();
-    if pieces.is_empty() {
-        pieces.push(raw_low.to_string());
-    }
-
-    let mut out = Vec::new();
-    let mut seen: HashSet<i64> = exclude.clone();
-
-    for require_all in [true, false] {
-        if out.len() >= need || (!require_all && pieces.len() <= 1) {
-            break;
-        }
-        let mut bind_vals: Vec<SqlValue> = Vec::new();
-        let mut piece_exprs: Vec<String> = Vec::new();
-        for p in &pieces {
-            bind_vals.push(SqlValue::Text(p.clone()));
-            let idx = bind_vals.len();
-            piece_exprs.push(format!(
-                "(instr(lower(s.title), ?{idx}) > 0 OR instr(lower(s.prompts_json), ?{idx}) > 0 OR instr(lower(s.conclusions_json), ?{idx}) > 0 OR instr(lower(s.artifacts_json), ?{idx}) > 0 OR instr(lower(s.asst_tail_json), ?{idx}) > 0)"
+    {
+        values.push(SqlValue::Text(piece.to_string()));
+        let idx = values.len();
+        let mut clause = format!(
+            "instr(lower(s.title), ?{idx}) > 0 OR instr(lower(s.prompts_json), ?{idx}) > 0
+             OR instr(lower(s.conclusions_json), ?{idx}) > 0 OR instr(lower(s.artifacts_json), ?{idx}) > 0
+             OR instr(lower(s.asst_tail_json), ?{idx}) > 0"
+        );
+        if scan_source_records {
+            clause.push_str(&format!(
+                " OR EXISTS (SELECT 1 FROM source_records sr
+                 WHERE sr.canonical_id = s.canonical_id AND sr.source_path = s.source_path
+                 AND (instr(lower(sr.prompts_json), ?{idx}) > 0 OR instr(lower(sr.asst_json), ?{idx}) > 0))"
             ));
         }
-        let joiner = if require_all { " AND " } else { " OR " };
-        let mut where_parts = vec![format!("({})", piece_exprs.join(joiner))];
-        where_parts.extend(build_filter_clauses(
-            since_ts,
-            &opts.agent,
-            &opts.cwd,
-            &opts.tag,
-            &mut bind_vals,
-        ));
-        let rem = need - out.len();
-        bind_vals.push(SqlValue::Integer((rem + seen.len() + 10) as i64));
-        let lim_idx = bind_vals.len();
-
-        let sql = format!(
-            "SELECT s.doc_id FROM sessions s WHERE {} ORDER BY s.end_ts DESC LIMIT ?{lim_idx}",
-            where_parts.join(" AND ")
-        );
-        let mut stmt = db.conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
-            .iter()
-            .map(|v| v as &dyn rusqlite::ToSql)
-            .collect();
-        let rows = stmt.query_map(refs.as_slice(), |r| r.get::<_, i64>(0))?;
-        for row in rows {
-            let doc_id = row?;
-            if seen.insert(doc_id) {
-                out.push(doc_id);
-                if out.len() >= need {
-                    break;
-                }
-            }
-        }
+        terms.push(clause);
     }
-    Ok(out)
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut clauses =
+        build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut values);
+    clauses.push(format!("({})", terms.join(" OR ")));
+    let sql = format!(
+        "SELECT s.doc_id FROM sessions s WHERE {}",
+        clauses.join(" AND ")
+    );
+    let mut stmt = db.conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&values), |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn run_search(
@@ -304,10 +346,9 @@ pub fn run_search(
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
     db.ensure_consistent_for_read(kb_root)?;
-    let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
-    let now_ts = Utc::now().timestamp() as f64;
     let limit = opts.limit.clamp(1, 100);
     let offset = opts.offset;
+    let offset_sql = i64::try_from(offset).map_err(|_| anyhow::anyhow!("offset is too large"))?;
 
     // Empty query -> direct filtered SQL pagination with LIMIT + OFFSET (never loads entire DB!)
     if opts.query.trim().is_empty() {
@@ -316,7 +357,7 @@ pub fn run_search(
             build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut bind_vals);
         bind_vals.push(SqlValue::Integer(limit as i64));
         let lim_idx = bind_vals.len();
-        bind_vals.push(SqlValue::Integer(offset as i64));
+        bind_vals.push(SqlValue::Integer(offset_sql));
         let off_idx = bind_vals.len();
         let where_sql = if where_parts.is_empty() {
             String::new()
@@ -362,6 +403,9 @@ pub fn run_search(
         return Ok((hits, Vec::new(), Vec::new()));
     }
 
+    let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
+    // Tie recency to the archive so the same two pages cannot drift between requests.
+    let ref_ts = db.max_session_end_ts()?.max(1.0);
     let expanded = tokenizer.expand_query(&opts.query);
     let primary_terms = expanded.primary_terms;
     let synonym_terms = if opts.use_synonyms {
@@ -371,12 +415,12 @@ pub fn run_search(
     };
 
     // Strict 3-tier candidate map: doc_id -> (tier: 3=primary FTS, 2=synonym FTS, 1=substring, raw_bm25)
+    // Score the same set before slicing pages, including offsets beyond the first 1000 matches.
     let mut cand_map: HashMap<i64, (u8, f64)> = HashMap::new();
-    let cand_cap = ((limit + offset) * 10).max(120);
 
     // Tier 3: Primary FTS5 BM25
     if let Some(fts_q) = build_fts_or_query(&primary_terms) {
-        for (doc_id, bm) in run_fts_candidates(&db, &fts_q, since_ts, opts, cand_cap)? {
+        for (doc_id, bm) in run_fts_candidates(&db, &fts_q, since_ts, opts)? {
             let positive_bm = bm.max(0.0);
             cand_map.insert(doc_id, (3, positive_bm));
         }
@@ -385,7 +429,7 @@ pub fn run_search(
     // Tier 2: Synonym expansion FTS5 BM25
     if !synonym_terms.is_empty() {
         if let Some(syn_q) = build_fts_or_query(&synonym_terms) {
-            for (doc_id, bm) in run_fts_candidates(&db, &syn_q, since_ts, opts, cand_cap)? {
+            for (doc_id, bm) in run_fts_candidates(&db, &syn_q, since_ts, opts)? {
                 let positive_bm = bm.max(0.0);
                 cand_map
                     .entry(doc_id)
@@ -397,142 +441,278 @@ pub fn run_search(
         }
     }
 
-    // Tier 1: Filtered multi-piece SQL substring fallback ONLY if filtered FTS candidates < limit + offset
-    let raw_low = opts.query.trim().to_lowercase();
-    if cand_map.len() < limit + offset {
-        let existing: HashSet<i64> = cand_map.keys().copied().collect();
-        let need = (limit + offset) - cand_map.len();
+    // A lower tier can only appear after every FTS hit. Avoid scanning
+    // text if this page can be filled by the primary and synonym tiers.
+    let raw_low = expanded.raw.to_lowercase();
+    if cand_map.len() < offset.saturating_add(limit) {
         for doc_id in
-            run_substring_fallback_candidates(&db, &raw_low, since_ts, opts, &existing, need)?
+            run_substring_fallback_candidates(&db, &raw_low, since_ts, opts, cand_map.is_empty())?
         {
-            cand_map.insert(doc_id, (1, 1.0));
+            cand_map.entry(doc_id).or_insert((1, 1.0));
         }
     }
 
     let doc_ids: Vec<i64> = cand_map.keys().copied().collect();
-    let sess_map = db.load_sessions_by_doc_ids(&doc_ids)?;
     let cwd_norm = opts
         .cwd
         .as_ref()
         .map(|c| c.trim().replace('\\', "/").trim_matches('/').to_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut scored: Vec<(u8, f64, SearchHit)> = Vec::with_capacity(cand_map.len());
-    for (doc_id, (tier, raw_bm25)) in cand_map {
-        let Some(s) = sess_map.get(&doc_id).cloned() else {
-            continue;
-        };
-
-        let title_low = s.title.to_lowercase();
-        let prompts_low = s.prompts.join("\n").to_lowercase();
-        let concl_low = s
-            .conclusions
-            .iter()
-            .map(|c| c.text.to_lowercase())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tags_low = s.tags.join(" ").to_lowercase();
-        let combined_low = format!("{title_low}\n{tags_low}\n{prompts_low}\n{concl_low}");
-
-        let mut matched_terms = Vec::new();
-        let mut primary_hits = 0usize;
-        for t in &primary_terms {
-            if combined_low.contains(t.as_str()) {
-                matched_terms.push(t.clone());
-                primary_hits += 1;
-            }
-        }
-        for t in &synonym_terms {
-            if combined_low.contains(t.as_str()) {
-                matched_terms.push(format!("~{t}"));
-            }
-        }
-
-        let mut bonus = 1.0;
-        if title_low.contains(&raw_low) {
-            bonus += 0.60;
-        } else if prompts_low.contains(&raw_low) || concl_low.contains(&raw_low) {
-            bonus += 0.25;
-        }
-        if !primary_terms.is_empty() && primary_hits == primary_terms.len() {
-            bonus += 0.35;
-        }
-
-        let cwd_boost = match &cwd_norm {
-            Some(target) => {
-                let s_cwd = s.cwd.replace('\\', "/").trim_matches('/').to_lowercase();
-                if s_cwd == *target {
-                    1.15
-                } else {
-                    1.0
-                }
-            }
-            None => 1.0,
-        };
-
-        let age_days = ((now_ts - s.end).max(0.0)) / 86400.0;
-        let recency_boost = 1.0 + 0.35 * (-age_days / 90.0).exp();
-
-        let unrounded_score = raw_bm25 * bonus * recency_boost * cwd_boost;
-        let (match_field, snippet) =
-            extract_best_snippet(&s, &raw_low, &primary_terms, &synonym_terms);
-
-        let hit = session_to_hit(
-            s,
-            tier,
-            unrounded_score,
-            raw_bm25,
-            (recency_boost * 100.0).round() / 100.0,
-            cwd_boost,
-            matched_terms,
-            match_field,
-            snippet,
-        );
-        scored.push((tier, unrounded_score, hit));
+    // Keep only scores in memory across the full set. Defer source reads,
+    // excerpt selection and output redaction until the page is known.
+    struct Ranked {
+        doc_id: i64,
+        canonical_id: String,
+        end: f64,
+        tier: u8,
+        score: f64,
+        bm25: f64,
+        recency: f64,
+        cwd: f64,
     }
+    let mut scored = Vec::with_capacity(cand_map.len());
+    for batch in doc_ids.chunks(256) {
+        for s in db.load_sessions_by_doc_ids(batch)?.into_values() {
+            let (tier, raw_bm25) = cand_map[&s.doc_id];
+            let title_low = s.title.to_lowercase();
+            let prompts_low = s.prompts.join("\n").to_lowercase();
+            let concl_low = s
+                .conclusions
+                .iter()
+                .map(|c| c.text.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tags_low = s.tags.join(" ").to_lowercase();
+            let mut bonus = 1.0;
+            if title_low.contains(&raw_low) {
+                bonus += 0.60;
+            } else if prompts_low.contains(&raw_low) || concl_low.contains(&raw_low) {
+                bonus += 0.25;
+            }
+            if !primary_terms.is_empty()
+                && primary_terms.iter().all(|t| {
+                    [&title_low, &prompts_low, &concl_low, &tags_low]
+                        .iter()
+                        .any(|field| field.contains(t.as_str()))
+                })
+            {
+                bonus += 0.35;
+            }
 
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| {
-                b.2.end
-                    .partial_cmp(&a.2.end)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.2.canonical_id.cmp(&b.2.canonical_id))
+            let cwd_boost = match &cwd_norm {
+                Some(target) => {
+                    let s_cwd = s.cwd.replace('\\', "/").trim_matches('/').to_lowercase();
+                    if s_cwd == *target {
+                        1.15
+                    } else {
+                        1.0
+                    }
+                }
+                None => 1.0,
+            };
+
+            let age_days = ((ref_ts - s.end).max(0.0)) / 86400.0;
+            let recency_boost = 1.0 + 0.35 * (-age_days / 90.0).exp();
+
+            scored.push(Ranked {
+                doc_id: s.doc_id,
+                canonical_id: s.canonical_id,
+                end: s.end,
+                tier,
+                score: raw_bm25 * bonus * recency_boost * cwd_boost,
+                bm25: raw_bm25,
+                recency: (recency_boost * 100.0).round() / 100.0,
+                cwd: cwd_boost,
+            });
+        }
+    }
+    scored.sort_unstable_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.end.total_cmp(&a.end))
+            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
     });
 
-    let results: Vec<SearchHit> = scored
+    let page = scored
         .into_iter()
         .skip(offset)
         .take(limit)
-        .map(|(_, _, h)| h)
-        .collect();
+        .collect::<Vec<_>>();
+    let ids = page.iter().map(|r| r.doc_id).collect::<Vec<_>>();
+    let mut sessions = db.load_sessions_by_doc_ids(&ids)?;
+    let terms = collect_search_terms(&raw_low, &primary_terms, &synonym_terms);
+    let mut results = Vec::with_capacity(page.len());
+    for rank in page {
+        let Some(s) = sessions.remove(&rank.doc_id) else {
+            continue;
+        };
+        let source = db.load_winning_source_record(&s.canonical_id)?;
+        let found = source
+            .as_ref()
+            .and_then(|rec| source_matches(rec, &terms, 1).into_iter().next());
+        let (field, snippet) = if let Some(m) = &found {
+            (m.role.to_string(), m.excerpt(240))
+        } else {
+            extract_best_snippet(&s, &terms)
+        };
+        // Include terms present only in the archived body. Build this list only
+        // for the returned page, keeping the candidate set small for common words.
+        let text = std::iter::once(&snippet)
+            .chain(std::iter::once(&s.title))
+            .chain(&s.prompts)
+            .chain(&s.tags)
+            .chain(s.conclusions.iter().map(|c| &c.text))
+            .map(|part| part.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let matched_terms = primary_terms
+            .iter()
+            .filter(|term| text.contains(term.as_str()))
+            .cloned()
+            .chain(
+                synonym_terms
+                    .iter()
+                    .filter(|term| text.contains(term.as_str()))
+                    .map(|term| format!("~{term}")),
+            )
+            .collect();
+        let mut hit = session_to_hit(
+            s,
+            rank.tier,
+            rank.score,
+            rank.bm25,
+            rank.recency,
+            rank.cwd,
+            matched_terms,
+            field,
+            snippet,
+        );
+        hit.match_location = found.map(|m| m.location());
+        results.push(hit);
+    }
+
     Ok((results, primary_terms, synonym_terms))
 }
 
-/// Center a ~220-char excerpt around the first matched term so late matches are always visible!
-fn centered_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
-    let total_chars = text.chars().count();
-    if total_chars <= max_chars {
-        return text.to_string();
+fn collect_search_terms(raw_low: &str, primary: &[String], synonyms: &[String]) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let trimmed = raw_low.trim();
+    if !trimmed.is_empty() {
+        terms.push(trimmed.to_string());
+        for piece in trimmed.split_whitespace().take(8) {
+            if !piece.is_empty() && !terms.iter().any(|t| t == piece) {
+                terms.push(piece.to_string());
+            }
+        }
     }
-    let low = text.to_lowercase();
-    let match_char_idx = low
-        .find(needle)
-        .map(|byte_idx| low[..byte_idx].chars().count());
-    let Some(pos) = match_char_idx else {
+    for x in primary.iter().chain(synonyms.iter()) {
+        let low = x.trim().to_lowercase();
+        if !low.is_empty() && !terms.iter().any(|t| t == &low) {
+            terms.push(low);
+        }
+    }
+    terms
+}
+
+struct SourceMatch<'a> {
+    role: &'static str,
+    index: usize,
+    start: usize,
+    length: usize,
+    text: &'a str,
+}
+
+impl SourceMatch<'_> {
+    fn location(&self) -> String {
+        format!("{} #{} @ char {}", self.role, self.index, self.start)
+    }
+
+    fn excerpt(&self, max_chars: usize) -> String {
+        excerpt_at(self.text, self.start, self.length, max_chars)
+    }
+}
+
+fn excerpt_at(text: &str, position: usize, length: usize, max_chars: usize) -> String {
+    let room = max_chars.saturating_sub(length);
+    let start = position.saturating_sub(room / 3);
+    let mut chars = text.chars().skip(start);
+    let body: String = chars.by_ref().take(max_chars).collect();
+    let prefix = if start == 0 { "" } else { "..." };
+    let suffix = if chars.next().is_some() { "..." } else { "" };
+    format!("{prefix}{body}{suffix}")
+}
+
+// Positions are Unicode character offsets in the archived message. Case
+// folding may expand a character, so a byte index in the folded string is
+// not necessarily a valid offset in the original.
+fn match_position(text: &str, folded: &str, byte: usize) -> usize {
+    if text.is_ascii() {
+        return byte;
+    }
+    let offset = folded[..byte].chars().count();
+    if text.chars().count() == folded.chars().count() {
+        return offset;
+    }
+    let mut consumed = 0;
+    text.chars()
+        .take_while(|c| {
+            consumed += c.to_lowercase().count();
+            consumed <= offset
+        })
+        .count()
+}
+
+fn source_matches<'a>(
+    rec: &'a SourceRecordRow,
+    terms: &[String],
+    limit: usize,
+) -> Vec<SourceMatch<'a>> {
+    let mut found = Vec::new();
+    for (role, messages) in [("prompt", &rec.prompts), ("assistant", &rec.asst)] {
+        for (index, text) in messages.iter().enumerate() {
+            let folded = text.to_lowercase();
+            let mut count = 0;
+            let mut best = None;
+            for (i, term) in terms.iter().enumerate() {
+                if let Some(byte) = folded.find(term) {
+                    count += 1;
+                    // Prefer the entire literal query over its identifiers and synonyms.
+                    let key = (i == 0, term.chars().count(), std::cmp::Reverse(byte));
+                    best = Some(best.map_or(key, |current| std::cmp::max(current, key)));
+                    if i == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some((exact, length, std::cmp::Reverse(byte))) = best {
+                let start = match_position(text, &folded, byte);
+                found.push((
+                    (exact, count, length),
+                    SourceMatch {
+                        role,
+                        index,
+                        start,
+                        length,
+                        text,
+                    },
+                ));
+            }
+        }
+    }
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
+fn centered_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
+    let folded = text.to_lowercase();
+    let Some(byte) = folded.find(needle) else {
         return clip_str(text, max_chars);
     };
-    if pos < max_chars / 2 {
-        return clip_str(text, max_chars);
-    }
-    let start = pos.saturating_sub(max_chars / 3);
-    let body: String = text.chars().skip(start).take(max_chars).collect();
-    let end = start + body.chars().count();
-    let prefix = if start > 0 { "..." } else { "" };
-    let suffix = if end < total_chars { "..." } else { "" };
-    format!("{prefix}{body}{suffix}")
+    let start = match_position(text, &folded, byte);
+    let length = needle.chars().count();
+    excerpt_at(text, start, length, max_chars)
 }
 
 fn find_matching_term<'a>(haystack_low: &str, terms: &[&'a str]) -> Option<&'a str> {
@@ -542,27 +722,8 @@ fn find_matching_term<'a>(haystack_low: &str, terms: &[&'a str]) -> Option<&'a s
         .find(|t| !t.is_empty() && haystack_low.contains(*t))
 }
 
-fn extract_best_snippet(
-    s: &StoredSession,
-    raw_low: &str,
-    primary: &[String],
-    synonyms: &[String],
-) -> (String, String) {
-    let mut all_terms: Vec<&str> = Vec::new();
-    if !raw_low.is_empty() {
-        all_terms.push(raw_low);
-        for piece in raw_low.split_whitespace().take(6) {
-            if !piece.is_empty() && !all_terms.contains(&piece) {
-                all_terms.push(piece);
-            }
-        }
-    }
-    for x in primary.iter().chain(synonyms.iter()) {
-        if !all_terms.contains(&x.as_str()) {
-            all_terms.push(x.as_str());
-        }
-    }
-
+fn extract_best_snippet(s: &StoredSession, terms: &[String]) -> (String, String) {
+    let all_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
     for c in &s.conclusions {
         let low = c.text.to_lowercase();
         if let Some(t) = find_matching_term(&low, &all_terms) {
@@ -600,7 +761,7 @@ fn extract_best_snippet(
     (
         "fts_body".to_string(),
         format!(
-            "（命中正文全文索引，可用 `engram show {} --mode full` 查看详情）",
+            "（命中索引，可用 `engram show {} --mode full --query <关键词>` 查看详情）",
             s.canonical_id
         ),
     )
@@ -638,6 +799,7 @@ fn session_to_hit(
         conclusions: s.conclusions.into_iter().take(4).collect(),
         match_field,
         snippet: Redactor::redact_inplace(&snippet),
+        match_location: None,
         raw_path: s.raw_md_path,
         matched_terms,
     }
@@ -647,6 +809,34 @@ pub fn show_session(
     kb_root: &Path,
     session_id: &str,
     mode: &str,
+    max_tokens: usize,
+) -> Result<Option<String>> {
+    show_session_with_query(kb_root, session_id, mode, None, max_tokens)
+}
+
+pub fn show_session_with_query(
+    kb_root: &Path,
+    session_id: &str,
+    mode: &str,
+    query: Option<&str>,
+    max_tokens: usize,
+) -> Result<Option<String>> {
+    show_session_configured(
+        &Config::default(),
+        kb_root,
+        session_id,
+        mode,
+        query,
+        max_tokens,
+    )
+}
+
+pub fn show_session_configured(
+    cfg: &Config,
+    kb_root: &Path,
+    session_id: &str,
+    mode: &str,
+    query: Option<&str>,
     max_tokens: usize,
 ) -> Result<Option<String>> {
     let _read_lock = KbReadLock::acquire(kb_root)?;
@@ -696,12 +886,46 @@ pub fn show_session(
             }
         }
         "full" => {
-            let raw_full = kb_root.join(&s.raw_md_path);
-            if raw_full.is_file() {
-                let text = fs::read_to_string(&raw_full)?;
-                out = text;
+            if let Some(rec) = db.load_winning_source_record(&s.canonical_id)? {
+                if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+                    let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
+                    let expanded = tokenizer.expand_query(q);
+                    let terms = collect_search_terms(
+                        &expanded.raw.to_lowercase(),
+                        &expanded.primary_terms,
+                        &expanded.synonym_terms,
+                    );
+                    let matches = source_matches(&rec, &terms, 8);
+                    let mut focus = String::new();
+                    if matches.is_empty() {
+                        focus.push_str("未在已归档正文中找到匹配段落。\n\n");
+                    } else {
+                        for m in matches {
+                            let excerpt = m.excerpt(
+                                max_tokens.saturating_sub(48).max(m.length).clamp(16, 600),
+                            );
+                            focus.push_str(&format!("**[{}]**\n{excerpt}\n\n", m.location()));
+                        }
+                    }
+                    // Put the located text before metadata so a long title or
+                    // workspace path cannot crowd it out of a small budget.
+                    out.insert_str(0, &focus);
+                }
+                out.push_str("## 已归档正文（按角色分组）\n\n");
+                for (i, p) in rec.prompts.iter().enumerate() {
+                    out.push_str(&format!("### prompt #{i}\n\n{p}\n\n"));
+                }
+                for (i, a) in rec.asst.iter().enumerate() {
+                    out.push_str(&format!("### assistant #{i}\n\n{a}\n\n"));
+                }
             } else {
-                append_summary_sections(&mut out, &s, true);
+                let raw_full = kb_root.join(&s.raw_md_path);
+                if raw_full.is_file() {
+                    let text = fs::read_to_string(&raw_full)?;
+                    out = text;
+                } else {
+                    append_summary_sections(&mut out, &s, true);
+                }
             }
         }
         _ => {
@@ -763,38 +987,51 @@ pub fn read_topic_page(
     let full_path = kb_root.join(&meta.file_path);
     let content = fs::read_to_string(&full_path)?;
 
-    let body = if force_full || meta.read_hint == "page" {
+    let filter_query = filter_query.filter(|q| !q.trim().is_empty());
+    let body = if force_full || (meta.read_hint == "page" && filter_query.is_none()) {
         content
-    } else if let Some(fq) = filter_query.filter(|q| !q.trim().is_empty()) {
+    } else if let Some(fq) = filter_query {
         let terms: Vec<String> = fq
             .split_whitespace()
             .map(|w| w.to_lowercase())
             .filter(|w| !w.is_empty())
             .collect();
-        let mut matched = Vec::new();
-        matched.push(format!(
-            "# {} (read_hint: `{}` — filtered for `{}`)\n",
-            meta.title, meta.read_hint, fq
-        ));
-        let mut hit_lines = Vec::new();
-        // First try matching lines containing ALL filter terms; fallback to ANY term if none hit
+        let mut matched = vec![format!(
+            "# {} (read_hint: `{}`)\n",
+            meta.title, meta.read_hint
+        )];
+        // Count only visible body lines. Metadata and section headings
+        // must not suppress the second (any-term) pass.
+        let body = content
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n").map(|(_, body)| body))
+            .unwrap_or(&content);
         for require_all in [true, false] {
-            if !hit_lines.is_empty() || (!require_all && terms.len() <= 1) {
+            let mut heading = None;
+            for line in body.lines() {
+                if line.starts_with('#') {
+                    heading = line.starts_with("## ").then_some(line);
+                    continue;
+                }
+                let low = line.to_lowercase();
+                let Some(term) = terms.iter().find(|t| low.contains(t.as_str())) else {
+                    continue;
+                };
+                if require_all && !terms.iter().all(|t| low.contains(t.as_str())) {
+                    continue;
+                }
+                if let Some(h) = heading.take() {
+                    matched.push(clip_str(h, 400));
+                }
+                matched.push(centered_excerpt(line, term, 400));
+            }
+            if matched.len() > 1 || terms.len() == 1 {
                 break;
             }
-            for line in content.lines() {
-                let low = line.to_lowercase();
-                let ok = if require_all {
-                    terms.iter().all(|t| low.contains(t.as_str()))
-                } else {
-                    terms.iter().any(|t| low.contains(t.as_str()))
-                };
-                if line.starts_with("## ") || ok {
-                    hit_lines.push(clip_str(line, 400));
-                }
-            }
         }
-        matched.extend(hit_lines);
+        if matched.len() == 1 {
+            matched.push("未找到匹配的正文。".to_string());
+        }
         matched.join("\n")
     } else {
         let mut preview = format!(
@@ -817,67 +1054,21 @@ pub fn read_topic_page(
     Ok(Some((meta, enforce_token_budget(&safe_body, max_tokens))))
 }
 
-/// Strictly enforces an estimated token budget INCLUDING the truncation notice overhead.
-/// Guarantees `est_tokens(&out) <= max_tokens` for ALL `max_tokens` (including 0 and tiny 1..10 budgets!).
+/// Keep the estimated cost of the text and any truncation notice within the budget.
 pub fn enforce_token_budget(text: &str, max_tokens: usize) -> String {
     if max_tokens == 0 {
         return String::new();
     }
-    if est_tokens(text) <= max_tokens {
+    let prefix = budget_prefix(text, max_tokens);
+    if prefix.len() == text.len() {
         return text.to_string();
     }
     let notice = format!("\n... [truncated to ~{max_tokens} token budget]\n");
-    let notice_toks = est_tokens(&notice);
-    if max_tokens <= notice_toks {
-        return String::new();
+    let cost = est_tokens(&notice);
+    if max_tokens <= cost * 2 {
+        return prefix.to_string();
     }
-    let budget = max_tokens - notice_toks;
-
-    let mut out = String::new();
-    for line in text.lines() {
-        let candidate = if out.is_empty() {
-            format!("{line}\n")
-        } else {
-            format!("{out}{line}\n")
-        };
-        if est_tokens(&candidate) > budget {
-            if out.is_empty() {
-                let chars: Vec<char> = line.chars().collect();
-                let mut lo = 0usize;
-                let mut hi = chars.len();
-                while lo < hi {
-                    let mid = (lo + hi).div_ceil(2);
-                    let probe: String = chars[..mid].iter().collect();
-                    if est_tokens(&probe) <= budget {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                let prefix: String = chars[..lo].iter().collect();
-                out.push_str(&prefix);
-                out.push('\n');
-            }
-            break;
-        }
-        out = candidate;
-    }
-    out.push_str(&notice);
-    while est_tokens(&out) > max_tokens && out.len() > notice.len() {
-        let prefix_len = out.len() - notice.len();
-        let prefix = &out[..prefix_len];
-        let count = prefix.chars().count();
-        let new_count = count.saturating_sub(8.min(count));
-        let trimmed: String = prefix.chars().take(new_count).collect();
-        out = format!("{trimmed}{notice}");
-        if new_count == 0 {
-            break;
-        }
-    }
-    if est_tokens(&out) > max_tokens {
-        return String::new();
-    }
-    out
+    format!("{}{notice}", budget_prefix(prefix, max_tokens - cost))
 }
 
 pub fn format_search_report(
@@ -937,13 +1128,16 @@ pub fn format_search_report(
         if !h.matched_terms.is_empty() {
             out.push_str(&format!("   matched: {}\n", h.matched_terms.join(", ")));
         }
+        if let Some(ref loc) = h.match_location {
+            out.push_str(&format!("   location: {loc}\n"));
+        }
         if !h.snippet.is_empty() {
             out.push_str(&format!("   [{}] > {}\n", h.match_field, h.snippet));
         }
         out.push('\n');
     }
     out.push_str(&format!(
-        "提示：使用 `engram show <id> --mode conclusions` 查看完整结论，或 `--mode full` 展开快照。（{}）\n",
+        "提示：使用 `engram show <id> --mode conclusions` 查看完整结论，或 `--mode full --query <关键词>` 定位已归档正文。（{}）\n",
         now_str()
     ));
     out

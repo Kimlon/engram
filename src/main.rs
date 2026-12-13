@@ -6,13 +6,14 @@ use engram::config::{abs_path, Config, SourceConfig};
 use engram::db::Database;
 use engram::mcp;
 use engram::recall::{
-    self, check_gate, enforce_token_budget, format_search_report, load_gate, read_topic_page,
-    show_session, GateCheck, SearchOptions,
+    self, enforce_token_budget, format_search_report, gate_for_read, load_gate, read_topic_page,
+    show_session_with_query, GateCheck, SearchOptions,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -110,7 +111,7 @@ enum Commands {
         /// Pagination offset
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// Estimated token budget for human-readable report (clamped 200..16000)
+        /// Estimated token budget for human-readable report (capped at 16000)
         #[arg(long, default_value_t = 4000)]
         max_tokens: usize,
         /// Disable built-in bilingual synonym expansion
@@ -122,13 +123,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Show a historical session with token budgeting and guaranteed redaction
+    /// Show a historical session with an estimated token budget and rule-based redaction
     Show {
         session_id: String,
         /// summary | conclusions | full
         #[arg(long, default_value = "summary")]
         mode: String,
-        /// Estimated token budget limit (default 1500, clamped 100..12000)
+        /// Optional keywords to locate and show matching turns first in full mode
+        #[arg(long)]
+        query: Option<String>,
+        /// Estimated token budget limit (default 1500, capped at 12000)
         #[arg(long, default_value_t = 1500)]
         max_tokens: usize,
         /// Explicitly lift CLI token cap (human inspection only)
@@ -151,7 +155,7 @@ enum Commands {
         filter: Option<String>,
         #[arg(long)]
         force_full: bool,
-        /// Estimated token budget limit (default 3000, clamped 200..12000)
+        /// Estimated token budget limit (default 3000, capped at 12000)
         #[arg(long, default_value_t = 3000)]
         max_tokens: usize,
         /// Explicitly lift CLI token cap (human inspection only)
@@ -189,7 +193,7 @@ enum Commands {
     Mcp,
     /// Run a self-contained synthetic benchmark measuring cold build, incremental refresh, and FTS5 recall latency
     Bench {
-        /// Number of synthetic multi-client sessions to generate
+        /// Number of synthetic sessions to generate
         #[arg(long, default_value_t = 250)]
         sessions: usize,
     },
@@ -585,24 +589,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if max_tokens == 0 {
                 bail!("--max-tokens must be >= 1");
             }
-            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
-                if json {
-                    writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "dormant",
-                        "reason": reason,
-                        "hits": []
-                    }))?)?;
-                } else {
-                    let _ = writeln!(io::stderr(), "[休眠] {reason}");
-                    let _ = writeln!(
-                        io::stderr(),
-                        "       语料攒够回本门槛后会自动启用；若用户明确要求强制查询可加 --force-gate。"
-                    );
-                }
-                return Ok(ExitCode::from(3));
-            }
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, Some("hits"))? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
             let clamped_limit = limit.clamp(1, 100);
-            let clamped_tokens = max_tokens.clamp(200, 16_000);
+            let clamped_tokens = max_tokens.min(16_000);
             let t0 = Instant::now();
             let (hits, primary, synonyms) = recall::run_search(
                 &cfg,
@@ -637,6 +629,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Show {
             session_id,
             mode,
+            query,
             max_tokens,
             unlimited,
             force_gate,
@@ -647,16 +640,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !unlimited && max_tokens == 0 {
                 bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
             }
-            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
-                let _ = writeln!(io::stderr(), "[休眠] {reason}");
-                return Ok(ExitCode::from(3));
-            }
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, None)? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
             let budget = if unlimited {
                 usize::MAX / 4
             } else {
-                max_tokens.clamp(100, 12_000)
+                max_tokens.min(12_000)
             };
-            match show_session(&kb_root, &session_id, &mode, budget)? {
+            match recall::show_session_configured(
+                &cfg,
+                &kb_root,
+                &session_id,
+                &mode,
+                query.as_deref(),
+                budget,
+            )? {
                 Some(body) => {
                     write_stdout(&body)?;
                     Ok(ExitCode::SUCCESS)
@@ -706,14 +706,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !unlimited && max_tokens == 0 {
                 bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
             }
-            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
-                let _ = writeln!(io::stderr(), "[休眠] {reason}");
-                return Ok(ExitCode::from(3));
-            }
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, None)? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
             let budget = if unlimited {
                 usize::MAX / 4
             } else {
-                max_tokens.clamp(200, 12_000)
+                max_tokens.min(12_000)
             };
             match read_topic_page(&kb_root, &topic, filter.as_deref(), force_full, budget)? {
                 Some((_, content)) => {
@@ -736,19 +736,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if limit == 0 {
                 bail!("--limit must be >= 1");
             }
-            if let GateCheck::Dormant(reason) = check_gate(&kb_root, force_gate) {
-                if json {
-                    writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "dormant",
-                        "reason": reason,
-                        "edges": []
-                    }))?)?;
-                } else {
-                    let _ = writeln!(io::stderr(), "[休眠] {reason}");
-                }
-                return Ok(ExitCode::from(3));
-            }
-            let _read_lock = KbReadLock::acquire(&kb_root)?;
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, Some("edges"))? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
             let db = Database::open_readonly(&kb_root)?;
             db.ensure_consistent_for_read(&kb_root)?;
             let edges = db.related_entities(&entity, limit.clamp(1, 100))?;
@@ -1017,6 +1008,8 @@ impl Drop for TempDirGuard {
 }
 
 fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
+    const MIDDLE_NEEDLE: &str = "ENGRAM_BENCH_MIDDLE_ANCHOR_V120";
+
     if n_sessions == 0 {
         bail!("--sessions must be >= 1");
     }
@@ -1028,41 +1021,49 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     fs::create_dir_all(&src_dir)?;
     fs::create_dir_all(&kb_dir)?;
 
+    // Each query has a known relevant workspace, independent of the search ranking.
     let topics = [
         (
             "rust",
             "sqlite",
             "fts5",
             "鉴权登录态优化与 SQLite FTS5 BM25 索引调优",
+            "登录态",
         ),
         (
             "docker",
             "nginx",
             "redis",
             "Docker Compose 部署 Nginx 反向代理与 Redis 缓存",
+            "docker redis",
         ),
         (
             "react",
             "typescript",
             "vite",
             "React TypeScript 前端构建 Vite 打包性能优化",
+            "react typescript",
         ),
         (
             "postgres",
             "oauth",
             "jwt",
             "PostgreSQL 连接池排查与 OAuth JWT 认证改造",
+            "postgres oauth",
         ),
         (
             "kubernetes",
             "grafana",
             "prometheus",
             "Kubernetes Pod OOM 排查与 Prometheus 告警配置",
+            "grafana prometheus",
         ),
     ];
 
+    let anchor = format!("定位标记 {MIDDLE_NEEDLE} 已写入校验段。");
+    let long_session = n_sessions / 2;
     for i in 0..n_sessions {
-        let (t1, t2, t3, title) = topics[i % topics.len()];
+        let (t1, t2, t3, title, _) = topics[i % topics.len()];
         let sid = format!("bench-sess-{i:04}");
         let ts = 1_760_000_000i64 + (i as i64) * 3600;
         let line1 = serde_json::json!({
@@ -1079,10 +1080,18 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
                 "content": format!("请帮我排查 {title}，特别是 {t1} 和 {t2} 的 UserAuthMiddleware 延迟问题，以及 {t3} 配置。")
             }
         });
-        let padding = format!(
+        let mut padding = format!(
             "详细排查过程：检查了 src/{t1}/handler.rs 与 /etc/{t2}/config.toml，测试版本 v2.4.{i}。\n"
         )
         .repeat(18);
+        if i == long_session {
+            // 13,000 chars on each side escape both 12k windows and fit the 32,768-char cap.
+            let flank = "中段上下文用于校验。".repeat(1300);
+            padding.push_str(&flank);
+            padding.push_str(&anchor);
+            padding.push_str(&flank);
+            padding.push('\n');
+        }
         let line3 = serde_json::json!({
             "type": "response_item",
             "timestamp": ts + 30,
@@ -1132,29 +1141,60 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         },
     )?;
 
-    let queries = [
-        "登录态",
-        "UserAuthMiddleware",
-        "docker redis",
-        "WAL 延迟",
-        "postgres oauth",
-    ];
-    let q0 = Instant::now();
-    let mut total_hits = 0usize;
-    for q in &queries {
-        let (hits, _, _) = recall::run_search(
+    let queries = &topics[..n_sessions.min(topics.len())];
+    let search = |query: &str, offset, limit| {
+        recall::run_search(
             &cfg,
             &kb_dir,
             &SearchOptions {
-                query: q.to_string(),
-                limit: 5,
+                query: query.to_string(),
+                offset,
+                limit,
                 force_gate: true,
                 ..SearchOptions::default()
             },
-        )?;
+        )
+        .map(|(hits, _, _)| hits)
+    };
+    let q0 = Instant::now();
+    let mut total_hits = 0usize;
+    let mut failures = Vec::new();
+    for &(topic, _, _, _, query) in queries {
+        let hits = search(query, 0, 5)?;
+        let expected_cwd = format!("/workspace/{topic}-service");
+        if !hits.iter().any(|hit| hit.cwd == expected_cwd) {
+            failures.push(format!("Top-5 未找到 {query} 的预期工作区 {expected_cwd}"));
+        }
         total_hits += hits.len();
     }
     let avg_q_us = q0.elapsed().as_micros() / (queries.len() as u128);
+    let top5_hits = queries.len() - failures.len();
+
+    // Check context absent from the query so an echoed heading cannot pass the test.
+    let target = format!("codex:bench-sess-{long_session:04}");
+    let long_hits = search(MIDDLE_NEEDLE, 0, 3)?;
+    let long_body_ok = long_hits.first().is_some_and(|h| {
+        h.tier == 3 // A substring fallback would not exercise the FTS index.
+            && h.canonical_id == target
+            && h.snippet.contains(&anchor)
+            && h.match_location.is_some()
+    });
+    let full_recovery_ok =
+        show_session_with_query(&kb_dir, &target, "full", Some(MIDDLE_NEEDLE), 800)?
+            .is_some_and(|txt| txt.contains(&anchor));
+    let p1 = search("UserAuthMiddleware", 0, 10)?;
+    let p2 = search("UserAuthMiddleware", 10, 10)?;
+    let combined = search("UserAuthMiddleware", 0, 20)?;
+    let p_ids: Vec<&str> = p1
+        .iter()
+        .chain(p2.iter())
+        .map(|h| h.canonical_id.as_str())
+        .collect();
+    let c_ids: Vec<&str> = combined.iter().map(|h| h.canonical_id.as_str()).collect();
+    let pagination_consistent = p1.len() == n_sessions.min(10)
+        && c_ids.len() == n_sessions.min(20)
+        && p_ids == c_ids
+        && p_ids.iter().collect::<std::collections::HashSet<_>>().len() == p_ids.len();
 
     let lint = builder::run_lint(&kb_dir)?;
 
@@ -1176,6 +1216,14 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         avg_q_us as f64 / 1000.0,
         queries.len(),
         total_hits
+    ))?;
+    writeln_stdout(&format!(
+        "检索质量评测：Top-5 命中率 {}/{} ｜ 长正文分块定位={} ｜ full原文恢复={} ｜ 分页一致={}",
+        top5_hits,
+        queries.len(),
+        long_body_ok,
+        full_recovery_ok,
+        pagination_consistent
     ))?;
     writeln_stdout(&format!(
         "多标签主题页：{} ｜ 实体图谱边：{} ｜ 拦截密钥：{} ｜ Lint 泄漏：{}（校验 {} 文件 + {} DB 行）",
@@ -1200,5 +1248,47 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     if lint.structural_errors > 0 || lint.io_errors > 0 {
         return Ok(ExitCode::from(6));
     }
+    if !long_body_ok {
+        let first = long_hits.first().map_or("未命中", |h| &h.canonical_id);
+        failures.push(format!("长正文分块定位，预期 {target}，首位为 {first}"));
+    }
+    if !full_recovery_ok {
+        failures.push("full 原文恢复".to_string());
+    }
+    if !pagination_consistent {
+        failures.push("分页一致性与去重".to_string());
+    }
+    if !failures.is_empty() {
+        bail!("检索质量评测未通过：{}", failures.join("、"));
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cli_gate_guard(
+    cfg: &Config,
+    kb_root: &Path,
+    force_gate: bool,
+    json: bool,
+    empty_list_key: Option<&str>,
+) -> Result<ControlFlow<ExitCode, KbReadLock>> {
+    let (check, lock) = gate_for_read(cfg, kb_root, force_gate, &mut 0)?;
+    let (status, reason, code) = match check {
+        GateCheck::Allowed => return Ok(ControlFlow::Continue(lock)),
+        GateCheck::Dormant(reason) => ("dormant", reason, 3),
+        GateCheck::Uninitialized(reason) => ("uninitialized", reason, 6),
+        GateCheck::Corrupt(reason) => ("corrupt", reason, 6),
+    };
+    if json {
+        let mut message = serde_json::json!({ "status": status, "reason": reason });
+        if let Some(key) = empty_list_key {
+            message[key] = serde_json::json!([]);
+        }
+        writeln_stdout(&serde_json::to_string_pretty(&message)?)?;
+    } else if status == "dormant" {
+        let _ = writeln!(io::stderr(), "[休眠] {reason}");
+        let _ = writeln!(io::stderr(), "如确需本次强制查询，可加 --force-gate。");
+    } else {
+        let _ = writeln!(io::stderr(), "[{status}] {reason}");
+    }
+    Ok(ControlFlow::Break(ExitCode::from(code)))
 }

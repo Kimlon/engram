@@ -8,7 +8,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
+
+// Both row types share one FTS corpus so BM25 uses the same document frequencies.
+// SQLite autoincrement IDs are positive: doc_id for a session, -chunk_id for an excerpt.
+const DELETE_CHUNK_TOKENS: &str =
+    "DELETE FROM sessions_fts WHERE rowid IN (SELECT -chunk_id FROM session_chunks WHERE doc_id = ?1)";
 
 pub type SessionTagUpdate = (i64, Vec<String>, Vec<String>, Vec<String>, bool);
 pub type DbLeakEntry = (String, Vec<String>);
@@ -333,6 +338,16 @@ impl Database {
                 tokenize = 'unicode61 remove_diacritics 2'
             );
 
+            CREATE TABLE IF NOT EXISTS session_chunks (
+                chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                msg_idx INTEGER NOT NULL,
+                char_start INTEGER NOT NULL,
+                char_end INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chunks_doc ON session_chunks(doc_id);
+
             CREATE TABLE IF NOT EXISTS entity_edges (
                 source TEXT NOT NULL,
                 target TEXT NOT NULL,
@@ -463,6 +478,7 @@ impl Database {
              DELETE FROM file_secret_cache;
              DELETE FROM source_records;
              DELETE FROM session_cluster_terms;
+             DELETE FROM session_chunks;
              DELETE FROM sessions_fts;
              DELETE FROM sessions;
              DELETE FROM entity_edges;
@@ -489,6 +505,31 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn load_winning_source_record(
+        &self,
+        canonical_id: &str,
+    ) -> Result<Option<SourceRecordRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
+             FROM source_records
+             WHERE canonical_id = ?1 AND source_path =
+                 (SELECT source_path FROM sessions WHERE canonical_id = ?1)",
+        )?;
+        Ok(stmt
+            .query_row(params![canonical_id], row_to_source_record)
+            .optional()?)
+    }
+
+    pub fn max_session_end_ts(&self) -> Result<f64> {
+        let ts: f64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(end_ts), 0.0) FROM sessions", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(ts)
     }
 
     pub fn load_all_canonical_ids_in_sources(&self) -> Result<Vec<String>> {
@@ -694,6 +735,8 @@ impl Database {
 
             let mut get_del =
                 tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
+            let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
+            let mut del_chunks = tx.prepare("DELETE FROM session_chunks WHERE doc_id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
             let mut del_sess = tx.prepare("DELETE FROM sessions WHERE doc_id = ?1")?;
             let mut del_terms =
@@ -706,12 +749,16 @@ impl Database {
                     })
                     .optional()?
                 {
+                    del_chunk_fts.execute(params![doc_id])?;
+                    del_chunks.execute(params![doc_id])?;
                     del_fts.execute(params![doc_id])?;
                     del_sess.execute(params![doc_id])?;
                     removed_raw_paths.push(raw_md);
                 }
             }
             drop(get_del);
+            drop(del_chunk_fts);
+            drop(del_chunks);
             drop(del_fts);
             drop(del_sess);
             drop(del_terms);
@@ -737,6 +784,8 @@ impl Database {
         {
             let mut get_row =
                 tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
+            let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
+            let mut del_chunks = tx.prepare("DELETE FROM session_chunks WHERE doc_id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
             let mut del_sess = tx.prepare("DELETE FROM sessions WHERE doc_id = ?1")?;
             let mut del_terms =
@@ -750,6 +799,8 @@ impl Database {
                     })
                     .optional()?
                 {
+                    del_chunk_fts.execute(params![doc_id])?;
+                    del_chunks.execute(params![doc_id])?;
                     del_fts.execute(params![doc_id])?;
                     del_sess.execute(params![doc_id])?;
                     removed_raw_paths.push(raw_md);
@@ -1451,6 +1502,36 @@ impl Database {
             }
         }
 
+        // Legacy live databases and migration backups predate the chunk index.
+        if table_has_column(&self.conn, "session_chunks", "chunk_id")? {
+            let mut cfstmt = self.conn.prepare(
+                "SELECT s.canonical_id, c.role, c.msg_idx, c.char_start, f.body_tok
+                 FROM session_chunks c
+                 JOIN sessions_fts f ON f.rowid = -c.chunk_id
+                 JOIN sessions s ON s.doc_id = c.doc_id",
+            )?;
+            let cfrows = cfstmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in cfrows {
+                let (cid, role, msg_idx, char_start, body_tok) = row?;
+                checked += 1;
+                let hits = scan_blob(&body_tok);
+                if !hits.is_empty() {
+                    leaks.push((
+                        format!("db:session_chunks/{cid}/{role}#{msg_idx}:{char_start}"),
+                        hits,
+                    ));
+                }
+            }
+        }
+
         // Audit legacy `file_secret_cache.secrets_json` (never emit plaintext secret values!).
         if table_has_column(&self.conn, "file_secret_cache", "secrets_json")? {
             let mut fsc_stmt = self
@@ -1524,6 +1605,14 @@ fn upsert_sessions_in_tx(
             rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
+    let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
+    let mut del_chunks = tx.prepare("DELETE FROM session_chunks WHERE doc_id = ?1")?;
+    let mut ins_chunk = tx.prepare(
+        "INSERT INTO session_chunks (doc_id, role, msg_idx, char_start, char_end)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut ins_chunk_fts =
+        tx.prepare("INSERT INTO sessions_fts (rowid, body_tok) VALUES (-?1, ?2)")?;
 
     for (s, raw_md_path, wiki_pages) in sessions {
         let prompts_sample = sample_prompts(&s.prompts, 16);
@@ -1572,8 +1661,17 @@ fn upsert_sessions_in_tx(
         let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
         let artifacts_text: Vec<&str> = s.artifacts.iter().map(|a| a.value.as_str()).collect();
         let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
-        let body_joined = head_and_tail(&s.asst.join("\n"), 12_000, 12_000);
-        let body_tok = safe_fts_tokens(tokenizer, &body_joined);
+        const WINDOW: usize = 12_000;
+        const OVERLAP: usize = 200;
+        let assistant = s.asst.join("\n");
+        let total = assistant.chars().count();
+        let body_tok = if total > 2 * WINDOW {
+            let head: String = assistant.chars().take(WINDOW).collect();
+            let tail: String = assistant.chars().skip(total - WINDOW).collect();
+            safe_fts_tokens(tokenizer, &format!("{head}\n...\n{tail}"))
+        } else {
+            safe_fts_tokens(tokenizer, &assistant)
+        };
 
         del_fts.execute(params![doc_id])?;
         ins_fts.execute(params![
@@ -1585,6 +1683,40 @@ fn upsert_sessions_in_tx(
             artifacts_tok,
             body_tok,
         ])?;
+
+        del_chunk_fts.execute(params![doc_id])?;
+        del_chunks.execute(params![doc_id])?;
+        // The weighted index already covers prompts and both assistant windows.
+        // Index only the missing middle, overlapping the seams for split identifiers.
+        if total <= 2 * WINDOW {
+            continue;
+        }
+        let mut base = 0usize;
+        for (msg_idx, text) in s.asst.iter().enumerate() {
+            let len = text.chars().count();
+            let from = (WINDOW - OVERLAP).saturating_sub(base);
+            let to = (total - WINDOW + OVERLAP).saturating_sub(base).min(len);
+            base += len + 1; // newline in the joined text
+            if from >= to {
+                continue;
+            }
+            let mid: String = text.chars().skip(from).take(to - from).collect();
+            for (start, end, slice) in chunk_text_slices(&mid, 4_000, OVERLAP) {
+                let (char_start, char_end) = (from + start, from + end);
+                let c_tok = safe_fts_tokens(tokenizer, slice);
+                if !c_tok.is_empty() {
+                    ins_chunk.execute(params![
+                        doc_id,
+                        "assistant",
+                        msg_idx as i64,
+                        char_start as i64,
+                        char_end as i64,
+                    ])?;
+                    let chunk_id = tx.last_insert_rowid();
+                    ins_chunk_fts.execute(params![chunk_id, c_tok])?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1724,16 +1856,6 @@ pub fn clip_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn head_and_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= head_chars + tail_chars {
-        return s.to_string();
-    }
-    let head: String = s.chars().take(head_chars).collect();
-    let tail: String = s.chars().skip(total - tail_chars).collect();
-    format!("{head}\n...\n{tail}")
-}
-
 fn safe_fts_tokens(tokenizer: &Tokenizer, raw: &str) -> String {
     let tok = tokenizer.tokenize_for_fts(raw);
     if tok.is_empty() {
@@ -1741,4 +1863,38 @@ fn safe_fts_tokens(tokenizer: &Tokenizer, raw: &str) -> String {
     } else {
         Redactor::redact_inplace(&tok)
     }
+}
+
+pub fn chunk_text_slices(
+    s: &str,
+    chunk_chars: usize,
+    overlap_chars: usize,
+) -> Vec<(usize, usize, &str)> {
+    if s.trim().is_empty() || chunk_chars == 0 {
+        return Vec::new();
+    }
+    let char_bytes: Vec<usize> = s
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(s.len()))
+        .collect();
+    let n_chars = char_bytes.len().saturating_sub(1);
+    if n_chars == 0 {
+        return Vec::new();
+    }
+    let step = chunk_chars.saturating_sub(overlap_chars).max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let end = start.saturating_add(chunk_chars).min(n_chars);
+        let slice = &s[char_bytes[start]..char_bytes[end]];
+        if !slice.trim().is_empty() {
+            out.push((start, end, slice));
+        }
+        if end >= n_chars {
+            break;
+        }
+        start += step;
+    }
+    out
 }

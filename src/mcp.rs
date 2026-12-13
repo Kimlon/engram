@@ -3,8 +3,8 @@ use crate::builder::{self, BuildOptions, KbReadLock};
 use crate::config::Config;
 use crate::db::Database;
 use crate::recall::{
-    self, check_gate, enforce_token_budget, format_search_report, load_gate, read_topic_page,
-    show_session, GateCheck, SearchOptions,
+    self, enforce_token_budget, format_search_report, gate_for_read, load_gate, read_topic_page,
+    show_session_configured, GateCheck, SearchOptions,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -499,13 +499,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_show",
-            "description": "Inspect a specific historical session with strict token budgeting (100..6000) and guaranteed secret redaction.",
+            "description": "Inspect a specific historical session with an estimated token budget (up to 6000) and rule-based redaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string", "description": "Full session ID, canonical ID, or unique prefix" },
                     "mode": { "type": "string", "enum": ["summary", "conclusions", "full"], "description": "Output verbosity (default 'summary')" },
-                    "max_tokens": { "type": "integer", "minimum": 100, "maximum": 6000, "description": "Strict token budget (default 1500, clamped 100..6000)" },
+                    "query": { "type": "string", "description": "Optional keywords to highlight and locate matching turns first when mode='full'" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 6000, "description": "Estimated token budget (default 1500, capped at 6000)" },
                     "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user" }
                 },
                 "required": ["session_id"],
@@ -514,14 +515,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_read_topic",
-            "description": "Read a multi-label wiki topic page while honoring its measured read_hint (page/either/grep) and strict token budget.",
+            "description": "Read a multi-label wiki topic page while honoring its measured read_hint (page/either/grep) and estimated token budget.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "topic": { "type": "string", "description": "Required non-empty topic name or slug" },
                     "filter_query": { "type": "string", "description": "Optional filter keywords for either/grep pages" },
                     "force_full": { "type": "boolean", "description": "Force full page read ONLY when explicitly requested by the user" },
-                    "max_tokens": { "type": "integer", "minimum": 200, "maximum": 5000, "description": "Strict token budget (default 3000, clamped 200..5000)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Estimated token budget (default 3000, capped at 5000)" },
                     "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user" }
                 },
                 "required": ["topic"],
@@ -652,6 +653,7 @@ fn dispatch_tool(
     match name {
         "engram_status" => {
             validate_allowed_keys(args, &[])?;
+            let _lock = KbReadLock::acquire(kb_root).map_err(|e| internal_err(e.to_string()))?;
             let gate = load_gate(kb_root);
             let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
             let src_summary: Vec<Value> = discovery
@@ -666,34 +668,48 @@ fn dispatch_tool(
                 })
                 .collect();
             let mut build_incomplete = kb_root.join("_system").join("build.intent").exists();
-            let stats = KbReadLock::acquire(kb_root)
-                .ok()
-                .and_then(|_l| Database::open_readonly(kb_root).ok())
-                .map(|db| {
-                    if db.ensure_consistent_for_read(kb_root).is_err() {
-                        build_incomplete = true;
-                    }
-                    let sessions = db.count_sessions().unwrap_or(0);
-                    let topics = db.load_topics(true).unwrap_or_default();
-                    let topic_pages = topics.iter().filter(|t| !t.is_archive).count();
-                    let archive_pages = topics.iter().filter(|t| t.is_archive).count();
-                    let graph_edges: usize = db
-                        .conn
-                        .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
-                        .unwrap_or(0);
-                    json!({
-                        "sessions": sessions,
-                        "topic_pages": topic_pages,
-                        "archive_pages": archive_pages,
-                        "graph_edges": graph_edges
-                    })
-                });
+            let stats = Database::open_readonly(kb_root).ok().map(|db| {
+                if db.ensure_consistent_for_read(kb_root).is_err() {
+                    build_incomplete = true;
+                }
+                let sessions = db.count_sessions().unwrap_or(0);
+                let topics = db.load_topics(true).unwrap_or_default();
+                let topic_pages = topics.iter().filter(|t| !t.is_archive).count();
+                let archive_pages = topics.iter().filter(|t| t.is_archive).count();
+                let graph_edges: usize = db
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
+                    .unwrap_or(0);
+                json!({
+                    "sessions": sessions,
+                    "topic_pages": topic_pages,
+                    "archive_pages": archive_pages,
+                    "graph_edges": graph_edges
+                })
+            });
+            let has_unindexed = builder::has_changes_in_sources(cfg, kb_root, &discovery.sources)
+                .map_err(|e| internal_err(e.to_string()))?;
             let mut payload = json!({
                 "kb_root": shorten_home(kb_root),
                 "gate": gate,
+                "has_unindexed_changes": has_unindexed,
                 "stats": stats,
                 "sources": src_summary
             });
+            if !build_incomplete
+                && has_unindexed
+                && gate.as_ref().is_some_and(|g| g.status == "dormant")
+            {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "wake_hint".to_string(),
+                        Value::String(
+                            "Detected unindexed source changes while dormant; recall tools or engram_refresh will re-evaluate the gate automatically."
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
             if build_incomplete {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("build_incomplete".to_string(), Value::Bool(true));
@@ -728,7 +744,7 @@ fn dispatch_tool(
             validate_allowed_keys(args, &["force"])?;
             if *refresh_count >= 1 {
                 return Ok(text_err(
-                    "refresh rate-limited: at most 1 engram_refresh call per JSON-RPC batch"
+                    "refresh rate-limited: at most 1 refresh per JSON-RPC batch, including automatic refresh"
                         .to_string(),
                 ));
             }
@@ -785,15 +801,27 @@ fn dispatch_tool(
             let cwd = opt_str(args, "cwd")?;
             let tag = opt_str(args, "tag")?;
             let limit = opt_u64_positive(args, "limit", 6)?.clamp(1, 20) as usize;
-            let offset = opt_u64_nonneg(args, "offset", 0)?.min(500) as usize;
+            let offset = opt_u64_nonneg(args, "offset", 0)?;
+            if offset > 500 {
+                return Err(RpcError::new(
+                    JSONRPC_INVALID_PARAMS,
+                    "offset must be <= 500",
+                ));
+            }
+            let offset = offset as usize;
             let use_synonyms = opt_bool(args, "use_synonyms", true)?;
             let force_gate = opt_bool(args, "force_gate", false)?;
 
-            if let GateCheck::Dormant(reason) = check_gate(kb_root, force_gate) {
-                return Ok(text_ok(format!(
-                    "[dormant] 语料未过回本门槛，跳过检索以省 token：{reason}"
-                )));
-            }
+            let _gate = match mcp_gate_guard(
+                cfg,
+                kb_root,
+                force_gate,
+                refresh_count,
+                "语料未过回本门槛，跳过检索以省 token",
+            ) {
+                Ok(lock) => lock,
+                Err(blocked) => return Ok(blocked),
+            };
             let opts = SearchOptions {
                 query,
                 since,
@@ -819,7 +847,10 @@ fn dispatch_tool(
             }
         }
         "engram_show" => {
-            validate_allowed_keys(args, &["session_id", "mode", "max_tokens", "force_gate"])?;
+            validate_allowed_keys(
+                args,
+                &["session_id", "mode", "query", "max_tokens", "force_gate"],
+            )?;
             let sid = req_nonempty_str(args, "session_id")?;
             let mode = opt_str(args, "mode")?.unwrap_or_else(|| "summary".to_string());
             if !matches!(mode.as_str(), "summary" | "conclusions" | "full") {
@@ -828,12 +859,16 @@ fn dispatch_tool(
                     "mode must be one of: summary, conclusions, full",
                 ));
             }
-            let max_tokens = opt_u64_positive(args, "max_tokens", 1500)?.clamp(100, 6000) as usize;
+            let query = opt_str(args, "query")?;
+            let max_tokens = opt_u64_positive(args, "max_tokens", 1500)?.min(6000) as usize;
             let force_gate = opt_bool(args, "force_gate", false)?;
-            if let GateCheck::Dormant(reason) = check_gate(kb_root, force_gate) {
-                return Ok(text_ok(format!("[dormant] 暂不展开会话：{reason}")));
-            }
-            match show_session(kb_root, sid, &mode, max_tokens) {
+            let _gate =
+                match mcp_gate_guard(cfg, kb_root, force_gate, refresh_count, "暂不展开会话")
+                {
+                    Ok(lock) => lock,
+                    Err(blocked) => return Ok(blocked),
+                };
+            match show_session_configured(cfg, kb_root, sid, &mode, query.as_deref(), max_tokens) {
                 Ok(Some(body)) => Ok(text_ok(body)),
                 Ok(None) => Ok(text_err(format!(
                     "session not found: {}",
@@ -856,11 +891,14 @@ fn dispatch_tool(
             let topic = req_nonempty_str(args, "topic")?;
             let filter_q = opt_str(args, "filter_query")?;
             let force_full = opt_bool(args, "force_full", false)?;
-            let max_tokens = opt_u64_positive(args, "max_tokens", 3000)?.clamp(200, 5000) as usize;
+            let max_tokens = opt_u64_positive(args, "max_tokens", 3000)?.min(5000) as usize;
             let force_gate = opt_bool(args, "force_gate", false)?;
-            if let GateCheck::Dormant(reason) = check_gate(kb_root, force_gate) {
-                return Ok(text_ok(format!("[dormant] 暂不读主题页：{reason}")));
-            }
+            let _gate =
+                match mcp_gate_guard(cfg, kb_root, force_gate, refresh_count, "暂不读主题页")
+                {
+                    Ok(lock) => lock,
+                    Err(blocked) => return Ok(blocked),
+                };
             match read_topic_page(kb_root, topic, filter_q.as_deref(), force_full, max_tokens) {
                 Ok(Some((_meta, content))) => Ok(text_ok(content)),
                 Ok(None) => Ok(text_err(format!(
@@ -875,15 +913,16 @@ fn dispatch_tool(
             let entity = req_nonempty_str(args, "entity")?;
             let limit = opt_u64_positive(args, "limit", 10)?.clamp(1, 50) as usize;
             let force_gate = opt_bool(args, "force_gate", false)?;
-            if let GateCheck::Dormant(reason) = check_gate(kb_root, force_gate) {
-                return Ok(text_ok(format!("[dormant] 暂不查实体关联：{reason}")));
-            }
-            let res = KbReadLock::acquire(kb_root)
-                .and_then(|_l| Database::open_readonly(kb_root))
-                .and_then(|db| {
-                    db.ensure_consistent_for_read(kb_root)?;
-                    db.related_entities(entity, limit)
-                });
+            let _gate =
+                match mcp_gate_guard(cfg, kb_root, force_gate, refresh_count, "暂不查实体关联")
+                {
+                    Ok(lock) => lock,
+                    Err(blocked) => return Ok(blocked),
+                };
+            let res = Database::open_readonly(kb_root).and_then(|db| {
+                db.ensure_consistent_for_read(kb_root)?;
+                db.related_entities(entity, limit)
+            });
             match res {
                 Ok(mut edges) => {
                     for e in &mut edges {
@@ -903,5 +942,22 @@ fn dispatch_tool(
             JSONRPC_INVALID_PARAMS,
             format!("unknown tool: {}", clip_echo(other, 120)),
         )),
+    }
+}
+
+fn mcp_gate_guard(
+    cfg: &Config,
+    kb_root: &Path,
+    force_gate: bool,
+    refresh_count: &mut usize,
+    action: &str,
+) -> Result<KbReadLock, Value> {
+    let (check, lock) = gate_for_read(cfg, kb_root, force_gate, refresh_count)
+        .map_err(|e| text_err(format!("gate check or refresh failed: {e}")))?;
+    match check {
+        GateCheck::Allowed => Ok(lock),
+        GateCheck::Dormant(reason) => Err(text_ok(format!("[dormant] {action}：{reason}"))),
+        GateCheck::Uninitialized(reason) => Err(text_err(format!("[uninitialized] {reason}"))),
+        GateCheck::Corrupt(reason) => Err(text_err(format!("[corrupt_gate] {reason}"))),
     }
 }

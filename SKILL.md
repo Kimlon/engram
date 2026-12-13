@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 1.1.0
+version: 1.2.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
@@ -17,38 +17,36 @@ when_to_use: 当用户重提旧项目、历史对话、要求「沿用上次/查
 本地历史对话 → SQLite FTS5 + 多标签 Markdown 档案。**纯 Rust 单文件，0 LLM、0 GPU、0 Python 依赖。**
 详情见 `references/`，按需再读。
 
-## 1. 门禁优先（不划算不干活）
+## 1. 先判断门禁
 
-先查状态：`engram_status`（MCP）或读 `<kb_root>/_system/gate.json`（默认 `~/engram-kb/_system/gate.json`）。
+优先调用 `engram_status`。关注 `gate.status`、`has_unindexed_changes` 和 `build_incomplete`。状态查询本身不刷新。仅用 CLI 时可查 `engram stats` 或读 `<kb_root>/_system/gate.json`。
 
-| `status` | 动作 |
+| 状态 | 动作 |
 |---|---|
-| `active` | 进入下方三级召回 |
-| `dormant` | **停止**：不检索、不读页、不打扰；仅当用户明确要求「以前有没有…」时回复休眠原因，或由用户决定是否强制检索 |
-| 不存在 | 执行一次 `engram_refresh` / `engram build --quiet` 后再查 |
+| 构建未完成、门禁缺失或损坏 | 先执行一次 `engram_refresh` 或 `engram build --quiet`，再查状态。修复失败则停止并说明原因 |
+| `active` | 有待索引变化时先增量刷新，再按下方步骤检索 |
+| `dormant` 且有待索引变化 | 直接执行一次检索，让工具自动刷新并重新判断门禁。不要再额外刷新 |
+| `dormant` 且没有变化，或刷新后仍休眠 | 停止检索和展开。用户明确要求回溯时，说明休眠原因 |
 
-`engram search` / `show` / `read-topic` / `related` 在 `dormant` 时硬拦截（退出码 3；未找到退出码 4；`lint` 泄露退出码 5、结构/IO 错误退出码 6），不要自行绕过。
+仅用 CLI 时，`gate.json` 无法显示未索引变化。休眠时可执行一次普通 `engram search` 让工具判断是否需要刷新。若返回退出码 3，停止读取。仅当用户明确要求强制检索时，才使用 `force_gate=true` 或 `--force-gate`。门禁损坏时不能用该参数代替修复。
 
 ## 2. 三条红线
 
-1. **静默刷新**：每会话最多增量刷新一次（250 会话零变更实测 ~10 ms），不向用户播报整理过程。
-2. **历史结论当“待核实线索”**：抽取的结论与历史命令带日期和会话 ID，仅作参考引用；涉及执行命令、改配置或改代码前，必须先核对当前仓库与环境状态，不把历史摘要当绝对事实。
-3. **不重复读页**：同一实体/会话在当前上下文已读过就不再重读，除非用户要求「再查一下」。
+1. 每会话最多增量刷新一次，自动刷新也计入。不向用户播报整理过程。
+2. 历史结论和命令仅作待核实线索。引用时附日期和会话 ID。执行命令、改配置或改代码前，先核对当前仓库和环境。
+3. 已在当前上下文读过的内容不重复读取，除非用户要求再查。
 
 ## 3. 三级召回（MCP 优先，CLI 等价）
 
-| 级别 | MCP 工具 / CLI 命令 | 参考成本（250 会话实测） | 使用条件 |
-|---|---|---|---|
-| 刷新 | `engram_refresh` / `engram build --quiet` | 0 token / ~10 ms（零变更） | 每会话最多一次 |
-| 一级检索 | `engram_search` / `engram search "<词>" --limit 5` | ~2 ms / 极低 | 出现实体、项目名或回溯意图（自带双语同义词与驼峰分词） |
-| 二级展开 | `engram_show(mode="conclusions", max_tokens=1200)` 或 `engram_read_topic` | 受控预算 | 仅在一级命中后按需展开；严格遵守 `read_hint` |
-| 关联扩展 | `engram_related` / `engram related "<实体>"` | ~2 ms | 需要追查相关技术栈或跨主题决策时 |
+1. 用 `engram_search(query="关键词", limit=5)` 或 `engram search "关键词" --limit 5 --json` 检索。记录命中片段和会话 ID。CLI JSON 有 `match_location` 时，可核对消息角色、角色内编号和字符偏移。翻页时只改 `offset`，不要在两页之间刷新。
+2. 优先用 `engram_show(session_id="会话ID", mode="conclusions", max_tokens=1200)` 或 `engram_read_topic` 查看结论。需要核对上下文时，用 `engram_show(session_id="会话ID", mode="full", query="关键词", max_tokens=1200)` 或 `engram show "会话ID" --mode full --query "关键词" --max-tokens 1200` 优先展开命中段落。预算按字符估算，`full` 只覆盖已归档的脱敏内容。
+3. 需要追查相关技术栈或跨主题决策时，再用 `engram_related` 或 `engram related "实体"`。
 
 ## 4. `read_hint` 规则
 
-- `page`：覆盖原文 ≥1.5× 且页小，允许整页读
-- `either`：优先带 `filter_query` 只读命中段
-- `grep`：**禁止整页读**，只用 `engram_search` 或 `engram_show(mode="conclusions")`
+- `page` 允许按预算读取整页。
+- `either` 优先带 `filter_query` 只读命中段。
+- `grep` 禁止整页读。使用关键词过滤、检索或会话结论。
 
 ## 5. 禁止
 
@@ -61,4 +59,4 @@ when_to_use: 当用户重提旧项目、历史对话、要求「沿用上次/查
 ## 参考（按需读）
 
 - `references/clients.md`：15+ 客户端路径、全平台发现与自定义来源
-- `references/commands.md`：完整 CLI 子命令、MCP 工具参数与 `config.json` 说明
+- `references/commands.md` — CLI 与 MCP 参数、预算、退出码和 `config.json` 说明

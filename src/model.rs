@@ -138,6 +138,8 @@ pub struct SearchHit {
     pub conclusions: Vec<Conclusion>,
     pub match_field: String,
     pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_location: Option<String>,
     pub raw_path: String,
     pub matched_terms: Vec<String>,
 }
