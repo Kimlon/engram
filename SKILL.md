@@ -1,14 +1,14 @@
 ---
 name: engram
 slug: engram
-version: 1.2.0
+version: 1.3.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
 display_name_en: Engram
-description: 零模型纯 CPU 的 Rust 本地对话档案与 SQLite FTS5 BM25 检索技能（CLI + MCP）。建库 0 token，增量刷新跳过未变文件，支持 WorkBuddy、CodeBuddy、Antigravity、Claude Code、Codex、Gemini、Cursor/VS Code Copilot、Cline 等 15+ 客户端；带回本门禁、多标签主题、实体图谱与统一脱敏。当用户重提旧项目、要求「沿用上次/查一下以前」、或回溯既有决策与踩坑记录时使用。
-description_zh: 零模型纯 CPU 的 Rust 本地对话档案与 SQLite FTS5 BM25 检索技能（CLI + MCP），支持 WorkBuddy / CodeBuddy / Antigravity / Claude Code / Codex / Cursor 等 15+ 客户端。
-description_en: Zero-LLM Rust local conversation memory archive and SQLite FTS5 BM25 recall engine (CLI + MCP). Zero tokens to build, incremental refresh, 15+ AI clients including WorkBuddy, CodeBuddy, Antigravity, Claude Code, Codex, Gemini, Copilot, and Cline. Use when revisiting prior work, decisions, or pitfalls.
+description: 零模型纯 CPU 的 Rust 本地对话档案与 SQLite FTS5 BM25 检索技能（CLI + MCP）。建库 0 token，增量刷新跳过未变文件，支持 DeepSeek Harness、WorkBuddy、CodeBuddy、Antigravity、Claude Code、Codex、Gemini、Cursor/VS Code Copilot、Cline 等 15+ 客户端；带回本门禁、多标签主题、实体图谱与统一脱敏。当用户重提旧项目、要求「沿用上次/查一下以前」、或回溯既有决策与踩坑记录时使用。
+description_zh: 零模型纯 CPU 的 Rust 本地对话档案与 SQLite FTS5 BM25 检索技能（CLI + MCP），支持 DeepSeek Harness / WorkBuddy / CodeBuddy / Antigravity / Claude Code / Codex / Cursor 等 15+ 客户端。
+description_en: Zero-LLM Rust local conversation memory archive and SQLite FTS5 BM25 recall engine (CLI + MCP). Zero tokens to build, incremental refresh, 15+ AI clients including DeepSeek Harness, WorkBuddy, CodeBuddy, Antigravity, Claude Code, Codex, Gemini, Copilot, and Cline. Use when revisiting prior work, decisions, or pitfalls.
 when_to_use: 当用户重提旧项目、历史对话、要求「沿用上次/查一下以前/上次怎么解决的」，或需要回溯既往技术决策、踩坑记录与历史命令时触发。
 ---
 
@@ -38,7 +38,7 @@ when_to_use: 当用户重提旧项目、历史对话、要求「沿用上次/查
 
 ## 3. 三级召回（MCP 优先，CLI 等价）
 
-1. 用 `engram_search(query="关键词", limit=5)` 或 `engram search "关键词" --limit 5 --json` 检索。记录命中片段和会话 ID。CLI JSON 有 `match_location` 时，可核对消息角色、角色内编号和字符偏移。翻页时只改 `offset`，不要在两页之间刷新。
+1. 用 `engram_search(query="关键词", limit=5)` 或 `engram search "关键词" --limit 5 --json` 检索。用户指定只查 DeepSeek Harness 时，加上 `agent="dsh"` 或 `--agent dsh`。记录命中片段和会话 ID。CLI JSON 有 `match_location` 时，可核对消息角色、角色内编号和字符偏移。翻页时只改 `offset`，不要在两页之间刷新。
 2. 优先用 `engram_show(session_id="会话ID", mode="conclusions", max_tokens=1200)` 或 `engram_read_topic` 查看结论。需要核对上下文时，用 `engram_show(session_id="会话ID", mode="full", query="关键词", max_tokens=1200)` 或 `engram show "会话ID" --mode full --query "关键词" --max-tokens 1200` 优先展开命中段落。预算按字符估算，`full` 只覆盖已归档的脱敏内容。
 3. 需要追查相关技术栈或跨主题决策时，再用 `engram_related` 或 `engram related "实体"`。
 

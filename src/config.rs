@@ -333,6 +333,14 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+pub fn dsh_home(home: &Path) -> PathBuf {
+    env::var("DSH_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| abs_path(&expand_tilde(&s)))
+        .unwrap_or_else(|| home.join(".dsh"))
+}
+
 pub fn abs_path(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()

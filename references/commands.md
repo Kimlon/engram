@@ -2,12 +2,13 @@
 
 ## CLI 命令
 
-全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认来源可用，沿用原配置运行 `engram build` 和 `engram lint`。1.1 起，客户端解析规则、索引规则和数据库结构分别管理版本。升级到 1.2 时会按需迁移数据库并建立长正文索引。
+全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认来源可用，沿用原配置运行 `engram build` 和 `engram lint`。1.1 起，客户端解析规则、索引规则和数据库结构分别管理版本。1.2 起按需迁移数据库并建立长正文索引。1.3 起默认发现 [DeepSeek Harness 会话](./clients.md)。
 
 ```bash
 engram probe --json                          # 查看来源、会话数和超限跳过的文件
 engram init                                  # 初始化配置、首次建库并打印 MCP 接入片段
-engram install workbuddy --dry-run           # 预览安装，也可选 codebuddy 或 all
+engram install workbuddy --dry-run           # 预览安装，也可选 codebuddy
+engram install dsh --dry-run                 # 预览 DeepSeek Harness 的 Skill 和 MCP 安装
 engram build --json                          # 增量更新并查看统计与警告
 engram stats --json                          # 统计与门禁详情
 engram report                                # 可读的审核报告
@@ -16,6 +17,7 @@ engram mcp                                   # 启动 stdio MCP 服务
 engram bench --sessions 250                  # 合成数据性能与检索质量评测
 ```
 
+- `install dsh` 也可写作 `install deepseek-harness`。去掉 `--dry-run` 执行安装。`install all` 只包含 WorkBuddy 和 CodeBuddy。
 - `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
 - `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
 - `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
@@ -26,6 +28,7 @@ engram bench --sessions 250                  # 合成数据性能与检索质量
 engram search "登录态" --since 90d --limit 5 --offset 0 --json
 engram search "登录态" --since 90d --limit 5 --offset 5 --json
 engram search "WAL" --agent codex --cwd my-project --tag rust
+engram search "SQLite" --agent dsh --json
 engram show 'codex:example' --mode conclusions
 engram show 'codex:example' --mode full --query "登录态" --max-tokens 1200
 engram topics --archives --json
@@ -49,7 +52,7 @@ engram related sqlite --limit 10 --json
 | `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens` 和 `force_full` |
 | `engram_related` | 必填 `entity`。可传 `limit`（1–50）控制关联数 |
 
-示例调用为 `engram_show(session_id="codex:example", mode="full", query="登录态", max_tokens=1200)`。
+用 `engram_search(query="SQLite", agent="dsh")` 检索 DeepSeek Harness 会话，再把命中的会话 ID 传给 `engram_show(session_id="dsh:example", mode="full", query="SQLite", max_tokens=1200)`。
 
 ### 预算与门禁
 

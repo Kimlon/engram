@@ -60,7 +60,7 @@ Engram 在本机清洗、脱敏并索引历史对话，默认把知识库存放�
 - 先看命中片段，再用 `--mode conclusions` 查看提炼的结论，必要时用 `--mode full --query` 展开相关段落。文本预算按字符估算，实际 Token 数随模型分词器而异。
 
 ### 5. 跨 15+ 客户端统一归档 + 降噪去重
-- 自动发现 Antigravity、WorkBuddy / CodeBuddy、Codex、Claude Code、Gemini CLI、Qwen / iFlow、Copilot、Cline / Roo Code、Continue、OpenCode 等客户端的本地记录。aider 和网页版官方导出可在 `sources` 中指定。
+- 自动发现 Antigravity、WorkBuddy / CodeBuddy、DeepSeek Harness、Codex、Claude Code、Gemini CLI、Qwen / iFlow、Copilot、Cline / Roo Code、Continue、OpenCode 等客户端的本地记录。aider 和网页版官方导出可在 `sources` 中指定。
 - **原生深度适配与降噪**：
   - 自动关联 `~/.workbuddy/workbuddy.db` 与 `~/.codex/sqlite/codex.db` 补全真实会话标题与 `cwd`；
   - 清理 Antigravity 系统标签，跳过标有 `isSidechain` 的 Claude Code 消息。对 Codex，按已识别的子代理线程 ID 在 JSONL 和 SQLite 来源间统一排除。
@@ -148,6 +148,7 @@ install -m 755 target/release/engram ~/.local/bin/engram
 
 - **1.1.0** 分别跟踪数据库结构、客户端解析规则、索引与脱敏规则的版本。单个客户端的解析规则变化时，构建会重新读取相关文件。主题词统计可复用，未变化的主题页无需重写。
 - **1.2.0** 为长对话增加分块索引。检索后可按关键词展开命中位置，分页使用稳定排序。休眠状态下有待索引变化时，下一次检索会尝试自动刷新。
+- **1.3.0** 新增 DeepSeek Harness（`dsh`）。默认配置下，下一次构建会自动纳入本地 DSH 会话。若设置了 `sources_only: true`，请按[客户端路径说明](./references/clients.md)手动添加来源。
 
 先接回存放历史对话的磁盘，确认原始来源仍可用。替换二进制文件后，沿用原配置和知识库路径执行以下命令。
 
@@ -196,7 +197,7 @@ Engram 内置了 WorkBuddy / CodeBuddy 一键安装器（自动安装嵌入的 S
 # 先预览计划（零写入）
 engram install workbuddy --dry-run
 
-# 正式安装（可选 target：workbuddy | codebuddy | all）
+# 安装到 WorkBuddy
 engram install workbuddy
 # 或同时接入 WorkBuddy + CodeBuddy CLI：
 engram install all
@@ -206,7 +207,24 @@ engram install all
 
 ---
 
-### 2. Antigravity（反重力）
+### 2. DeepSeek Harness（Desktop / Web）
+
+只想从其他客户端检索 DSH 历史时，运行 `engram build` 即可。要在 DSH 里查询其他客户端的记录，先预览安装路径，再安装 Skill 和 MCP 服务。
+
+```bash
+engram install dsh --dry-run
+engram install dsh
+```
+
+安装器将 Skill 写入 `$DSH_HOME/skills/engram/`，在全局 `$DSH_HOME/cordis.patch.yml` 中单独注册 `engram` 服务。`DSH_HOME` 默认为 `~/.dsh`。修改已有补丁前会先备份。
+
+若已手动注册同名服务，可用 `engram install dsh --no-mcp --no-build` 更新 Skill 并跳过建库。为兼容旧脚本，`install all` 仍只安装到 WorkBuddy 和 CodeBuddy。
+
+重启 DSH 后，在新会话中让它调用 `mcp__engram__engram_status` 查看知识库状态。按 [DSH 0.3.0-rc.2 的服务配置方式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/mcp/mcp-manager/README.zh.md)，独立注册的服务不会出现在 Settings 的可编辑列表中。
+
+---
+
+### 3. Antigravity（反重力）
 
 - **数据读取**：自动发现 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`，无需额外配置。
 - **接入调用（两步）**：
@@ -235,7 +253,7 @@ engram install all
 
 ---
 
-### 3. ChatGPT Desktop / OpenAI Codex（CLI & App）
+### 4. ChatGPT Desktop / OpenAI Codex（CLI & App）
 
 - **数据读取**：自动发现 `~/.codex/sessions/**/rollout-*.jsonl` 与 `~/.codex/thread_history_*.sqlite`（自动跳过后台 `subagent` 转录）。
 - **接入调用**：
@@ -263,7 +281,7 @@ engram install all
 
 ---
 
-### 4. Claude Code / Cursor / Windsurf 等标准 Stdio MCP 客户端
+### 5. Claude Code / Cursor / Windsurf 等标准 Stdio MCP 客户端
 
 在对应客户端的 MCP 配置文件（如 `~/.claude.json`、`~/.cursor/mcp.json`）中加入 `engram init` 打印的 JSON 片段：
 
@@ -284,7 +302,7 @@ engram install all
 
 ---
 
-### 5. ChatGPT 网页版 / Claude Web 官方导出归档
+### 6. ChatGPT 网页版 / Claude Web 官方导出归档
 
 网页版对话不落盘本地，但你可以随时把官方导出包纳入统一检索：
 
@@ -320,6 +338,7 @@ engram install all
 # 关键词检索（支持时间窗口、客户端、工作目录、主题标签过滤）
 engram search "登录态" --since 90d --limit 6
 engram search "WAL" --agent codex --cwd my-project
+engram search "SQLite" --agent dsh --json
 engram search "内存泄漏" --tag rust
 
 # 相同查询分两页检索，每页 5 条

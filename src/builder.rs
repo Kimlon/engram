@@ -489,7 +489,7 @@ fn collect_global_redactor_incremental(
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ext == "sqlite" || ext == "db" {
+                if agent == "dsh" || matches!(ext.as_str(), "sqlite" | "db" | "zstd") {
                     match adapters::iter_sessions_checked(path, Some(agent.as_str())) {
                         Ok(batch) => {
                             for raw in batch {
@@ -504,7 +504,7 @@ fn collect_global_redactor_incremental(
                             }
                         }
                         Err(err) => errs.push(format!(
-                            "secret-scan sqlite failed ({}): {err}",
+                            "secret-scan {ext} failed ({}): {err}",
                             path.display()
                         )),
                     }
@@ -898,8 +898,23 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     } else {
         &file_cache
     };
-    for cached_path in inventory_cache.keys() {
+    // DSH upgrades retain older generations in the same session directory.
+    // They are neither offline sources nor deleted conversations.
+    let dsh_logs: HashMap<_, _> = all_files
+        .iter()
+        .filter(|(agent, path, _)| agent == "dsh" && adapters::dsh_generation(path).is_some())
+        .map(|(_, path, _)| (path.parent(), path.to_string_lossy()))
+        .collect();
+    let mut replacements = Vec::new();
+    for (cached_path, meta) in inventory_cache {
         if !current_path_set.contains(cached_path) {
+            let old = Path::new(cached_path);
+            if meta.agent == "dsh" && adapters::dsh_generation(old).is_some() {
+                if let Some(new) = dsh_logs.get(&old.parent()) {
+                    replacements.push((cached_path, new.as_ref()));
+                    continue;
+                }
+            }
             if is_confirmed_removed(cached_path, &active_roots) {
                 removed_paths.push(cached_path.clone());
             } else {
@@ -1337,6 +1352,27 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
     // Both deletion and replacement invalidate previous winners and exclusions.
     // Only accepted updates participate, so a failed parse retains the cached state.
+    let deleted_count = removed_paths.len();
+    if !replacements.is_empty() {
+        let updates: HashMap<_, _> = dirty_db_updates
+            .iter()
+            .map(|u| (u.path.as_str(), &u.rows))
+            .collect();
+        for (old, new) in replacements {
+            for id in &inventory_cache[old].session_ids {
+                let replaced = match updates.get(new) {
+                    Some(rows) => rows.iter().any(|row| row.canonical_id == *id),
+                    None => file_cache
+                        .get(new)
+                        .is_some_and(|cached| cached.session_ids.contains(id)),
+                };
+                if !replaced {
+                    bail!("DSH replacement did not restore the previous session; archive preserved: {new}");
+                }
+            }
+            removed_paths.push(old.clone());
+        }
+    }
     for path in removed_paths
         .iter()
         .chain(dirty_db_updates.iter().map(|u| &u.path))
@@ -1460,7 +1496,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             .count();
         if !opts.allow_prune {
             let (prev_populated, vanished_populated) =
-                count_populated_files(&prev_live_file_cache, &removed_paths);
+                count_populated_files(&prev_live_file_cache, &removed_paths[..deleted_count]);
             if let Some(reason) = check_deletion_circuit_breaker(
                 prev_populated,
                 vanished_populated,
@@ -1473,7 +1509,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     } else if !opts.allow_prune {
         let (prev_populated, vanished_populated) =
-            count_populated_files(&file_cache, &removed_paths);
+            count_populated_files(&file_cache, &removed_paths[..deleted_count]);
         let non_excluded_deletes = to_delete
             .iter()
             .filter(|cid| !active_excluded.contains(*cid))

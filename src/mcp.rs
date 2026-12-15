@@ -485,7 +485,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "Required non-empty search keywords, technical identifier, or phrase" },
                     "since": { "type": "string", "description": "Optional time window e.g. '30d', '2w', '6m', '2026-01-01'" },
-                    "agent": { "type": "string", "description": "Filter by client e.g. antigravity, claude, codex, copilot, cursor" },
+                    "agent": { "type": "string", "description": "Filter by client e.g. antigravity, claude, codex, dsh (DeepSeek Harness), copilot, cursor" },
                     "cwd": { "type": "string", "description": "Filter by workspace directory path segment" },
                     "tag": { "type": "string", "description": "Filter by exact topic or entity tag" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Max hits to return (default 6, max 20)" },

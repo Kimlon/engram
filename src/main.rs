@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+mod dsh_install;
+
 #[derive(Parser)]
 #[command(
     name = "engram",
@@ -47,9 +49,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Install embedded Skill + merge MCP server config directly into WorkBuddy / CodeBuddy
+    /// Install embedded Skill + merge MCP config for WorkBuddy, CodeBuddy or DeepSeek Harness
     Install {
-        /// Target client: workbuddy | codebuddy | all
+        /// Target: workbuddy | codebuddy | dsh (deepseek-harness) | all (WorkBuddy + CodeBuddy)
         #[arg(default_value = "workbuddy")]
         target: String,
         /// Override home directory (useful for isolated testing)
@@ -58,7 +60,7 @@ enum Commands {
         /// Skip writing SKILL.md and references/
         #[arg(long)]
         no_skill: bool,
-        /// Skip merging mcp.json
+        /// Skip writing the client's MCP configuration
         #[arg(long)]
         no_mcp: bool,
         /// Skip initial archive build
@@ -324,13 +326,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let targets: Vec<&str> = match target.to_ascii_lowercase().as_str() {
                 "workbuddy" | "wb" => vec!["workbuddy"],
                 "codebuddy" | "cb" | "cbc" => vec!["codebuddy"],
+                "dsh" | "deepseek-harness" => vec!["dsh"],
                 "all" => vec!["workbuddy", "codebuddy"],
                 other => bail!(
-                    "unsupported install target `{other}` (expected: workbuddy, codebuddy, or all)"
+                    "unsupported install target `{other}` (expected: workbuddy, codebuddy, dsh, or all)"
                 ),
             };
-            let home_dir = match home {
-                Some(h) => abs_path(&h),
+            let home_dir = match home.as_deref() {
+                Some(h) => abs_path(h),
                 None => dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot determine user home directory"))?,
             };
@@ -341,7 +344,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let exe = std::env::current_exe()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "engram".to_string());
-            let mcp_entry = serde_json::json!({
+            let mut mcp_entry = serde_json::json!({
                 "command": exe,
                 "args": [
                     "--config",
@@ -352,16 +355,34 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ]
             });
 
+            let is_dsh = targets == ["dsh"];
+            let dsh_dir = if is_dsh && home.is_none() {
+                engram::config::dsh_home(&home_dir)
+            } else {
+                home_dir.join(".dsh")
+            };
+            if is_dsh {
+                mcp_entry["transport"] = "stdio".into();
+                mcp_entry["serverName"] = "engram".into();
+                mcp_entry["env"] = serde_json::json!({ "DSH_HOME": dsh_dir });
+            }
+            // Preflight the entire patch before writing the config or the Skill.
+            let dsh_patch = if is_dsh && !no_mcp {
+                Some(dsh_install::Patch::prepare(&dsh_dir, &mcp_entry)?)
+            } else {
+                None
+            };
+
             if !dry_run && !cfg_path.exists() {
                 cfg.save(Some(&cfg_path))?;
             }
 
             let mut actions = Vec::new();
             for t in &targets {
-                let dot_dir = if *t == "workbuddy" {
-                    home_dir.join(".workbuddy")
+                let dot_dir = if is_dsh {
+                    dsh_dir.clone()
                 } else {
-                    home_dir.join(".codebuddy")
+                    home_dir.join(format!(".{t}"))
                 };
                 if !no_skill {
                     let skill_dir = dot_dir.join("skills").join("engram");
@@ -380,18 +401,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }));
                 }
                 if !no_mcp {
-                    let mcp_path = dot_dir.join("mcp.json");
-                    let merged = merge_mcp_json(&mcp_path, "engram", &mcp_entry)?;
-                    if !dry_run {
-                        if let Some(parent) = mcp_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let mcp_path = if let Some(patch) = &dsh_patch {
+                        if !dry_run {
+                            patch.apply()?;
                         }
-                        if mcp_path.exists() {
-                            let bak = mcp_path.with_extension("json.bak");
-                            let _ = fs::copy(&mcp_path, &bak);
+                        patch.path.clone()
+                    } else {
+                        let path = dot_dir.join("mcp.json");
+                        let merged = merge_mcp_json(&path, "engram", &mcp_entry)?;
+                        if !dry_run {
+                            fs::create_dir_all(&dot_dir)?;
+                            if path.exists() {
+                                let bak = path.with_extension("json.bak");
+                                let _ = fs::copy(&path, &bak);
+                            }
+                            atomic_write_file(&path, &serde_json::to_string_pretty(&merged)?)?;
                         }
-                        atomic_write_file(&mcp_path, &serde_json::to_string_pretty(&merged)?)?;
-                    }
+                        path
+                    };
                     actions.push(serde_json::json!({
                         "target": t,
                         "kind": "mcp",
@@ -442,7 +469,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     writeln_stdout("")?;
                     print_build_summary(s)?;
                 }
-                writeln_stdout("\n提示：重启或刷新 WorkBuddy / CodeBuddy 后，即可自动加载 `engram` Skill 与 MCP 工具。")?;
+                if !dry_run {
+                    let clients = if is_dsh {
+                        "DeepSeek Harness"
+                    } else {
+                        "WorkBuddy / CodeBuddy"
+                    };
+                    writeln_stdout(&format!(
+                        "\n提示：重启或刷新 {clients} 后加载已安装的组件。"
+                    ))?;
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -919,15 +955,28 @@ const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
 const EMBEDDED_CLIENTS_MD: &str = include_str!("../references/clients.md");
 const EMBEDDED_COMMANDS_MD: &str = include_str!("../references/commands.md");
 
-fn atomic_write_file(path: &PathBuf, content: &str) -> Result<()> {
+fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = file.write_all(content.as_bytes()).and_then(|_| {
+        drop(file);
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 /// Safely merge a single entry into `<client>/mcp.json` under `mcpServers` without clobbering

@@ -16,6 +16,9 @@ use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
+mod dsh;
+pub(crate) use dsh::generation as dsh_generation;
+
 const MAX_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SQLITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -31,7 +34,7 @@ pub fn parser_version(agent: &str) -> u32 {
     }
 }
 
-static CODEX_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})").unwrap()
 });
 
@@ -245,7 +248,16 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
         if ext == "sqlite" || ext == "db" {
             let base = canon_root.to_string_lossy();
             deps.push(PathBuf::from(format!("{base}-wal")));
-            if let Some(parent) = canon_root.parent() {
+            if agent == "dsh" {
+                let cold = PathBuf::from(format!("{base}.cold"));
+                for entry in WalkDir::new(cold).max_depth(1).into_iter().flatten() {
+                    if entry.file_type().is_file()
+                        && entry.file_name().to_string_lossy().ends_with(".jsonl.zst")
+                    {
+                        deps.push(entry.into_path());
+                    }
+                }
+            } else if let Some(parent) = canon_root.parent() {
                 let cat = parent.join("sqlite").join("codex.db");
                 deps.push(cat.clone());
                 deps.push(PathBuf::from(format!("{}-wal", cat.to_string_lossy())));
@@ -581,7 +593,7 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
 
 fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut sid = CODEX_UUID_RE
+    let mut sid = UUID_RE
         .captures(fname)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -2028,6 +2040,11 @@ pub fn sniff(path: &Path) -> &'static str {
         .to_ascii_lowercase();
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
+    if path.ends_with(".segments/sessions.sqlite")
+        || (ext == "zstd" && dsh::generation(path).is_some())
+    {
+        return "dsh";
+    }
     if ext == "sqlite" || ext == "db" {
         return "codex_db";
     }
@@ -2070,6 +2087,15 @@ pub fn sniff(path: &Path) -> &'static str {
         return "generic";
     }
 
+    if dsh::generation(path).is_some()
+        && head
+            .lines()
+            .next()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .is_some_and(|header| header["type"] == "session" && header["version"].is_number())
+    {
+        return "dsh";
+    }
     if head.contains("\"USER_INPUT\"") || head.contains("\"PLANNER_RESPONSE\"") {
         return "antigravity";
     }
@@ -2122,8 +2148,8 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
     let mode = match hint_agent {
         Some("codex") if ext == "sqlite" || ext == "db" => "codex_db",
         Some(
-            h @ ("antigravity" | "codex" | "claude" | "gemini" | "qwen" | "workbuddy" | "copilot"
-            | "chatgpt" | "claude_web" | "aider" | "continue" | "cline"),
+            h @ ("antigravity" | "codex" | "dsh" | "claude" | "gemini" | "qwen" | "workbuddy"
+            | "copilot" | "chatgpt" | "claude_web" | "aider" | "continue" | "cline"),
         ) => h,
         _ => sniff(path),
     };
@@ -2138,6 +2164,7 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
     };
 
     match mode {
+        "dsh" => wrap_many(dsh::parse(path, &ext)),
         "codex_db" => {
             if path
                 .file_name()
@@ -2190,6 +2217,7 @@ pub fn default_roots() -> Vec<(&'static str, PathBuf)> {
             home.join(".gemini").join("antigravity").join("brain"),
         ),
         ("codex", home.join(".codex").join("sessions")),
+        ("dsh", crate::config::dsh_home(&home).join("sessions")),
         ("claude", home.join(".claude").join("projects")),
         ("gemini", home.join(".gemini").join("tmp")),
         ("qwen", home.join(".qwen").join("tmp")),
@@ -2316,7 +2344,7 @@ fn size_cap_for(p: &Path) -> u64 {
         .to_ascii_lowercase();
     match ext.as_str() {
         "sqlite" | "db" => MAX_SQLITE_BYTES,
-        "jsonl" => MAX_JSONL_BYTES,
+        "jsonl" | "zstd" => MAX_JSONL_BYTES,
         _ => MAX_JSON_BYTES,
     }
 }
@@ -2405,6 +2433,10 @@ fn files_under(
     }
     let mut got = Vec::new();
     match agent {
+        "dsh" => {
+            got = dsh::files(root);
+            got.retain(|p| check_size_cap(p, agent, explicit_source, skipped));
+        }
         "antigravity" => {
             if let Ok(rd) = fs::read_dir(root) {
                 for entry in rd.flatten() {
@@ -2517,7 +2549,12 @@ fn files_under(
         _ => {}
     }
 
-    if got.is_empty() && !matches!(agent, "antigravity" | "copilot" | "cline" | "opencode") {
+    if got.is_empty()
+        && !matches!(
+            agent,
+            "antigravity" | "copilot" | "cline" | "opencode" | "dsh"
+        )
+    {
         got = walk_generic(root, agent, explicit_source, skipped);
     }
     got.sort();
