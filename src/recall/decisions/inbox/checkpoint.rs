@@ -637,7 +637,9 @@ mod tests {
             let replacement = serde_json::to_vec(data).unwrap();
             assert_eq!(replacement.len(), bytes.len());
             fs::write(&path, replacement).unwrap();
-            fs::File::open(&path)
+            fs::File::options()
+                .write(true)
+                .open(&path)
                 .unwrap()
                 .set_modified(modified)
                 .unwrap();
