@@ -1,6 +1,6 @@
 use crate::config::{expand_tilde, SourceConfig};
 use crate::extract::{clean_text, is_boilerplate};
-use crate::model::RawSession;
+use crate::model::{JsonlCursor, RawSession, Turn};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
 use regex::Regex;
@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
@@ -19,18 +19,20 @@ use walkdir::WalkDir;
 mod dsh;
 pub(crate) use dsh::generation as dsh_generation;
 
-const MAX_JSONL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DSH_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_JSONL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SQLITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_MSG_CHARS: usize = 32_768;
+pub(crate) const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MSG_CHARS: usize = 262_144;
 
 /// Per-client parser rule version. Bump ONLY for clients whose parser behavior changes so upgrades
 /// selectively re-parse affected files without invalidating unaffected client caches.
 pub fn parser_version(agent: &str) -> u32 {
     match agent {
-        "codex" | "antigravity" => 2,
-        _ => 1,
+        "codex" => 4,
+        "antigravity" => 3,
+        _ => 2,
     }
 }
 
@@ -176,26 +178,70 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Lossy, bounded-line reader for JSONL files: a single truncated/invalid UTF-8 byte never
-/// aborts parsing the rest of the session, and pathological single-line files cannot OOM!
-fn for_each_lossy_line(path: &Path, mut cb: impl FnMut(&str)) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+/// Apply both limits before allocating. Each callback sees one complete line,
+/// including the exact terminator, for prefix hashing and secret collection.
+pub(crate) fn read_bounded_lines(
+    input: impl Read,
+    max_bytes: u64,
+    max_line: usize,
+    mut cb: impl FnMut(&[u8]),
+) -> Result<()> {
+    let mut reader = BufReader::new(input.take(max_bytes + 1));
+    let mut buf = Vec::with_capacity(8192);
+    let mut total = 0;
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = reader
+            .by_ref()
+            .take(max_line as u64 + 1)
+            .read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
-        if buf.len() > MAX_JSONL_LINE_BYTES {
-            // Skip oversized single line instead of OOMing serde_json
-            continue;
+        total += n as u64;
+        if total > max_bytes {
+            bail!("source exceeds {max_bytes} bytes during read");
         }
-        let line = String::from_utf8_lossy(&buf);
-        cb(line.trim_end_matches(['\r', '\n']));
+        if n > max_line {
+            bail!("line exceeds {max_line} bytes at byte {}", total - n as u64);
+        }
+        cb(&buf);
     }
     Ok(())
+}
+
+fn for_each_lossy_line(path: &Path, mut cb: impl FnMut(&str)) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    read_bounded_lines(file, MAX_JSONL_BYTES, MAX_JSONL_LINE_BYTES, |bytes| {
+        cb(String::from_utf8_lossy(bytes).trim_end_matches(['\r', '\n']));
+    })
+}
+
+fn message_ends(text: &str) -> String {
+    const GAP: &str = "\n… [中间已截断] …\n";
+    let space = MAX_MSG_CHARS - GAP.chars().count();
+    let (head, tail) = (space / 2, space - space / 2);
+    let cut = text.char_indices().nth(head).unwrap().0;
+    let restart = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    // Avoid retaining a partial ASCII credential at a cut. A split token
+    // would no longer match the complete value collected by the scanner.
+    let token = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '<' | '>' | ',' | ';');
+    let mut first = &text[..cut];
+    let mut last = &text[restart..];
+    if text[cut..].starts_with(token) {
+        let trimmed = first.trim_end_matches(token);
+        // Keep long, unbroken runs such as a log padded with repeated bytes.
+        if first.len() - trimmed.len() <= 512 {
+            first = trimmed;
+        }
+    }
+    if text[..restart].ends_with(token) {
+        let trimmed = last.trim_start_matches(token);
+        if last.len() - trimmed.len() <= 512 {
+            last = trimmed;
+        }
+    }
+    format!("{first}{GAP}{last}")
 }
 
 /// Stable path-derived ID for formats that lack native session UUIDs (e.g., aider / generic).
@@ -210,6 +256,49 @@ fn path_derived_id(path: &Path, fallback: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback);
     format!("{stem}-{}", &digest[..10])
+}
+
+fn sqlite_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
+}
+
+/// Discovery returns sorted paths with directory entries' actual file names.
+/// Reuse only their common canonical parent, and only within one source scan.
+#[derive(Default)]
+pub(crate) struct SignatureBatch {
+    parent: Option<(PathBuf, PathBuf)>,
+}
+
+impl SignatureBatch {
+    pub(crate) fn signature(&mut self, path: &Path, agent: &str) -> String {
+        if agent != "workbuddy" && !sqlite_file(path) {
+            if let Some((file, meta)) = self.regular_file(path) {
+                return hash_dependencies(agent, [(file, Some(meta))]);
+            }
+        }
+        dependency_signature(path, agent)
+    }
+
+    fn regular_file(&mut self, path: &Path) -> Option<(PathBuf, fs::Metadata)> {
+        // Always stat the current path, even for a previously discovered list.
+        // Directories and symlinks need the full companion discovery below.
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let parent = path.parent()?;
+        let normalized = match &self.parent {
+            Some((last, canonical)) if last == parent => canonical.join(path.file_name()?),
+            _ => {
+                let canonical = fs::canonicalize(path).ok()?;
+                self.parent = Some((parent.to_owned(), canonical.parent()?.to_owned()));
+                canonical
+            }
+        };
+        Some((normalized, meta))
+    }
 }
 
 /// Compute a high-precision dependency signature covering a source AND its write-side companion files
@@ -240,12 +329,7 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
         }
     } else {
         deps.push(canon_root.clone());
-        let ext = canon_root
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "sqlite" || ext == "db" {
+        if sqlite_file(&canon_root) {
             let base = canon_root.to_string_lossy();
             deps.push(PathBuf::from(format!("{base}-wal")));
             if agent == "dsh" {
@@ -261,6 +345,16 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
                 let cat = parent.join("sqlite").join("codex.db");
                 deps.push(cat.clone());
                 deps.push(PathBuf::from(format!("{}-wal", cat.to_string_lossy())));
+                if is_codex_history(&canon_root) {
+                    // A change to thread ownership or cwd alone invalidates the history cache.
+                    // Any discovery error is reported by the parser before accepting an update.
+                    if let Ok(states) = codex_db::state_files(&canon_root) {
+                        for state in states {
+                            deps.push(PathBuf::from(format!("{}-wal", state.to_string_lossy())));
+                            deps.push(state);
+                        }
+                    }
+                }
             }
         } else if agent == "workbuddy" {
             if let Some(wb_db) = find_workbuddy_db(&canon_root) {
@@ -272,13 +366,26 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
     deps.sort();
     deps.dedup();
 
+    hash_dependencies(
+        agent,
+        deps.into_iter().map(|path| {
+            let normalized = fs::canonicalize(&path).unwrap_or(path);
+            let meta = fs::metadata(&normalized).ok();
+            (normalized, meta)
+        }),
+    )
+}
+
+fn hash_dependencies(
+    agent: &str,
+    files: impl IntoIterator<Item = (PathBuf, Option<fs::Metadata>)>,
+) -> String {
     let mut h = Sha256::new();
     h.update(agent.as_bytes());
-    for d in deps {
-        let d_norm = fs::canonicalize(&d).unwrap_or(d);
-        h.update(d_norm.to_string_lossy().as_bytes());
-        match fs::metadata(&d_norm) {
-            Ok(m) => {
+    for (path, meta) in files {
+        h.update(path.to_string_lossy().as_bytes());
+        match meta {
+            Some(m) => {
                 let mtime_ns = m
                     .modified()
                     .ok()
@@ -290,7 +397,7 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
                 h.update(m.len().to_le_bytes());
                 h.update(b";");
             }
-            Err(_) => {
+            None => {
                 h.update(b":missing;");
             }
         }
@@ -382,14 +489,26 @@ fn make_session(
     msgs: usize,
     source_priority: u8,
 ) -> Option<RawSession> {
+    let mut truncated_messages = 0;
+    let mut bounded = |s: String| {
+        let text = s.trim();
+        if text.len() > MAX_MSG_CHARS && text.chars().nth(MAX_MSG_CHARS).is_some() {
+            truncated_messages += 1;
+            message_ends(text)
+        } else if text.len() == s.len() {
+            s
+        } else {
+            text.to_owned()
+        }
+    };
     let prompts: Vec<String> = prompts
         .into_iter()
-        .map(|s| truncate_chars(s.trim(), MAX_MSG_CHARS))
+        .map(&mut bounded)
         .filter(|s| !s.is_empty())
         .collect();
     let asst: Vec<String> = asst
         .into_iter()
-        .map(|s| truncate_chars(s.trim(), MAX_MSG_CHARS))
+        .map(bounded)
         .filter(|s| !s.is_empty())
         .collect();
     let title = truncate_chars(title.trim(), 512);
@@ -422,6 +541,9 @@ fn make_session(
         path: path.to_string_lossy().to_string(),
         bytes: size,
         source_priority,
+        timeline: Vec::new(),
+        truncated_messages,
+        unsupported_messages: 0,
     })
 }
 
@@ -441,6 +563,7 @@ fn read_json_checked(path: &Path) -> Result<Value> {
 #[derive(Debug)]
 pub enum ParseOutcome {
     Sessions(Vec<RawSession>),
+    Mixed(Vec<RawSession>, Vec<String>),
     Excluded(Vec<String>),
     Empty,
 }
@@ -470,7 +593,7 @@ fn outcome_from_session(opt: Option<RawSession>) -> ParseOutcome {
 // ---------------------------------------------------------------------------
 pub fn parse_antigravity(path: &Path) -> Result<Option<RawSession>> {
     match parse_antigravity_outcome(path)? {
-        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Sessions(mut v) | ParseOutcome::Mixed(mut v, _) => Ok(v.pop()),
         ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
@@ -486,9 +609,9 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
 
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut msgs = 0usize;
     let mut non_empty_lines = 0usize;
     let mut valid_json_lines = 0usize;
     let mut bad_json_lines = 0usize;
@@ -509,7 +632,8 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         let Some(rtype) = rec.get("type").and_then(|v| v.as_str()) else {
             return;
         };
-        update_range(&mut start, &mut end, parse_ts(rec.get("created_at")));
+        let ts = parse_ts(rec.get("created_at"));
+        update_range(&mut start, &mut end, ts);
 
         let Some(content) = rec.get("content").and_then(|v| v.as_str()) else {
             return;
@@ -526,13 +650,13 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         match rtype {
             "USER_INPUT" => {
                 if prompts.last().map(|s: &String| s.as_str()) != Some(cleaned.as_str()) {
+                    timeline.push(Turn::prompt(prompts.len(), ts));
                     prompts.push(cleaned);
-                    msgs += 1;
                 }
             }
             "PLANNER_RESPONSE" => {
+                timeline.push(Turn::assistant(asst.len(), ts));
                 asst.push(cleaned);
-                msgs += 1;
             }
             _ => {}
         }
@@ -553,7 +677,7 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         }
     }
 
-    Ok(outcome_from_session(make_session(
+    let session = make_session(
         path,
         "antigravity",
         sid,
@@ -563,9 +687,12 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         asst,
         start,
         end,
-        msgs,
+        timeline.len(),
         20,
-    )))
+    );
+    Ok(outcome_from_session(
+        session.map(|s| s.with_timeline(timeline)),
+    ))
 }
 
 fn extract_antigravity_user_request(raw: &str) -> &str {
@@ -586,12 +713,55 @@ fn extract_antigravity_user_request(raw: &str) -> &str {
 // ---------------------------------------------------------------------------
 pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     match parse_codex_outcome(path)? {
-        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Sessions(mut v) | ParseOutcome::Mixed(mut v, _) => Ok(v.pop()),
         ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
 
+fn internal_phase(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some("analysis" | "reasoning" | "thinking" | "tool" | "system" | "developer")
+    )
+}
+
 fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
+    Ok(parse_codex_log(path, None, None)?.outcome)
+}
+
+pub(crate) struct ParsedSource {
+    pub outcome: ParseOutcome,
+    pub cursor: Option<JsonlCursor>,
+    pub reused: u64,
+}
+
+impl From<ParseOutcome> for ParsedSource {
+    fn from(outcome: ParseOutcome) -> Self {
+        Self {
+            outcome,
+            cursor: None,
+            reused: 0,
+        }
+    }
+}
+
+/// Read the old bytes to verify their digest, but decode only the new events.
+/// Appending resumes from sanitized arrays. The separate redaction pass
+/// verifies the prefix and applies global context to both old and new text.
+pub(crate) fn parse_codex_log(
+    path: &Path,
+    checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
+    snapshot: Option<&JsonlCursor>,
+) -> Result<ParsedSource> {
+    let metadata = fs::symlink_metadata(path)?;
+    let size = snapshot.map_or(metadata.len(), |s| s.offset);
+    if !metadata.is_file() || size > MAX_JSONL_BYTES || metadata.len() < size {
+        bail!("invalid Codex log type or size ({size} bytes)");
+    }
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut reused = 0;
+    let mut newline = false;
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sid = UUID_RE
         .captures(fname)
@@ -604,6 +774,7 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut start = None;
     let mut end = None;
     let mut msgs = 0usize;
+    let mut timeline = Vec::new();
     let mut seen_meta = false;
     let mut is_subagent = false;
     // Tracks whether the current turn already recorded a user prompt via `event_msg` before any assistant reply
@@ -612,108 +783,153 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut valid_json_lines = 0usize;
     let mut bad_json_lines = 0usize;
 
-    for_each_lossy_line(path, |line| {
-        if is_subagent || line.trim().is_empty() {
-            return;
+    if let Some((cursor, prior)) = checkpoint.filter(|(c, _)| c.offset > 0 && c.offset < size) {
+        let n = std::io::copy(&mut file.by_ref().take(cursor.offset), &mut hash)?;
+        if n == cursor.offset && format!("{:x}", hash.clone().finalize()) == cursor.prefix_sha256 {
+            sid = prior.native_id;
+            cwd = prior.cwd;
+            prompts = prior.prompts;
+            asst = prior.asst;
+            timeline = prior.timeline;
+            msgs = prior.msgs;
+            start = Some(prior.start);
+            end = Some(prior.end);
+            seen_meta = true;
+            reused = n;
+        } else {
+            hash = Sha256::new();
+            file.rewind()?;
         }
-        non_empty_lines += 1;
-        if !line.contains("\"response_item\"")
-            && !line.contains("\"session_meta\"")
-            && !line.contains("\"user_message\"")
-        {
-            return;
-        }
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
-            bad_json_lines += 1;
-            return;
-        };
-        valid_json_lines += 1;
-        update_range(&mut start, &mut end, parse_ts(rec.get("timestamp")));
-        let t = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(p) = rec.get("payload").and_then(|v| v.as_object()) else {
-            return;
-        };
-        match t {
-            "session_meta" => {
-                if !seen_meta {
-                    seen_meta = true;
-                    if let Some(id) = p
-                        .get("session_id")
-                        .or_else(|| p.get("id"))
+    }
+    let mut consumed = reused;
+    read_bounded_lines(
+        file.take(size - reused),
+        size - reused,
+        MAX_JSONL_LINE_BYTES,
+        |bytes| {
+            consumed += bytes.len() as u64;
+            hash.update(bytes);
+            newline = bytes.ends_with(b"\n");
+            let decoded = String::from_utf8_lossy(bytes);
+            let line = decoded.trim_end_matches(['\r', '\n']);
+            if is_subagent || line.trim().is_empty() {
+                return;
+            }
+            non_empty_lines += 1;
+            if !line.contains("\"response_item\"")
+                && !line.contains("\"session_meta\"")
+                && !line.contains("\"user_message\"")
+            {
+                return;
+            }
+            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                bad_json_lines += 1;
+                return;
+            };
+            valid_json_lines += 1;
+            let ts = parse_ts(rec.get("timestamp"));
+            update_range(&mut start, &mut end, ts);
+            let t = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(p) = rec.get("payload").and_then(|v| v.as_object()) else {
+                return;
+            };
+            match t {
+                "session_meta" => {
+                    if !seen_meta {
+                        seen_meta = true;
+                        // A fork shares its parent's session_id, while id identifies
+                        // the owning thread. Never suppress the parent for a child log.
+                        let field = |key: &str| {
+                            p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                        };
+                        let subagent = matches!(
+                            p.get("source").and_then(|v| v.get("subagent")),
+                            Some(Value::Object(_) | Value::String(_) | Value::Bool(true))
+                        ) || field("source") == Some("subagent");
+                        if let Some(id) = field("id")
+                            .or_else(|| field("session_id"))
+                            .filter(|id| !subagent || Some(*id) != field("parent_thread_id"))
+                        {
+                            sid = id.to_owned();
+                        }
+                        if subagent {
+                            is_subagent = true;
+                            return;
+                        }
+                        if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
+                            if !c.is_empty() {
+                                cwd = c.to_string();
+                            }
+                        }
+                    }
+                }
+                "event_msg" if p.get("type").and_then(|v| v.as_str()) == Some("user_message") => {
+                    if let Some(txt) = p
+                        .get("message")
+                        .or_else(|| p.get("text"))
                         .and_then(|v| v.as_str())
                     {
-                        if !id.is_empty() {
-                            sid = id.to_string();
+                        let cleaned = clean_text(txt);
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() && !is_boilerplate(trimmed) {
+                            timeline.push(Turn::prompt(prompts.len(), ts));
+                            prompts.push(trimmed.to_string());
+                            last_event_prompt_pending = Some(trimmed.to_string());
+                            msgs += 1;
                         }
                     }
-                    if p.get("source")
-                        .and_then(|v| v.as_object())
-                        .map(|o| o.contains_key("subagent"))
-                        .unwrap_or(false)
+                }
+                "response_item" if p.get("type").and_then(|v| v.as_str()) == Some("message") => {
+                    let role = p
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if (role != "user" && role != "assistant")
+                        || internal_phase(p.get("phase").and_then(Value::as_str))
+                        || p.get("thought") == Some(&Value::Bool(true))
                     {
-                        is_subagent = true;
                         return;
                     }
-                    if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
-                        if !c.is_empty() {
-                            cwd = c.to_string();
-                        }
-                    }
-                }
-            }
-            "event_msg" if p.get("type").and_then(|v| v.as_str()) == Some("user_message") => {
-                if let Some(txt) = p
-                    .get("message")
-                    .or_else(|| p.get("text"))
-                    .and_then(|v| v.as_str())
-                {
-                    let cleaned = clean_text(txt);
+                    let raw_txt = blocks_text(p.get("content"));
+                    let cleaned = clean_text(&raw_txt);
                     let trimmed = cleaned.trim();
-                    if !trimmed.is_empty() && !is_boilerplate(trimmed) {
-                        prompts.push(trimmed.to_string());
-                        last_event_prompt_pending = Some(trimmed.to_string());
+                    if trimmed.is_empty() || is_boilerplate(trimmed) {
+                        return;
+                    }
+                    if role == "user" {
+                        // Deduplicate ONLY against an immediately preceding event_msg in the same turn
+                        // (including when response_item wraps context around event_msg).
+                        let is_dup = last_event_prompt_pending.as_deref().is_some_and(|prev| {
+                            prev == trimmed || trimmed.contains(prev) || prev.contains(trimmed)
+                        });
+                        if !is_dup {
+                            timeline.push(Turn::prompt(prompts.len(), ts));
+                            prompts.push(trimmed.to_string());
+                            msgs += 1;
+                        }
+                        last_event_prompt_pending = None;
+                    } else {
+                        last_event_prompt_pending = None;
+                        timeline.push(
+                            Turn::assistant(asst.len(), ts)
+                                .with_phase(p.get("phase").and_then(Value::as_str)),
+                        );
+                        asst.push(trimmed.to_string());
                         msgs += 1;
                     }
                 }
+                _ => {}
             }
-            "response_item" if p.get("type").and_then(|v| v.as_str()) == Some("message") => {
-                let role = p
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if role != "user" && role != "assistant" {
-                    return;
-                }
-                let raw_txt = blocks_text(p.get("content"));
-                let cleaned = clean_text(&raw_txt);
-                let trimmed = cleaned.trim();
-                if trimmed.is_empty() || is_boilerplate(trimmed) {
-                    return;
-                }
-                if role == "user" {
-                    // Deduplicate ONLY against an immediately preceding event_msg in the same turn
-                    // (including when response_item wraps context around event_msg).
-                    let is_dup = last_event_prompt_pending.as_deref().is_some_and(|prev| {
-                        prev == trimmed || trimmed.contains(prev) || prev.contains(trimmed)
-                    });
-                    if !is_dup {
-                        prompts.push(trimmed.to_string());
-                        msgs += 1;
-                    }
-                    last_event_prompt_pending = None;
-                } else {
-                    last_event_prompt_pending = None;
-                    asst.push(trimmed.to_string());
-                    msgs += 1;
-                }
-            }
-            _ => {}
-        }
-    })?;
+        },
+    )?;
 
+    let prefix_sha256 = format!("{:x}", hash.finalize());
+    if consumed != size || snapshot.is_some_and(|s| s.prefix_sha256 != prefix_sha256) {
+        bail!("Codex log changed after secret scan, retry on refresh");
+    }
     if is_subagent {
-        return Ok(ParseOutcome::Excluded(vec![format!("codex:{sid}")]));
+        return Ok(ParseOutcome::Excluded(vec![format!("codex:{sid}")]).into());
     }
 
     if prompts.is_empty() && asst.is_empty() {
@@ -731,7 +947,12 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
         }
     }
 
-    Ok(outcome_from_session(make_session(
+    let can_resume = seen_meta
+        && start.is_some()
+        && newline
+        && bad_json_lines == 0
+        && last_event_prompt_pending.is_none();
+    let session = make_session(
         path,
         "codex",
         sid,
@@ -743,7 +964,18 @@ fn parse_codex_outcome(path: &Path) -> Result<ParseOutcome> {
         end,
         msgs,
         20,
-    )))
+    )
+    .map(|s| s.with_timeline(timeline));
+    let cursor = (can_resume && session.as_ref().is_some_and(|s| s.truncated_messages == 0))
+        .then_some(JsonlCursor {
+            offset: size,
+            prefix_sha256,
+        });
+    Ok(ParsedSource {
+        outcome: outcome_from_session(session),
+        cursor,
+        reused,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -778,96 +1010,15 @@ fn value_ref_to_f64(v: ValueRef<'_>) -> Option<f64> {
     }
 }
 
-fn codex_catalog(db_path: &Path) -> Result<HashMap<String, (String, String)>> {
-    let mut map = HashMap::new();
-    let Some(parent) = db_path.parent() else {
-        return Ok(map);
-    };
-    let cand = parent.join("sqlite").join("codex.db");
-    if !cand.exists() {
-        return Ok(map);
-    }
-    let con = open_sqlite_readonly_busy(&cand)?;
-    let Ok(mut stmt) =
-        con.prepare("SELECT thread_id, display_title, cwd FROM local_thread_catalog")
-    else {
-        return Ok(map);
-    };
-    let rows = stmt.query_map([], |r| {
-        let tid = value_ref_to_string(r.get_ref(0)?).unwrap_or_default();
-        let title = value_ref_to_string(r.get_ref(1)?).unwrap_or_default();
-        let cwd = value_ref_to_string(r.get_ref(2)?).unwrap_or_default();
-        Ok((tid, title, cwd))
-    })?;
-    for (tid, title, cwd) in rows.flatten() {
-        if !tid.is_empty() {
-            map.insert(tid, (title, cwd));
-        }
-    }
-    Ok(map)
-}
+mod codex_db;
+pub use codex_db::{codex_state_available, parse_codex_db};
 
-pub fn parse_codex_db(path: &Path) -> Result<Vec<RawSession>> {
-    let con = open_sqlite_readonly_busy(path)?;
-    let catalog = codex_catalog(path).unwrap_or_default();
-    let mut stmt = con
-        .prepare(
-            "SELECT thread_id, item_type, created_at_ms, item_json FROM thread_items \
-             WHERE item_type IN ('userMessage', 'agentMessage') \
-             ORDER BY thread_id, rollout_ordinal",
-        )
-        .with_context(|| format!("failed preparing thread_items query on {}", path.display()))?;
-
-    #[derive(Default)]
-    struct Acc {
-        prompts: Vec<String>,
-        asst: Vec<String>,
-        start: Option<f64>,
-        end: Option<f64>,
-        msgs: usize,
-    }
-
-    let mut acc: HashMap<String, Acc> = HashMap::new();
-    let rows = stmt.query_map([], |r| {
-        let tid = value_ref_to_string(r.get_ref(0)?);
-        let itype = value_ref_to_string(r.get_ref(1)?);
-        let ts = value_ref_to_f64(r.get_ref(2)?);
-        let blob = value_ref_to_string(r.get_ref(3)?);
-        Ok((tid, itype, ts, blob))
-    })?;
-
-    for row in rows {
-        let Ok((Some(tid), Some(itype), ts, Some(blob))) = row else {
-            continue;
-        };
-        let Ok(item) = serde_json::from_str::<Value>(&blob) else {
-            continue;
-        };
-        let txt = blocks_text(item.get("content"));
-        if txt.trim().is_empty() || is_boilerplate(&txt) {
-            continue;
-        }
-        let entry = acc.entry(tid).or_default();
-        update_range(&mut entry.start, &mut entry.end, ts);
-        entry.msgs += 1;
-        if itype == "userMessage" {
-            entry.prompts.push(txt);
-        } else {
-            entry.asst.push(txt);
-        }
-    }
-
-    let mut out = Vec::new();
-    for (tid, a) in acc {
-        let (title, cwd) = catalog.get(&tid).cloned().unwrap_or_default();
-        if let Some(mut rec) = make_session(
-            path, "codex", tid, title, cwd, a.prompts, a.asst, a.start, a.end, a.msgs, 10,
-        ) {
-            rec.bytes = 0;
-            out.push(rec);
-        }
-    }
-    Ok(out)
+pub(crate) fn is_codex_history(path: &Path) -> bool {
+    sqlite_file(path)
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.contains("thread_history"))
 }
 
 // ---------------------------------------------------------------------------
@@ -875,7 +1026,7 @@ pub fn parse_codex_db(path: &Path) -> Result<Vec<RawSession>> {
 // ---------------------------------------------------------------------------
 pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
     match parse_claude_outcome(path)? {
-        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Sessions(mut v) | ParseOutcome::Mixed(mut v, _) => Ok(v.pop()),
         ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
@@ -890,9 +1041,9 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut cwd = String::new();
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut msgs = 0usize;
     let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
@@ -903,7 +1054,8 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
             bad_json_lines += 1;
             return;
         };
-        update_range(&mut start, &mut end, parse_ts(rec.get("timestamp")));
+        let ts = parse_ts(rec.get("timestamp"));
+        update_range(&mut start, &mut end, ts);
         if let Some(s) = rec.get("sessionId").and_then(|v| v.as_str()) {
             if !s.is_empty() {
                 sid = s.to_string();
@@ -948,10 +1100,11 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
         if txt.trim().is_empty() || is_boilerplate(&txt) {
             return;
         }
-        msgs += 1;
         if role == "user" {
+            timeline.push(Turn::prompt(prompts.len(), ts));
             prompts.push(txt);
         } else {
+            timeline.push(Turn::assistant(asst.len(), ts));
             asst.push(txt);
         }
     })?;
@@ -963,9 +1116,22 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
         );
     }
 
-    Ok(outcome_from_session(make_session(
-        path, "claude", sid, title, cwd, prompts, asst, start, end, msgs, 20,
-    )))
+    let session = make_session(
+        path,
+        "claude",
+        sid,
+        title,
+        cwd,
+        prompts,
+        asst,
+        start,
+        end,
+        timeline.len(),
+        20,
+    );
+    Ok(outcome_from_session(
+        session.map(|s| s.with_timeline(timeline)),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -989,9 +1155,9 @@ pub fn parse_gemini(path: &Path, agent: &str) -> Result<Option<RawSession>> {
     let base = parse_ts(obj.get("startTime")).or_else(|| parse_ts(obj.get("start_time")));
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = base;
     let mut end = base;
-    let mut n = 0usize;
 
     for m in msgs_arr {
         let Some(map) = m.as_object() else { continue };
@@ -1001,11 +1167,8 @@ pub fn parse_gemini(path: &Path, agent: &str) -> Result<Option<RawSession>> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        update_range(
-            &mut start,
-            &mut end,
-            parse_ts(map.get("timestamp")).or(base),
-        );
+        let ts = parse_ts(map.get("timestamp"));
+        update_range(&mut start, &mut end, ts.or(base));
         let mut txt = blocks_text(map.get("content"));
         if txt.trim().is_empty() {
             txt = blocks_text(map.get("parts").or_else(|| map.get("text")));
@@ -1015,12 +1178,12 @@ pub fn parse_gemini(path: &Path, agent: &str) -> Result<Option<RawSession>> {
         }
         match role.as_str() {
             "user" | "human" => {
+                timeline.push(Turn::prompt(prompts.len(), ts));
                 prompts.push(txt);
-                n += 1;
             }
             "gemini" | "model" | "assistant" => {
+                timeline.push(Turn::assistant(asst.len(), ts));
                 asst.push(txt);
-                n += 1;
             }
             _ => {}
         }
@@ -1036,9 +1199,10 @@ pub fn parse_gemini(path: &Path, agent: &str) -> Result<Option<RawSession>> {
         asst,
         start,
         end,
-        n,
+        timeline.len(),
         15,
-    ))
+    )
+    .map(|s| s.with_timeline(timeline)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,7 +1254,7 @@ fn workbuddy_catalog_lookup(jsonl_path: &Path, sid: &str) -> Option<(String, Str
 
 pub fn parse_workbuddy(path: &Path) -> Result<Option<RawSession>> {
     match parse_workbuddy_outcome(path)? {
-        ParseOutcome::Sessions(mut v) => Ok(v.pop()),
+        ParseOutcome::Sessions(mut v) | ParseOutcome::Mixed(mut v, _) => Ok(v.pop()),
         ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(None),
     }
 }
@@ -1105,9 +1269,9 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut cwd = String::new();
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut msgs = 0usize;
     let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
@@ -1118,11 +1282,8 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
             bad_json_lines += 1;
             return;
         };
-        update_range(
-            &mut start,
-            &mut end,
-            parse_ts(rec.get("timestamp").or_else(|| rec.get("__timestamp"))),
-        );
+        let ts = parse_ts(rec.get("timestamp").or_else(|| rec.get("__timestamp")));
+        update_range(&mut start, &mut end, ts);
         if let Some(s) = rec
             .get("sessionId")
             .or_else(|| rec.get("session_id"))
@@ -1171,10 +1332,11 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
             if txt.trim().is_empty() || is_boilerplate(&txt) {
                 return;
             }
-            msgs += 1;
             if role == "user" {
+                timeline.push(Turn::prompt(prompts.len(), ts));
                 prompts.push(txt);
             } else {
+                timeline.push(Turn::assistant(asst.len(), ts));
                 asst.push(txt);
             }
             return;
@@ -1201,10 +1363,11 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
                 if txt.trim().is_empty() || is_boilerplate(&txt) {
                     return;
                 }
-                msgs += 1;
                 if role == "user" {
+                    timeline.push(Turn::prompt(prompts.len(), ts));
                     prompts.push(txt);
                 } else {
+                    timeline.push(Turn::assistant(asst.len(), ts));
                     asst.push(txt);
                 }
             }
@@ -1231,7 +1394,7 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
         }
     }
 
-    Ok(outcome_from_session(make_session(
+    let session = make_session(
         path,
         "workbuddy",
         sid,
@@ -1241,9 +1404,12 @@ fn parse_workbuddy_outcome(path: &Path) -> Result<ParseOutcome> {
         asst,
         start,
         end,
-        msgs,
+        timeline.len(),
         15,
-    )))
+    );
+    Ok(outcome_from_session(
+        session.map(|s| s.with_timeline(timeline)),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,25 +1422,22 @@ pub fn parse_copilot(path: &Path) -> Result<Option<RawSession>> {
     };
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut n = 0usize;
 
     for r in reqs {
         let Some(map) = r.as_object() else { continue };
-        update_range(
-            &mut start,
-            &mut end,
-            parse_ts(map.get("timestamp")).or_else(|| parse_ts(map.get("creationDate"))),
-        );
+        let ts = parse_ts(map.get("timestamp")).or_else(|| parse_ts(map.get("creationDate")));
+        update_range(&mut start, &mut end, ts);
         if let Some(text) = map
             .get("message")
             .and_then(|m| m.get("text"))
             .and_then(|v| v.as_str())
         {
             if !text.trim().is_empty() && !is_boilerplate(text) {
+                timeline.push(Turn::prompt(prompts.len(), ts));
                 prompts.push(text.to_string());
-                n += 1;
             }
         }
         if let Some(resp) = map.get("response").and_then(|v| v.as_array()) {
@@ -1297,8 +1460,8 @@ pub fn parse_copilot(path: &Path) -> Result<Option<RawSession>> {
                 }
             }
             if !buf.is_empty() {
+                timeline.push(Turn::assistant(asst.len(), None));
                 asst.push(buf.join("\n"));
-                n += 1;
             }
         }
     }
@@ -1324,9 +1487,10 @@ pub fn parse_copilot(path: &Path) -> Result<Option<RawSession>> {
         asst,
         start,
         end,
-        n,
+        timeline.len(),
         15,
-    ))
+    )
+    .map(|s| s.with_timeline(timeline)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,37 +1499,36 @@ pub fn parse_copilot(path: &Path) -> Result<Option<RawSession>> {
 fn parse_chatgpt_conv(conv: &Value, path: &Path) -> Option<RawSession> {
     let mapping = conv.get("mapping")?.as_object()?;
 
-    let nodes: Vec<&Value> = if let Some(cur_id) = conv.get("current_node").and_then(|v| v.as_str())
-    {
-        if mapping.contains_key(cur_id) {
-            let mut chain = Vec::new();
-            let mut visited: HashSet<&str> = HashSet::new();
-            let mut cursor = Some(cur_id);
-            while let Some(id) = cursor {
-                if !visited.insert(id) {
-                    break;
-                }
-                if let Some(node) = mapping.get(id) {
-                    chain.push(node);
-                    cursor = node.get("parent").and_then(|v| v.as_str());
-                } else {
-                    break;
-                }
+    let current = conv
+        .get("current_node")
+        .and_then(Value::as_str)
+        .filter(|id| mapping.contains_key(*id));
+    let nodes = if let Some(cur_id) = current {
+        let mut chain = Vec::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut cursor = Some(cur_id);
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                break;
             }
-            chain.reverse();
-            chain
-        } else {
-            sorted_mapping_nodes(mapping)
+            if let Some(node) = mapping.get(id) {
+                chain.push(node);
+                cursor = node.get("parent").and_then(|v| v.as_str());
+            } else {
+                break;
+            }
         }
+        chain.reverse();
+        chain
     } else {
         sorted_mapping_nodes(mapping)
     };
 
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut n = 0usize;
 
     for node in nodes {
         let Some(m) = node.get("message") else {
@@ -1401,15 +1564,25 @@ fn parse_chatgpt_conv(conv: &Value, path: &Path) -> Option<RawSession> {
         if txt.trim().is_empty() || is_boilerplate(&txt) {
             continue;
         }
-        update_range(&mut start, &mut end, parse_ts(m.get("create_time")));
-        n += 1;
+        let ts = parse_ts(m.get("create_time"));
+        update_range(&mut start, &mut end, ts);
         if role == "user" {
+            timeline.push(Turn::prompt(prompts.len(), ts));
             prompts.push(txt);
         } else {
+            timeline.push(Turn::assistant(asst.len(), ts));
             asst.push(txt);
         }
     }
 
+    // A mapping's key order is not evidence of conversation order.
+    let n = timeline.len();
+    if current.is_none()
+        && (timeline.iter().any(|m| m.ts.is_none())
+            || timeline.windows(2).any(|pair| pair[0].ts == pair[1].ts))
+    {
+        timeline.clear();
+    }
     let title = conv
         .get("title")
         .and_then(|v| v.as_str())
@@ -1434,6 +1607,7 @@ fn parse_chatgpt_conv(conv: &Value, path: &Path) -> Option<RawSession> {
         n,
         15,
     )
+    .map(|s| s.with_timeline(timeline))
 }
 
 fn sorted_mapping_nodes(mapping: &serde_json::Map<String, Value>) -> Vec<&Value> {
@@ -1465,9 +1639,9 @@ fn parse_claude_web_conv(conv: &Value, path: &Path) -> Option<RawSession> {
     let msgs = conv.get("chat_messages")?.as_array()?;
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = parse_ts(conv.get("created_at"));
     let mut end = parse_ts(conv.get("updated_at")).or(start);
-    let mut n = 0usize;
 
     for m in msgs {
         let sender = m
@@ -1483,15 +1657,16 @@ fn parse_claude_web_conv(conv: &Value, path: &Path) -> Option<RawSession> {
         if txt.trim().is_empty() || is_boilerplate(&txt) {
             continue;
         }
-        update_range(&mut start, &mut end, parse_ts(m.get("created_at")));
+        let ts = parse_ts(m.get("created_at"));
+        update_range(&mut start, &mut end, ts);
         match sender.as_str() {
             "human" | "user" => {
+                timeline.push(Turn::prompt(prompts.len(), ts));
                 prompts.push(txt);
-                n += 1;
             }
             "assistant" => {
+                timeline.push(Turn::assistant(asst.len(), ts));
                 asst.push(txt);
-                n += 1;
             }
             _ => {}
         }
@@ -1516,9 +1691,10 @@ fn parse_claude_web_conv(conv: &Value, path: &Path) -> Option<RawSession> {
         asst,
         start,
         end,
-        n,
+        timeline.len(),
         15,
     )
+    .map(|s| s.with_timeline(timeline))
 }
 
 pub fn parse_claude_web_many(path: &Path) -> Result<Vec<RawSession>> {
@@ -1553,26 +1729,22 @@ pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
 
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
-    let mut n = 0usize;
+    let mut timeline = Vec::new();
     let mut cur: Option<String> = None;
     let mut buf: Vec<String> = Vec::new();
     let mut awaiting_prompt = false;
     let mut in_fence = false;
 
-    let flush = |cur: &mut Option<String>,
-                 buf: &mut Vec<String>,
-                 prompts: &mut Vec<String>,
-                 asst: &mut Vec<String>,
-                 n: &mut usize| {
+    let mut flush = |cur: &mut Option<String>, buf: &mut Vec<String>| {
         if let Some(q) = cur.take() {
             let body = buf.join("\n").trim().to_string();
             buf.clear();
             if !q.trim().is_empty() && !q.trim_start().starts_with('/') {
+                timeline.push(Turn::prompt(prompts.len(), None));
                 prompts.push(q.trim().to_string());
-                *n += 1;
                 if !body.is_empty() {
+                    timeline.push(Turn::assistant(asst.len(), None));
                     asst.push(body);
-                    *n += 1;
                 }
             }
         }
@@ -1585,7 +1757,7 @@ pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
         }
         if !in_fence {
             if trimmed == "#### ####" {
-                flush(&mut cur, &mut buf, &mut prompts, &mut asst, &mut n);
+                flush(&mut cur, &mut buf);
                 awaiting_prompt = true;
                 continue;
             }
@@ -1599,7 +1771,7 @@ pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
             if let Some(cap) = AIDER_HDR_RE.captures(line) {
                 let rest = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 if !rest.is_empty() && rest != "####" {
-                    flush(&mut cur, &mut buf, &mut prompts, &mut asst, &mut n);
+                    flush(&mut cur, &mut buf);
                     cur = Some(rest.to_string());
                     continue;
                 }
@@ -1609,7 +1781,7 @@ pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
             buf.push(line.to_string());
         }
     }
-    flush(&mut cur, &mut buf, &mut prompts, &mut asst, &mut n);
+    flush(&mut cur, &mut buf);
     if prompts.is_empty() {
         return Ok(None);
     }
@@ -1630,9 +1802,10 @@ pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
         asst,
         Some(ts_start),
         Some(ts_end),
-        n,
+        timeline.len(),
         15,
-    ))
+    )
+    .map(|s| s.with_timeline(timeline)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,12 +1946,10 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
             .collect();
         msg_files.sort();
 
-        let mut prompts = Vec::new();
-        let mut asst = Vec::new();
+        let mut messages = Vec::new();
         let mut start = None;
         let mut end = None;
         let mut cwd = String::new();
-        let mut n = 0usize;
 
         for f in msg_files {
             let Ok(o) = read_json_checked(&f) else {
@@ -1808,11 +1979,8 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
             if txt.trim().is_empty() || is_boilerplate(&txt) {
                 continue;
             }
-            update_range(
-                &mut start,
-                &mut end,
-                parse_ts(o.get("time").and_then(|t| t.get("created"))),
-            );
+            let ts = parse_ts(o.get("time").and_then(|t| t.get("created")));
+            update_range(&mut start, &mut end, ts);
             if let Some(c) = o
                 .get("path")
                 .and_then(|p| p.get("cwd"))
@@ -1822,21 +1990,39 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
                     cwd = c.to_string();
                 }
             }
-            n += 1;
-            if role == "user" {
+            messages.push((ts, role == "user", txt));
+        }
+        if messages.is_empty() {
+            continue;
+        }
+        // File names establish a deterministic fallback, not chronology.
+        let n = messages.len();
+        let mut ordered = messages.iter().all(|m| m.0.is_some());
+        if ordered {
+            messages.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            ordered = messages.windows(2).all(|pair| pair[0].0 != pair[1].0);
+        }
+        let mut prompts = Vec::new();
+        let mut asst = Vec::new();
+        let mut timeline = Vec::new();
+        for (ts, user, txt) in messages {
+            if user {
+                if ordered {
+                    timeline.push(Turn::prompt(prompts.len(), ts));
+                }
                 prompts.push(txt);
             } else {
+                if ordered {
+                    timeline.push(Turn::assistant(asst.len(), ts));
+                }
                 asst.push(txt);
             }
         }
-        if n > 0 {
-            let title = titles.get(&sid).cloned().unwrap_or_default();
-            if let Some(mut rec) = make_session(
-                &sd, "opencode", sid, title, cwd, prompts, asst, start, end, n, 15,
-            ) {
-                rec.path = sd.to_string_lossy().to_string();
-                out.push(rec);
-            }
+        let title = titles.get(&sid).cloned().unwrap_or_default();
+        if let Some(rec) = make_session(
+            &sd, "opencode", sid, title, cwd, prompts, asst, start, end, n, 15,
+        ) {
+            out.push(rec.with_timeline(timeline));
         }
     }
     Ok(out)
@@ -1907,9 +2093,9 @@ fn parse_generic_from_value(path: &Path, obj: &Value) -> Option<RawSession> {
     };
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut n = 0usize;
     for rec in seq {
         let Some((is_user, text, ts)) = generic_record(rec) else {
             continue;
@@ -1918,10 +2104,11 @@ fn parse_generic_from_value(path: &Path, obj: &Value) -> Option<RawSession> {
             continue;
         }
         update_range(&mut start, &mut end, ts);
-        n += 1;
         if is_user {
+            timeline.push(Turn::prompt(prompts.len(), ts));
             prompts.push(text);
         } else {
+            timeline.push(Turn::assistant(asst.len(), ts));
             asst.push(text);
         }
     }
@@ -1935,9 +2122,10 @@ fn parse_generic_from_value(path: &Path, obj: &Value) -> Option<RawSession> {
         asst,
         start,
         end,
-        n,
+        timeline.len(),
         5,
     )
+    .map(|s| s.with_timeline(timeline))
 }
 
 pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
@@ -1956,9 +2144,9 @@ pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
 
     let mut prompts = Vec::new();
     let mut asst = Vec::new();
+    let mut timeline = Vec::new();
     let mut start = None;
     let mut end = None;
-    let mut n = 0usize;
     let mut bad_json_lines = 0usize;
 
     for_each_lossy_line(path, |line| {
@@ -1976,10 +2164,11 @@ pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
             return;
         }
         update_range(&mut start, &mut end, ts);
-        n += 1;
         if is_user {
+            timeline.push(Turn::prompt(prompts.len(), ts));
             prompts.push(text);
         } else {
+            timeline.push(Turn::assistant(asst.len(), ts));
             asst.push(text);
         }
     })?;
@@ -2001,9 +2190,10 @@ pub fn parse_generic(path: &Path) -> Result<Option<RawSession>> {
         asst,
         start,
         end,
-        n,
+        timeline.len(),
         5,
-    ))
+    )
+    .map(|s| s.with_timeline(timeline)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,7 +2325,7 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let max_bytes = size_cap_for(path);
+    let max_bytes = size_cap_for(path, hint_agent.unwrap_or_default());
     if meta.len() > max_bytes {
         bail!(
             "source file {} exceeds size cap ({} > {} bytes)",
@@ -2165,18 +2355,8 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
 
     match mode {
         "dsh" => wrap_many(dsh::parse(path, &ext)),
-        "codex_db" => {
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.contains("thread_history"))
-                .unwrap_or(false)
-            {
-                wrap_many(parse_codex_db(path))
-            } else {
-                Ok(ParseOutcome::Empty)
-            }
-        }
+        "codex_db" if is_codex_history(path) => codex_db::parse(path),
+        "codex_db" => Ok(ParseOutcome::Empty),
         "chatgpt" => wrap_many(parse_chatgpt_many(path)),
         "claude_web" => wrap_many(parse_claude_web_many(path)),
         "antigravity" => parse_antigravity_outcome(path),
@@ -2195,7 +2375,7 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
 
 pub fn iter_sessions_checked(path: &Path, hint_agent: Option<&str>) -> Result<Vec<RawSession>> {
     match iter_sessions_with_outcome(path, hint_agent)? {
-        ParseOutcome::Sessions(v) => Ok(v),
+        ParseOutcome::Sessions(v) | ParseOutcome::Mixed(v, _) => Ok(v),
         ParseOutcome::Excluded(_) | ParseOutcome::Empty => Ok(Vec::new()),
     }
 }
@@ -2336,15 +2516,13 @@ pub struct DiscoveryReport {
     pub explicit_roots_all_skipped: Vec<PathBuf>,
 }
 
-fn size_cap_for(p: &Path) -> u64 {
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "sqlite" | "db" => MAX_SQLITE_BYTES,
-        "jsonl" | "zstd" => MAX_JSONL_BYTES,
+fn size_cap_for(p: &Path, agent: &str) -> u64 {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        ext if ext.eq_ignore_ascii_case("jsonl") && agent != "dsh" => MAX_JSONL_BYTES,
+        ext if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("zstd") => {
+            MAX_DSH_BYTES
+        }
+        _ if sqlite_file(p) => MAX_SQLITE_BYTES,
         _ => MAX_JSON_BYTES,
     }
 }
@@ -2361,7 +2539,7 @@ fn check_size_cap(
     if !meta.file_type().is_file() {
         return false;
     }
-    let limit = size_cap_for(p);
+    let limit = size_cap_for(p, agent);
     if meta.len() <= limit {
         return true;
     }
@@ -2407,7 +2585,7 @@ fn walk_generic(
             continue;
         }
         if check_size_cap(p, agent, explicit_source, skipped) {
-            out.push(p.to_path_buf());
+            out.push(entry.into_path());
         }
     }
     out.sort();
@@ -2421,10 +2599,10 @@ fn files_under(
     explicit_source: bool,
     skipped: &mut Vec<SkippedSourceFile>,
 ) -> Vec<PathBuf> {
-    if !root.exists() {
+    let Ok(meta) = fs::metadata(root) else {
         return Vec::new();
-    }
-    if root.is_file() {
+    };
+    if meta.is_file() {
         return if check_size_cap(root, agent, explicit_source, skipped) {
             vec![root.to_path_buf()]
         } else {
@@ -2460,7 +2638,7 @@ fn files_under(
                         && name.ends_with(".jsonl")
                         && check_size_cap(p, agent, explicit_source, skipped)
                     {
-                        got.push(p.to_path_buf());
+                        got.push(e.into_path());
                     }
                 }
             }
@@ -2472,7 +2650,7 @@ fn files_under(
                     && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2487,7 +2665,7 @@ fn files_under(
                         == Some("chats")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2498,7 +2676,7 @@ fn files_under(
                     && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2510,7 +2688,7 @@ fn files_under(
                         == Some("api_conversation_history.json")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2525,7 +2703,7 @@ fn files_under(
                         == Some("chatSessions")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2536,7 +2714,7 @@ fn files_under(
                     && p.extension().and_then(|x| x.to_str()) == Some("json")
                     && check_size_cap(p, agent, explicit_source, skipped)
                 {
-                    got.push(p.to_path_buf());
+                    got.push(e.into_path());
                 }
             }
         }
@@ -2555,7 +2733,7 @@ fn files_under(
             "antigravity" | "copilot" | "cline" | "opencode" | "dsh"
         )
     {
-        got = walk_generic(root, agent, explicit_source, skipped);
+        return walk_generic(root, agent, explicit_source, skipped);
     }
     got.sort();
     got.dedup();

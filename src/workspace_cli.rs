@@ -1,0 +1,190 @@
+use super::writeln_stdout;
+use anyhow::{ensure, Context, Result};
+use clap::Subcommand;
+use engram::bindings::{self, Change, WorkspaceRecord};
+use engram::config::Config;
+use engram::recall::workspace_matches;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Review unassigned sessions and possible projects without changing the archive
+    Review {
+        #[arg(long)]
+        agent: Option<String>,
+        /// Show only command directories matching this project path or alias
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Create an editable JSON checklist (never overwrites an existing file)
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Preview approved checklist entries, or apply all of them atomically
+    Apply {
+        file: PathBuf,
+        /// Write the approved entries after rechecking their session IDs and content
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// List manual assignments, including sessions currently absent from the index
+    List {
+        /// Show indexed sessions with neither an original nor a manual workspace
+        #[arg(long)]
+        missing: bool,
+        /// Filter by client name
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Assign or correct a workspace using the full session ID
+    Bind {
+        session_id: String,
+        /// Directory path or single-root workspace alias
+        #[arg(long)]
+        cwd: String,
+    },
+    /// Return to the workspace supplied by the source
+    Unbind { session_id: String },
+    /// Undo this session's last manual change once
+    Undo { session_id: String },
+}
+
+fn display(item: &WorkspaceRecord) -> Result<()> {
+    let original = if item.original_cwd.is_empty() {
+        "未记录"
+    } else {
+        &item.original_cwd
+    };
+    let project = if item.bound {
+        if item.available {
+            format!("{}（手动指定，原目录 {original}）", item.cwd)
+        } else {
+            format!("{}（手动指定）", item.cwd)
+        }
+    } else if item.cwd.is_empty() {
+        "未归属".to_owned()
+    } else {
+        format!("{}（原目录）", item.cwd)
+    };
+    let state = if item.available {
+        item.title.as_str()
+    } else {
+        "当前索引中无此会话"
+    };
+    let undo = if item.can_undo { " · 可撤销" } else { "" };
+    writeln_stdout(&format!("{}  {state}\n  {project}{undo}", item.session_id))
+}
+
+pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> {
+    let (id, change) = match action {
+        Action::Review { agent, cwd, export } => {
+            ensure!(
+                cwd.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                "cwd must not be empty"
+            );
+            let mut sheet = bindings::review(root, agent.as_deref())?;
+            if let Some(filter) = cwd {
+                // Filter the display only after all sources have voted on conflicts.
+                sheet.sessions.retain_mut(|row| {
+                    row.directories
+                        .retain(|d| workspace_matches(cfg, &filter, &d.cwd));
+                    !row.directories.is_empty()
+                });
+            }
+            if let Some(path) = export {
+                let mut opts = OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                let mut out = opts
+                    .open(&path)
+                    .with_context(|| format!("cannot create {}", path.display()))?;
+                serde_json::to_writer_pretty(&mut out, &sheet)?;
+                writeln!(out)?;
+                out.sync_all()?;
+            }
+            if json {
+                return writeln_stdout(&serde_json::to_string_pretty(&sheet)?);
+            }
+            let candidates = sheet.sessions.iter().filter(|r| r.cwd.is_some()).count();
+            writeln_stdout(&format!(
+                "待核对 {} 条 · 可参考的目录 {candidates} 条 · 未写入绑定",
+                sheet.sessions.len()
+            ))?;
+            for item in sheet.sessions {
+                let hint = match item.status.as_str() {
+                    "candidate" => format!(
+                        "命令执行目录 {}（{} 次）",
+                        item.cwd.as_deref().unwrap_or_default(),
+                        item.observations
+                    ),
+                    "conflict" => format!("命令涉及 {} 个目录，需人工判断", item.distinct),
+                    "generic" => "仅有通用目录或临时目录".to_owned(),
+                    "unavailable" => "命令目录证据不可用".to_owned(),
+                    _ => "没有可用的命令执行目录".to_owned(),
+                };
+                writeln_stdout(&format!(
+                    "{}  {}  {}\n  {}\n  {hint}",
+                    item.session_id, item.ended_at, item.title, item.request
+                ))?;
+                if item.status == "conflict" {
+                    for dir in item.directories {
+                        writeln_stdout(&format!("    {}（{} 次）", dir.cwd, dir.observations))?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Action::Apply { file, confirm } => {
+            let input =
+                fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+            let sheet = serde_json::from_slice(&input).map_err(|e| {
+                anyhow::anyhow!("invalid review at line {}, column {}", e.line(), e.column())
+            })?;
+            let sessions = bindings::apply_review(root, sheet, confirm)?;
+            let total = sessions.len();
+            if json {
+                return writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": !confirm, "total": total, "sessions": sessions
+                }))?);
+            }
+            if confirm {
+                writeln_stdout(&format!("已绑定 {total} 条会话，可按会话 ID 撤销"))?;
+            } else {
+                writeln_stdout(&format!("预览 {total} 条绑定 · 未写入，确认后加 --confirm"))?;
+            }
+            for item in sessions {
+                writeln_stdout(&format!(
+                    "{}  {}\n  {}",
+                    item.session_id, item.title, item.cwd
+                ))?;
+            }
+            return Ok(());
+        }
+        Action::List { missing, agent } => {
+            let sessions = bindings::list(root, missing, agent.as_deref())?;
+            let total = sessions.len();
+            if json {
+                return writeln_stdout(&serde_json::to_string_pretty(
+                    &serde_json::json!({"sessions": sessions, "total": total}),
+                )?);
+            }
+            let kind = if missing { "未归属" } else { "手动归属" };
+            writeln_stdout(&format!("{kind} · {total} 条会话"))?;
+            for item in &sessions {
+                display(item)?;
+            }
+            return Ok(());
+        }
+        Action::Bind { session_id, cwd } => (session_id, Change::Bind(cwd)),
+        Action::Unbind { session_id } => (session_id, Change::Unbind),
+        Action::Undo { session_id } => (session_id, Change::Undo),
+    };
+    let item = bindings::change(cfg, root, &id, change)?;
+    if json {
+        writeln_stdout(&serde_json::to_string_pretty(&item)?)
+    } else {
+        display(&item)
+    }
+}

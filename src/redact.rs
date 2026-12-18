@@ -1,9 +1,11 @@
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
-pub const REDACT_RULES_VERSION: &str = "3";
+// Earlier clean-file caches only scanned the first 2 MiB of a line.
+pub const REDACT_RULES_VERSION: &str = "4";
 
 static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -417,55 +419,70 @@ fn should_redact_slash_cred(val: &str) -> bool {
 
 /// Quick byte-level prefilter synced with ALL redaction/collection rules.
 pub fn line_may_contain_secret_context(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    low.contains("pass")
-        || low.contains("pwd")
-        || low.contains("secret")
-        || low.contains("token")
-        || low.contains("api_key")
-        || low.contains("api-key")
-        || low.contains("apikey")
-        || low.contains("access_key")
-        || low.contains("access-key")
-        || low.contains("private_key")
-        || low.contains("private-key")
-        || low.contains("private key")
-        || low.contains("bearer ")
-        || low.contains("basic ")
-        || low.contains("://")
-        || low.contains("eyj")
-        || low.contains("sk-")
-        || low.contains("sk_live_")
-        || low.contains("rk_live_")
-        || low.contains("pk_live_")
-        || low.contains("ghp_")
-        || low.contains("gho_")
-        || low.contains("ghu_")
-        || low.contains("ghs_")
-        || low.contains("ghr_")
-        || low.contains("github_pat_")
-        || low.contains("glpat-")
-        || low.contains("whsec_")
-        || low.contains("akia")
-        || low.contains("asia")
-        || low.contains("aiza")
-        || low.contains("xox")
-        || low.contains("xapp-")
-        || low.contains("hf_")
-        || low.contains("gsk_")
-        || low.contains("npm_")
-        || low.contains("pypi-")
-        || line.contains("密码")
-        || line.contains("口令")
-        || line.contains("密钥")
-        || line.contains("验证码")
+    static NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([
+                "pass",
+                "pwd",
+                "secret",
+                "token",
+                "api_key",
+                "api-key",
+                "apikey",
+                "access_key",
+                "access-key",
+                "private_key",
+                "private-key",
+                "private key",
+                "bearer ",
+                "basic ",
+                "://",
+                "eyj",
+                "sk-",
+                "sk_live_",
+                "rk_live_",
+                "pk_live_",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "glpat-",
+                "whsec_",
+                "akia",
+                "asia",
+                "aiza",
+                "xox",
+                "xapp-",
+                "hf_",
+                "gsk_",
+                "npm_",
+                "pypi-",
+                "密码",
+                "口令",
+                "密钥",
+                "验证码",
+            ])
+            .expect("constant secret context patterns")
+    });
+    NEEDLES.is_match(line)
 }
 
 /// Thread-safe, deterministic redactor shared by build, recall, and lint.
 #[derive(Default, Clone)]
 pub struct Redactor {
     secrets: HashSet<String>,
-    sorted_secrets: Vec<String>,
+    compiled: Option<CompiledSecrets>,
+}
+
+#[derive(Clone)]
+struct CompiledSecrets {
+    patterns: Vec<String>,
+    // This only rejects non-matches. Real matches still use the same ordered
+    // replacements, including overlaps between literal and encoded forms.
+    matcher: Option<AhoCorasick>,
 }
 
 // Manual Debug implementation so `{:?}` or panic traces NEVER dump plaintext secrets!
@@ -475,7 +492,7 @@ impl fmt::Debug for Redactor {
             .field("secrets_count", &self.secrets.len())
             .field(
                 "finalized",
-                &(!self.sorted_secrets.is_empty() || self.secrets.is_empty()),
+                &(self.compiled.is_some() || self.secrets.is_empty()),
             )
             .finish()
     }
@@ -551,14 +568,36 @@ impl Redactor {
             }
         }
         if self.secrets.len() != prev_len {
-            self.sorted_secrets.clear();
+            self.compiled = None;
         }
     }
 
-    pub fn finalize(&mut self) {
-        let mut items: Vec<String> = self.secrets.iter().cloned().collect();
+    fn variants(&self) -> Vec<String> {
+        let mut items: Vec<_> = self.secrets.iter().collect();
         items.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        self.sorted_secrets = items;
+        let mut patterns = Vec::with_capacity(items.len());
+        for s in items {
+            patterns.push(s.clone());
+            if s.contains('"') || s.contains('\\') {
+                patterns.push(s.replace('\\', "\\\\").replace('"', "\\\""));
+            }
+            if s.bytes()
+                .any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' '))
+            {
+                patterns.push(url_encode_secret(s));
+            }
+        }
+        patterns
+    }
+
+    pub fn finalize(&mut self) {
+        if self.compiled.is_none() && !self.secrets.is_empty() {
+            let patterns = self.variants();
+            // If an exceptionally large pattern set exceeds the automaton's
+            // limits, keep the full literal replacement path.
+            let matcher = AhoCorasick::new(&patterns).ok();
+            self.compiled = Some(CompiledSecrets { patterns, matcher });
+        }
     }
 
     pub fn secret_count(&self) -> usize {
@@ -579,7 +618,7 @@ impl Redactor {
         let prev = self.secrets.len();
         self.secrets.extend(iter);
         if self.secrets.len() != prev {
-            self.sorted_secrets.clear();
+            self.compiled = None;
         }
     }
 
@@ -611,7 +650,7 @@ impl Redactor {
             self.secrets.insert(s.clone());
         }
         if self.secrets.len() != prev {
-            self.sorted_secrets.clear();
+            self.compiled = None;
         }
     }
 
@@ -768,44 +807,22 @@ impl Redactor {
     }
 
     fn purge_collected(&self, mut out: String) -> String {
-        let mut fallback_items: Vec<&String> = Vec::new();
-        let slice: &[String] = if !self.sorted_secrets.is_empty() {
-            &self.sorted_secrets
+        if self.secrets.is_empty() {
+            return out;
+        }
+        let fallback;
+        let patterns = if let Some(compiled) = &self.compiled {
+            if compiled.matcher.as_ref().is_some_and(|m| !m.is_match(&out)) {
+                return out;
+            }
+            &compiled.patterns
         } else {
-            fallback_items = self.secrets.iter().collect();
-            fallback_items.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-            &[]
+            fallback = self.variants();
+            &fallback
         };
-
-        let mut replace_secret = |s: &str| {
+        for s in patterns {
             if out.contains(s) {
                 out = out.replace(s, "***");
-            }
-            // Also purge JSON-escaped variant if secret contains quotes or backslashes.
-            if s.contains('"') || s.contains('\\') {
-                let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                if out.contains(esc.as_str()) {
-                    out = out.replace(esc.as_str(), "***");
-                }
-            }
-            // Also purge percent-encoded variant if secret contains URL-reserved chars.
-            if s.bytes()
-                .any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' '))
-            {
-                let enc = url_encode_secret(s);
-                if enc != s && out.contains(enc.as_str()) {
-                    out = out.replace(enc.as_str(), "***");
-                }
-            }
-        };
-
-        if !slice.is_empty() {
-            for s in slice {
-                replace_secret(s.as_str());
-            }
-        } else {
-            for s in fallback_items {
-                replace_secret(s.as_str());
             }
         }
         out
@@ -997,4 +1014,54 @@ fn url_encode_secret(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod compiled_tests {
+    use super::{line_may_contain_secret_context, Redactor};
+
+    #[test]
+    fn compiled_purge_keeps_encoded_variants_and_rebuilds_after_mutation() {
+        let mut r = Redactor::new();
+        r.extend_secrets(
+            [
+                "TestValue987",
+                "TestValue987-long",
+                "Has@Slash/09",
+                r#"Has"Quote\09"#,
+            ]
+            .map(str::to_owned),
+        );
+        let example = r#"TestValue987-long Has%40Slash%2F09 Has\"Quote\\09"#;
+        let fallback = r.redact(example);
+        assert_eq!(fallback, "*** *** ***");
+        r.finalize();
+        assert_eq!(r.redact(example), fallback);
+        assert_eq!(r.redact("nonmatching text"), "nonmatching text");
+        r.extend_secrets(["AddedAfterCompilation42".into()]);
+        assert_eq!(r.redact("AddedAfterCompilation42"), "***");
+        r.finalize();
+        assert_eq!(r.redact("AddedAfterCompilation42"), "***");
+        r.collect("password=SecondUpdate42!");
+        assert!(!r.redact("SecondUpdate42!").contains("SecondUpdate42"));
+        assert!(!format!("{r:?}").contains("TestValue987"));
+    }
+
+    #[test]
+    fn context_filter_matches_mixed_case_and_chinese() {
+        for marker in [
+            "PaSsWoRd",
+            "私有密钥",
+            "API_KEY",
+            "XoXb-",
+            "口令",
+            "://",
+            "BeArEr ",
+        ] {
+            assert!(line_may_contain_secret_context(marker), "{marker}");
+        }
+        assert!(!line_may_contain_secret_context(
+            "ordinary output without markers"
+        ));
+    }
 }

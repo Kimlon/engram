@@ -1,0 +1,235 @@
+//! A search result has one message and one reference. When an answer gives
+//! context first and a result much later, quote both from that same message.
+use super::{decisions, match_position, SourceMatch};
+use crate::extract::{DONE, PENDING, USER_CHANGE};
+use crate::{db::SourceRecordRow, model::Role};
+use regex::Regex;
+use std::sync::LazyLock;
+
+const MAX: usize = 240;
+
+// Numeric changes are often reported in the next user turn, with only a
+// setting name and its new value. Never bridge an intervening task.
+pub(super) fn corrected_value<'a>(
+    rec: &'a SourceRecordRow,
+    hit: &SourceMatch<'a>,
+    query: &str,
+    terms: &[String],
+) -> Option<SourceMatch<'a>> {
+    if !query.contains("多少")
+        || !["改为", "改成", "改到", "调整"]
+            .iter()
+            .any(|w| query.contains(w))
+    {
+        return None;
+    }
+    let i = rec
+        .timeline
+        .iter()
+        .position(|t| t.label() == hit.role && t.index == hit.index)?;
+    let previous = rec.timeline[..=i]
+        .iter()
+        .rev()
+        .find(|t| t.role == Role::Prompt)?;
+    let next = rec.timeline[i + 1..]
+        .iter()
+        .find(|t| t.role == Role::Prompt)?;
+    let prior = rec.prompts.get(previous.index)?;
+    let text = rec.prompts.get(next.index)?;
+    let folded = prior.to_lowercase();
+    if !decisions::short_correction(text, prior)
+        || !terms.iter().any(|word| {
+            !["调整", "改为", "改成", "改到", "多少", "最后"].contains(&word.as_str())
+                && folded.contains(word)
+        })
+    {
+        return None;
+    }
+    let start = text.chars().position(|c| c.is_ascii_digit())?;
+    Some(SourceMatch {
+        role: "prompt",
+        index: next.index,
+        start,
+        length: 1,
+        text,
+    })
+}
+static CHECKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)验证|验收|检查|测试|通过|回归|结果|\b(?:test(?:ed|s)?|verify|verified|checks?|results?)\b").unwrap()
+});
+static CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)最终决定|决定采用|最终(?:选择|采用|定为|改成|改为)|统一使用|决定使用|结论[：:]|最后采用|\b(?:decided to|settled on|we chose|decision:)").unwrap()
+});
+static REASON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)原因|根因|因为|为什么|导致|因此|\b(?:why|because|root cause)\b").unwrap()
+});
+
+fn answer(query: &str, text: &str) -> Option<usize> {
+    let last = |re: &Regex| re.find_iter(text).last().map(|m| m.start());
+    let check = || {
+        last(&decisions::VERIFIED)
+            .max(last(&decisions::UNRESOLVED))
+            .max(last(&PENDING))
+    };
+    if CHECKS.is_match(query) {
+        if let Some(p) = check() {
+            return Some(p);
+        }
+    }
+    if REASON.is_match(query) {
+        if let Some(p) = last(&REASON) {
+            return Some(p);
+        }
+    }
+    last(&CHOICE)
+        .or_else(|| last(&USER_CHANGE))
+        .or_else(check)
+        .or_else(|| last(&DONE))
+}
+
+// Look for two or more distinct query terms close together outside the
+// primary window. Overlapping tokenizations of one word count only once.
+fn supporting_cluster(text: &str, primary: &[String], at: usize) -> Option<usize> {
+    if primary.len() < 2 {
+        return None;
+    }
+    let folded = text.to_lowercase();
+    let mut spans = Vec::new();
+    for (i, word) in primary.iter().enumerate().take(32) {
+        for (byte, _) in folded.match_indices(word).take(12) {
+            spans.push((byte, std::cmp::Reverse(word.len()), i));
+        }
+    }
+    spans.sort_unstable();
+    let mut best = None;
+    for (j, &(start, _, _)) in spans.iter().enumerate() {
+        let mut seen = 0u32;
+        let mut end = start;
+        let mut weight = 0;
+        for &(pos, std::cmp::Reverse(width), id) in &spans[j..] {
+            if pos - start > 90 {
+                break;
+            }
+            if pos < end || seen & (1 << id) != 0 {
+                continue;
+            }
+            end = pos + width;
+            weight += width;
+            seen |= 1 << id;
+        }
+        if seen.count_ones() < 2 {
+            continue;
+        }
+        let pos = match_position(text, &folded, start);
+        if pos.abs_diff(at) < 100 {
+            continue;
+        }
+        let key = (
+            seen.count_ones(),
+            weight,
+            std::cmp::Reverse(end - start),
+            pos,
+        );
+        best = Some(best.map_or(key, |prev| key.max(prev)));
+    }
+    best.map(|(_, _, _, pos)| pos)
+}
+
+impl SourceMatch<'_> {
+    pub(super) fn snippet(&self, query: &str, primary: &[String]) -> String {
+        // Keep search bounded for giant logs. Do not scan unrelated sections
+        // of a large document for a generic completion statement.
+        if self.text.len() > 6000 {
+            return self.excerpt(MAX);
+        }
+        // Keep the original reference in message coordinates, even when a
+        // multi-task answer needs a narrower window for snippet selection.
+        if self.text.contains('\n') {
+            let mut first = 0;
+            let mut last = self.text.len();
+            let mut offset = 0;
+            let hit = self
+                .text
+                .char_indices()
+                .nth(self.start)
+                .map_or(last, |(i, _)| i);
+            for line in self.text.split_inclusive('\n') {
+                if decisions::new_task(line.trim_start()) {
+                    if offset > hit {
+                        last = offset;
+                        break;
+                    }
+                    first = offset;
+                }
+                offset += line.len();
+            }
+            if first > 0 || last < self.text.len() {
+                let local = SourceMatch {
+                    start: self.start - self.text[..first].chars().count(),
+                    text: &self.text[first..last],
+                    ..*self
+                };
+                return local.windowed_snippet(query, primary);
+            }
+        }
+        self.windowed_snippet(query, primary)
+    }
+
+    fn windowed_snippet(&self, query: &str, primary: &[String]) -> String {
+        let n = self.text.chars().count();
+        if n <= MAX {
+            return self.text.to_owned();
+        }
+        let mid = self.start;
+        let mut start = mid
+            .saturating_sub(MAX.saturating_sub(self.length) / 3)
+            .min(n - MAX);
+        let window =
+            |lo: usize, size: usize| self.text.chars().skip(lo).take(size).collect::<String>();
+        let span = |lo: usize| {
+            format!(
+                "{}{}{}",
+                if lo > 0 { "…" } else { "" },
+                window(lo, MAX),
+                if lo + MAX < n { "…" } else { "" }
+            )
+        };
+        if self.role != "assistant"
+            || self.length > 100
+            || self.text.starts_with("[external_agent_tool_")
+        {
+            return span(start);
+        }
+        let cue = answer(query, self.text).map(|byte| self.text[..byte].chars().count());
+        let support = supporting_cluster(self.text, primary, mid);
+        let Some(at) = support.or(cue) else {
+            return span(start);
+        };
+        let left = mid.min(at.saturating_sub(22));
+        let right = (mid + self.length).max((at + 64).min(n));
+        if right - left <= MAX {
+            start = start.clamp(right.saturating_sub(MAX), left);
+            return span(start);
+        }
+        // Keep the original match intact and mark gaps explicitly.
+        let primary = mid.saturating_sub((134 - self.length) / 3).min(n - 134);
+        let secondary = at.saturating_sub(32).min(n - 103);
+        let ((a, alen), (b, blen)) = if secondary < primary {
+            ((secondary, 103), (primary, 134))
+        } else {
+            ((primary, 134), (secondary, 103))
+        };
+        if a + alen >= b {
+            return span(start);
+        }
+        format!(
+            "{}{} … {}{}",
+            if a > 0 { "…" } else { "" },
+            window(a, alen),
+            window(b, blen),
+            if b + blen < n { "…" } else { "" }
+        )
+    }
+}

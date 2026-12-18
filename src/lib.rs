@@ -1,10 +1,16 @@
 pub mod adapters;
+pub mod bindings;
 pub mod builder;
 pub mod config;
 pub mod db;
 pub mod extract;
+pub mod feedback;
+pub mod inspect;
+pub mod maintenance;
 pub mod mcp;
+pub mod memory;
 pub mod model;
+pub mod privacy;
 pub mod recall;
 pub mod redact;
 pub mod tokenizer;

@@ -1,18 +1,31 @@
+use crate::bindings::Bindings;
 use crate::builder::{
     format_ymdhms, has_changes_in_sources, now_str, run_build, BuildOptions, KbReadLock,
 };
 use crate::config::Config;
 use crate::db::{clip_str, Database, SourceRecordRow, StoredSession};
 use crate::extract::{budget_prefix, est_tokens};
-use crate::model::{GateState, SearchHit, TopicPageMeta};
+use crate::model::{GateState, Phase, Role, SearchHit, TopicPageMeta};
 use crate::redact::Redactor;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{question_filler, QueryConcept, Tokenizer};
 use anyhow::{bail, Result};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::types::Value as SqlValue;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+
+mod artifacts;
+mod memories;
+pub use memories::{suggest, Suggestion};
+mod snippet;
+mod substring;
+mod unified;
+pub use unified::{Answer, Intent, Request};
+mod workspace;
+use substring::run_substring_fallback_candidates;
+pub use workspace::workspace_matches;
+use workspace::Workspace;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -193,6 +206,52 @@ pub fn parse_since_strict(spec: Option<&str>) -> Result<Option<f64>> {
     bail!("invalid `since` format `{raw}` (expected e.g. 30d, 2w, 6m, 1y, 12h, or YYYY-MM-DD)")
 }
 
+/// Resolve the decision window once so ranking and extraction use the same instant.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecisionRange {
+    since: Option<f64>,
+    before: Option<chrono::DateTime<Local>>,
+}
+
+impl DecisionRange {
+    pub fn parse(since: Option<&str>, before: Option<&str>) -> Result<Self> {
+        let since = parse_since_strict(since)?;
+        let Some(raw) = before else {
+            return Ok(Self {
+                since,
+                before: None,
+            });
+        };
+        let day = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .ok()
+            .filter(|d| raw.len() == 10 && raw == d.to_string() && !raw.starts_with("0000"))
+            .ok_or_else(|| anyhow::anyhow!("invalid `before` date (expected YYYY-MM-DD)"))?;
+        let midnight = day.and_time(chrono::NaiveTime::MIN);
+        let cutoff = Local
+            .from_local_datetime(&midnight)
+            .earliest()
+            // A forward clock change can return the previous offset at the
+            // exact transition. Reject a midnight that cannot round-trip.
+            .filter(|dt| dt.to_utc().with_timezone(&Local).naive_local() == midnight)
+            .ok_or_else(|| anyhow::anyhow!("invalid local midnight for `before`"))?;
+        if since.is_some_and(|start| start >= cutoff.timestamp() as f64) {
+            bail!("`since` must be earlier than `before`");
+        }
+        Ok(Self {
+            since,
+            before: Some(cutoff),
+        })
+    }
+
+    fn contains(self, ts: Option<f64>) -> bool {
+        let Some(ts) = ts else {
+            return self.since.is_none() && self.before.is_none();
+        };
+        self.since.is_none_or(|start| ts >= start)
+            && self.before.is_none_or(|end| ts < end.timestamp() as f64)
+    }
+}
+
 /// Proper FTS5 string quoting: escape `"` as `""` and wrap in quotes so operators/colons are safe.
 fn quote_fts_term(t: &str) -> Option<String> {
     let trimmed = t.trim();
@@ -212,40 +271,65 @@ fn build_fts_or_query(terms: &[String]) -> Option<String> {
     }
 }
 
-/// Build SQL filter clauses applied BEFORE `ORDER BY` and `LIMIT`!
-/// - `--cwd`: path-segment-bounded match (prevents `proj` matching `project-b` and handles trailing `/`)
-/// - `--tag`: exact element match via SQLite `json_each` (prevents `go` matching `golang` or `"` matching all)
-fn build_filter_clauses(
-    since_ts: Option<f64>,
-    agent: &Option<String>,
-    cwd: &Option<String>,
-    tag: &Option<String>,
-    params_out: &mut Vec<SqlValue>,
-) -> Vec<String> {
+mod context;
+mod decisions;
+mod reference;
+pub use context::{
+    candidate_kind, project_brief, project_context, ContextReport, IndexSnapshot, ProjectBrief,
+};
+pub use decisions::{
+    all_decision_pages, decision_page, filtered_inbox_page, inbox_defaults, inbox_page,
+    project_decisions, project_inbox, project_status, update_checkpoint, update_inbox,
+    update_inbox_in_scope, ChangeReason, CheckpointReceipt, DayCount, DecisionCursor, DecisionDays,
+    DecisionOverview, DecisionPage, DecisionReport, DecisionStatus, DecisionView, EmptyReason,
+    Event as DecisionEvent, EvidenceStats, InboxChange, InboxCoverage, InboxEmpty, InboxExcerpt,
+    InboxFilter, InboxId, InboxMatch, InboxQuery, InboxSummary, InboxUpdate, InboxView, ItemDetail,
+    Kind as DecisionKind, SnoozeUntil, StatusItem, TermCount, TermDiagnosis, TermReason,
+    UnshownReason, UnshownTerm,
+};
+pub(crate) use decisions::{refresh_inbox_spans, validate_checkpoints, validate_marks};
+pub use reference::{show_at, Reference};
+
+/// Default candidate count and text budget. Explicit limits override each independently.
+pub fn decision_defaults(deep: bool) -> (usize, usize) {
+    if deep {
+        (12, 6000)
+    } else {
+        (6, 2000)
+    }
+}
+
+struct SearchFilters<'a> {
+    range: DecisionRange,
+    agent: Option<&'a str>,
+    scope: Option<workspace::Scope>,
+    tag: Option<&'a str>,
+}
+
+/// Apply the same workspace, tag, client and time bounds to every candidate
+/// query, before ordering or pagination.
+fn build_filter_clauses(filters: &SearchFilters, params_out: &mut Vec<SqlValue>) -> Vec<String> {
     let mut clauses = Vec::new();
-    if let Some(st) = since_ts {
+    if let Some(st) = filters.range.since {
         params_out.push(SqlValue::Real(st));
         clauses.push(format!("s.end_ts >= ?{}", params_out.len()));
     }
-    if let Some(ref a) = agent {
+    // A session that crosses midnight can still contain relevant older turns.
+    if let Some(end) = filters.range.before {
+        params_out.push(SqlValue::Real(end.timestamp() as f64));
+        clauses.push(format!("s.start_ts < ?{}", params_out.len()));
+    }
+    if let Some(a) = filters.agent {
         let trimmed = a.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
             params_out.push(SqlValue::Text(trimmed));
             clauses.push(format!("lower(s.agent) = ?{}", params_out.len()));
         }
     }
-    if let Some(ref c) = cwd {
-        let norm = c.trim().replace('\\', "/").trim_matches('/').to_lowercase();
-        if !norm.is_empty() {
-            let needle = format!("/{norm}/");
-            params_out.push(SqlValue::Text(needle));
-            clauses.push(format!(
-                "instr('/' || trim(lower(replace(s.cwd, '\\', '/')), '/') || '/', ?{}) > 0",
-                params_out.len()
-            ));
-        }
+    if let Some(scope) = &filters.scope {
+        clauses.push(scope.clause(params_out));
     }
-    if let Some(ref t) = tag {
+    if let Some(t) = filters.tag {
         let trimmed = t.trim().to_lowercase();
         if !trimmed.is_empty() {
             params_out.push(SqlValue::Text(trimmed));
@@ -263,11 +347,10 @@ fn build_filter_clauses(
 fn run_fts_candidates(
     db: &Database,
     fts_query: &str,
-    since_ts: Option<f64>,
-    opts: &SearchOptions,
+    filters: &SearchFilters,
 ) -> Result<HashMap<i64, f64>> {
     let mut values = vec![SqlValue::Text(fts_query.to_string())];
-    let filters = build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut values);
+    let filters = build_filter_clauses(filters, &mut values);
     let filter_sql = filters
         .iter()
         .map(|f| format!(" AND {f}"))
@@ -290,96 +373,177 @@ fn run_fts_candidates(
     Ok(scores)
 }
 
-/// Use the same winning source as full mode. A discarded copy must never
-/// produce a result that the user cannot open.
-fn run_substring_fallback_candidates(
-    db: &Database,
-    raw_low: &str,
-    since_ts: Option<f64>,
-    opts: &SearchOptions,
-    scan_source_records: bool,
-) -> Result<Vec<i64>> {
-    let mut values = Vec::new();
-    let mut terms = Vec::new();
-    for piece in raw_low
-        .split(|c: char| c.is_whitespace() || ",，、;；".contains(c))
-        .filter(|s| !s.is_empty())
-        .take(6)
-    {
-        values.push(SqlValue::Text(piece.to_string()));
-        let idx = values.len();
-        let mut clause = format!(
-            "instr(lower(s.title), ?{idx}) > 0 OR instr(lower(s.prompts_json), ?{idx}) > 0
-             OR instr(lower(s.conclusions_json), ?{idx}) > 0 OR instr(lower(s.artifacts_json), ?{idx}) > 0
-             OR instr(lower(s.asst_tail_json), ?{idx}) > 0"
-        );
-        if scan_source_records {
-            clause.push_str(&format!(
-                " OR EXISTS (SELECT 1 FROM source_records sr
-                 WHERE sr.canonical_id = s.canonical_id AND sr.source_path = s.source_path
-                 AND (instr(lower(sr.prompts_json), ?{idx}) > 0 OR instr(lower(sr.asst_json), ?{idx}) > 0))"
-            ));
-        }
-        terms.push(clause);
-    }
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut clauses =
-        build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut values);
-    clauses.push(format!("({})", terms.join(" OR ")));
-    let sql = format!(
-        "SELECT s.doc_id FROM sessions s WHERE {}",
-        clauses.join(" AND ")
-    );
-    let mut stmt = db.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(&values), |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+#[derive(Default)]
+struct Candidate {
+    tier: u8,
+    bm25: f64,
+    coverage: usize,
+    symbols: usize,
 }
 
+/// A long session can accumulate many unrelated matches. Reward distinct
+/// concepts in its title or a single conclusion, without counting aliases
+/// twice. Short queries retain the strict all-concepts-first ordering.
+fn focus_score(
+    candidate: &Candidate,
+    groups: &[QueryConcept],
+    title: &str,
+    conclusions: &str,
+) -> usize {
+    let base = candidate.coverage * 2;
+    // A single literal title word must never tie a bilingual match for two
+    // different concepts, even when the question contains a third modifier.
+    if groups.len() < 3 || candidate.coverage < 2 {
+        return base;
+    }
+    let count = |text: &str| groups.iter().filter(|g| g.matches(text)).count();
+    let headline = count(title).min(2);
+    let local = conclusions.lines().map(count).max().unwrap_or(0).min(3);
+    base + 2 * headline + local.saturating_sub(1)
+}
+
+/// Count each concept once across all indexed chunks. Only candidate IDs that
+/// passed the SQL filters can receive votes. No source text is loaded here.
+fn count_concepts(
+    db: &Database,
+    groups: &[QueryConcept],
+    candidates: &mut HashMap<i64, Candidate>,
+) -> Result<()> {
+    if candidates.len() < 2 || (groups.len() == 1 && !groups[0].exact_symbol) {
+        return Ok(());
+    }
+    for group in groups {
+        let Some(query) = build_fts_or_query(&group.terms) else {
+            continue;
+        };
+        let mut sql = String::from(
+            "SELECT DISTINCT COALESCE(c.doc_id, sessions_fts.rowid)
+             FROM sessions_fts
+             LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
+             WHERE sessions_fts MATCH ?1",
+        );
+        let mut values = vec![query];
+        if group.exact_symbol && group.terms[0].contains(['.', '_', '-']) {
+            // unicode61 treats SQLITE_BUSY and “sqlite busy” as the same
+            // phrase. Check the indexed token spelling only for these matches.
+            sql.push_str(
+                " AND instr(replace(' ' || concat_ws(' ', title_tok, tags_tok, prompts_tok,
+                  conclusions_tok, artifacts_tok, body_tok) || ' ', '. ', ' '), ?2) > 0",
+            );
+            values.push(format!(" {} ", group.terms[0]));
+        }
+        let mut stmt = db.conn.prepare_cached(&sql)?;
+        let ids = stmt.query_map(rusqlite::params_from_iter(&values), |row| {
+            row.get::<_, i64>(0)
+        })?;
+        for doc_id in ids {
+            if let Some(candidate) = candidates.get_mut(&doc_id?) {
+                candidate.coverage += 1;
+                candidate.symbols += usize::from(group.exact_symbol);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Use the same winning source as full mode. A discarded copy must never
+/// produce a result that the user cannot open.
 pub fn run_search(
     cfg: &Config,
     kb_root: &Path,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchHit>, Vec<String>, Vec<String>)> {
-    let since_ts = parse_since_strict(opts.since.as_deref())?;
+    search(cfg, kb_root, opts, SearchMode::Search)
+}
+
+// The inbox needs only identity and effective workspace before opening
+// the selected source records. Do not also decode prompts and artifacts.
+fn recent_sessions(
+    db: &Database,
+    filters: &SearchFilters,
+    limit: usize,
+    offset_sql: i64,
+) -> Result<Vec<(i64, String, String)>> {
+    session_rows(db, filters, limit, offset_sql, None)
+}
+
+fn session_rows(
+    db: &Database,
+    filters: &SearchFilters,
+    limit: usize,
+    offset_sql: i64,
+    hints: Option<&[i64]>,
+) -> Result<Vec<(i64, String, String)>> {
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
+    let mut where_parts = build_filter_clauses(filters, &mut bind_vals);
+    if let Some(ids) = hints {
+        bind_vals.push(SqlValue::Text(serde_json::to_string(ids)?));
+        where_parts.push(format!(
+            "s.doc_id IN (SELECT value FROM json_each(?{}))",
+            bind_vals.len()
+        ));
+    }
+    bind_vals.push(SqlValue::Integer(limit as i64));
+    let lim_idx = bind_vals.len();
+    bind_vals.push(SqlValue::Integer(offset_sql));
+    let off_idx = bind_vals.len();
+    let where_sql = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_parts.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT s.doc_id, s.canonical_id, s.cwd FROM sessions s {where_sql}
+         ORDER BY s.end_ts DESC, s.canonical_id ASC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+    );
+    let mut stmt = db.conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&bind_vals), |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+enum SearchMode {
+    Search,
+    Context,
+    Decisions(DecisionRange),
+}
+
+fn search(
+    cfg: &Config,
+    kb_root: &Path,
+    opts: &SearchOptions,
+    mode: SearchMode,
+) -> Result<(Vec<SearchHit>, Vec<String>, Vec<String>)> {
+    let range = match mode {
+        SearchMode::Decisions(range) => range,
+        _ => DecisionRange::parse(opts.since.as_deref(), None)?,
+    };
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
     db.ensure_consistent_for_read(kb_root)?;
     let limit = opts.limit.clamp(1, 100);
     let offset = opts.offset;
     let offset_sql = i64::try_from(offset).map_err(|_| anyhow::anyhow!("offset is too large"))?;
+    let bindings = Bindings::load(&db)?;
+    let workspace = Workspace::new(cfg, opts.cwd.as_deref().unwrap_or_default());
+    let filters = SearchFilters {
+        range,
+        agent: opts.agent.as_deref(),
+        scope: workspace.scope(&db, &bindings)?,
+        tag: opts.tag.as_deref(),
+    };
 
     // Empty query -> direct filtered SQL pagination with LIMIT + OFFSET (never loads entire DB!)
     if opts.query.trim().is_empty() {
-        let mut bind_vals: Vec<SqlValue> = Vec::new();
-        let where_parts =
-            build_filter_clauses(since_ts, &opts.agent, &opts.cwd, &opts.tag, &mut bind_vals);
-        bind_vals.push(SqlValue::Integer(limit as i64));
-        let lim_idx = bind_vals.len();
-        bind_vals.push(SqlValue::Integer(offset_sql));
-        let off_idx = bind_vals.len();
-        let where_sql = if where_parts.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", where_parts.join(" AND "))
-        };
-        let sql = format!(
-            "SELECT s.doc_id FROM sessions s {where_sql} ORDER BY s.end_ts DESC, s.canonical_id ASC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
-        );
-        let mut stmt = db.conn.prepare(&sql)?;
-        let refs: Vec<&dyn rusqlite::ToSql> = bind_vals
-            .iter()
-            .map(|v| v as &dyn rusqlite::ToSql)
-            .collect();
-        let mut doc_ids = Vec::new();
-        for r in stmt.query_map(refs.as_slice(), |row| row.get::<_, i64>(0))? {
-            doc_ids.push(r?);
-        }
-        let map = db.load_sessions_by_doc_ids(&doc_ids)?;
+        let doc_ids = recent_sessions(&db, &filters, limit, offset_sql)?
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        let mut map = db.load_sessions_by_doc_ids(&doc_ids)?;
         let hits: Vec<SearchHit> = doc_ids
             .into_iter()
-            .filter_map(|id| map.get(&id).cloned())
+            .filter_map(|id| map.remove(&id))
             .map(|s| {
                 let snip = s
                     .conclusions
@@ -388,6 +552,7 @@ pub fn run_search(
                     .or_else(|| s.prompts.first().map(|p| clip_str(p, 200)))
                     .unwrap_or_default();
                 session_to_hit(
+                    &bindings,
                     s,
                     0,
                     0.0,
@@ -406,7 +571,12 @@ pub fn run_search(
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
     // Tie recency to the archive so the same two pages cannot drift between requests.
     let ref_ts = db.max_session_end_ts()?.max(1.0);
-    let expanded = tokenizer.expand_query(&opts.query);
+    let topic = match mode {
+        SearchMode::Decisions(_) => decisions::subject(&opts.query),
+        _ => opts.query.as_str(),
+    };
+    let expanded = tokenizer.expand_query(topic);
+    let groups = tokenizer.concepts(&expanded, opts.use_synonyms);
     let primary_terms = expanded.primary_terms;
     let synonym_terms = if opts.use_synonyms {
         expanded.synonym_terms
@@ -414,50 +584,97 @@ pub fn run_search(
         Vec::new()
     };
 
-    // Strict 3-tier candidate map: doc_id -> (tier: 3=primary FTS, 2=synonym FTS, 1=substring, raw_bm25)
     // Score the same set before slicing pages, including offsets beyond the first 1000 matches.
-    let mut cand_map: HashMap<i64, (u8, f64)> = HashMap::new();
+    let mut cand_map = HashMap::new();
 
     // Tier 3: Primary FTS5 BM25
     if let Some(fts_q) = build_fts_or_query(&primary_terms) {
-        for (doc_id, bm) in run_fts_candidates(&db, &fts_q, since_ts, opts)? {
-            let positive_bm = bm.max(0.0);
-            cand_map.insert(doc_id, (3, positive_bm));
+        for (doc_id, bm) in run_fts_candidates(&db, &fts_q, &filters)? {
+            cand_map.insert(
+                doc_id,
+                Candidate {
+                    tier: 3,
+                    bm25: bm.max(0.0),
+                    ..Default::default()
+                },
+            );
         }
     }
 
     // Tier 2: Synonym expansion FTS5 BM25
     if !synonym_terms.is_empty() {
         if let Some(syn_q) = build_fts_or_query(&synonym_terms) {
-            for (doc_id, bm) in run_fts_candidates(&db, &syn_q, since_ts, opts)? {
+            for (doc_id, bm) in run_fts_candidates(&db, &syn_q, &filters)? {
                 let positive_bm = bm.max(0.0);
                 cand_map
                     .entry(doc_id)
                     .and_modify(|e| {
-                        e.1 += positive_bm * 0.20;
+                        e.bm25 += positive_bm * 0.20;
                     })
-                    .or_insert((2, positive_bm));
+                    .or_insert(Candidate {
+                        tier: 2,
+                        bm25: positive_bm,
+                        ..Default::default()
+                    });
             }
         }
     }
 
-    // A lower tier can only appear after every FTS hit. Avoid scanning
-    // text if this page can be filled by the primary and synonym tiers.
     let raw_low = expanded.raw.to_lowercase();
+    let excluded =
+        decisions::outside_window(&db, cand_map.keys().copied(), range, &groups, &raw_low)?;
+    for id in &excluded {
+        cand_map.remove(id);
+    }
+    count_concepts(&db, &groups, &mut cand_map)?;
+    // A question such as "…后来做了哪些修改？" carries an action as
+    // well as a subject. Let it rank existing subject hits, without ever
+    // introducing an unrelated session that only mentions the action.
+    let question = (matches!(mode, SearchMode::Decisions(_))
+        && topic != opts.query.trim()
+        && cand_map.len() > limit)
+        .then(|| tokenizer.expand_query(&opts.query))
+        .filter(|full| full.primary_terms != primary_terms);
+    if let Some(full) = &question {
+        // Use one BM25 score per matching chunk. Summing independent
+        // maxima would reward two words from entirely different turns.
+        if let Some(query) = build_fts_or_query(&full.primary_terms) {
+            for (id, score) in run_fts_candidates(&db, &query, &filters)? {
+                if let Some(candidate) = cand_map.get_mut(&id) {
+                    candidate.bm25 = candidate.bm25.max(score);
+                }
+            }
+        }
+    }
+
+    // A substring fallback can only appear after every FTS hit. Avoid scanning
+    // text if this page can be filled by the primary and synonym tiers.
+    let question_low = question.as_ref().map(|q| q.raw.to_lowercase());
+    let phrase = question_low.as_deref().unwrap_or(&raw_low);
+    let scoring_terms = question
+        .as_ref()
+        .map_or(&primary_terms, |q| &q.primary_terms);
     if cand_map.len() < offset.saturating_add(limit) {
-        for doc_id in
-            run_substring_fallback_candidates(&db, &raw_low, since_ts, opts, cand_map.is_empty())?
-        {
-            cand_map.entry(doc_id).or_insert((1, 1.0));
+        let mut fallback = run_substring_fallback_candidates(
+            &db,
+            &raw_low,
+            &primary_terms,
+            &filters,
+            cand_map.is_empty(),
+        )?;
+        fallback.retain(|id| !excluded.contains(id) && !cand_map.contains_key(id));
+        let outside =
+            decisions::outside_window(&db, fallback.iter().copied(), range, &groups, &raw_low)?;
+        for doc_id in fallback.into_iter().filter(|id| !outside.contains(id)) {
+            cand_map.entry(doc_id).or_insert(Candidate {
+                tier: 1,
+                bm25: 1.0,
+                ..Default::default()
+            });
         }
     }
 
     let doc_ids: Vec<i64> = cand_map.keys().copied().collect();
-    let cwd_norm = opts
-        .cwd
-        .as_ref()
-        .map(|c| c.trim().replace('\\', "/").trim_matches('/').to_lowercase())
-        .filter(|s| !s.is_empty());
 
     // Keep only scores in memory across the full set. Defer source reads,
     // excerpt selection and output redaction until the page is known.
@@ -465,6 +682,8 @@ pub fn run_search(
         doc_id: i64,
         canonical_id: String,
         end: f64,
+        symbols: usize,
+        coverage: usize,
         tier: u8,
         score: f64,
         bm25: f64,
@@ -474,7 +693,7 @@ pub fn run_search(
     let mut scored = Vec::with_capacity(cand_map.len());
     for batch in doc_ids.chunks(256) {
         for s in db.load_sessions_by_doc_ids(batch)?.into_values() {
-            let (tier, raw_bm25) = cand_map[&s.doc_id];
+            let candidate = &cand_map[&s.doc_id];
             let title_low = s.title.to_lowercase();
             let prompts_low = s.prompts.join("\n").to_lowercase();
             let concl_low = s
@@ -485,13 +704,13 @@ pub fn run_search(
                 .join("\n");
             let tags_low = s.tags.join(" ").to_lowercase();
             let mut bonus = 1.0;
-            if title_low.contains(&raw_low) {
+            if title_low.contains(phrase) {
                 bonus += 0.60;
-            } else if prompts_low.contains(&raw_low) || concl_low.contains(&raw_low) {
+            } else if prompts_low.contains(phrase) || concl_low.contains(phrase) {
                 bonus += 0.25;
             }
-            if !primary_terms.is_empty()
-                && primary_terms.iter().all(|t| {
+            if !scoring_terms.is_empty()
+                && scoring_terms.iter().all(|t| {
                     [&title_low, &prompts_low, &concl_low, &tags_low]
                         .iter()
                         .any(|field| field.contains(t.as_str()))
@@ -500,17 +719,8 @@ pub fn run_search(
                 bonus += 0.35;
             }
 
-            let cwd_boost = match &cwd_norm {
-                Some(target) => {
-                    let s_cwd = s.cwd.replace('\\', "/").trim_matches('/').to_lowercase();
-                    if s_cwd == *target {
-                        1.15
-                    } else {
-                        1.0
-                    }
-                }
-                None => 1.0,
-            };
+            let cwd = bindings.get(&s.canonical_id).unwrap_or(&s.cwd);
+            let cwd_boost = if workspace.exact(cwd) { 1.15 } else { 1.0 };
 
             let age_days = ((ref_ts - s.end).max(0.0)) / 86400.0;
             let recency_boost = 1.0 + 0.35 * (-age_days / 90.0).exp();
@@ -519,41 +729,124 @@ pub fn run_search(
                 doc_id: s.doc_id,
                 canonical_id: s.canonical_id,
                 end: s.end,
-                tier,
-                score: raw_bm25 * bonus * recency_boost * cwd_boost,
-                bm25: raw_bm25,
+                symbols: candidate.symbols,
+                coverage: focus_score(candidate, &groups, &title_low, &concl_low),
+                tier: candidate.tier,
+                score: candidate.bm25 * bonus * recency_boost * cwd_boost,
+                bm25: candidate.bm25,
                 recency: (recency_boost * 100.0).round() / 100.0,
                 cwd: cwd_boost,
             });
         }
     }
     scored.sort_unstable_by(|a, b| {
-        b.tier
-            .cmp(&a.tier)
+        b.symbols
+            .cmp(&a.symbols)
+            .then_with(|| b.coverage.cmp(&a.coverage))
+            .then_with(|| b.tier.cmp(&a.tier))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| b.end.total_cmp(&a.end))
             .then_with(|| a.canonical_id.cmp(&b.canonical_id))
     });
 
-    let page = scored
+    let pool = match mode {
+        SearchMode::Context => 8,
+        SearchMode::Decisions(_) => 24,
+        SearchMode::Search => limit,
+    };
+    let mut page = scored
         .into_iter()
         .skip(offset)
-        .take(limit)
+        .take(pool)
         .collect::<Vec<_>>();
     let ids = page.iter().map(|r| r.doc_id).collect::<Vec<_>>();
     let mut sessions = db.load_sessions_by_doc_ids(&ids)?;
+    if matches!(mode, SearchMode::Context) {
+        // Consider a correction just outside a small context limit, without
+        // loading extra transcripts or changing the public search ordering.
+        page.sort_by_cached_key(|rank| {
+            std::cmp::Reverse(
+                sessions
+                    .get(&rank.doc_id)
+                    .and_then(|s| context::latest_update(s, &groups, &raw_low)),
+            )
+        });
+        page.truncate(limit);
+    } else if matches!(mode, SearchMode::Decisions(_)) && page.len() > limit {
+        // Preserve the strongest lexical matches, then prefer conclusions
+        // and corrections over incidental mentions.
+        page[limit / 3..].sort_by_cached_key(|rank| {
+            let priority = sessions
+                .get(&rank.doc_id)
+                .map(|s| decisions::priority(s, &groups, &raw_low, range));
+            std::cmp::Reverse((rank.symbols, priority))
+        });
+        // For a question about changes reserve at most one slot for a
+        // directly matching implementation. Never add an out-of-scope ID.
+        let suffix = &opts.query.trim()[topic.len()..];
+        if ["修改", "改动", "实施", "实现", "更新", "修复"]
+            .iter()
+            .any(|verb| suffix.contains(verb))
+        {
+            let candidates = page
+                .iter()
+                .enumerate()
+                .filter_map(|(rank, hit)| sessions.get(&hit.doc_id).map(|s| (rank, s)));
+            if let Some(i) =
+                decisions::implementation_rank(&db, candidates, &groups, &raw_low, range)?
+            {
+                if i >= limit {
+                    page.swap(limit - 1, i);
+                }
+            }
+        } else if suffix.is_empty()
+            && groups.len() == 1
+            && limit > 1
+            && sessions.get(&page[limit - 1].doc_id).is_some_and(|s| {
+                decisions::priority(s, &groups, &raw_low, range) == decisions::Priority::Mention
+            })
+        {
+            // A bare topic can have dozens of similar mentions. Spend at
+            // most one non-conclusion slot on a directly verified short turn.
+            let ids: Vec<_> = page.iter().map(|hit| hit.doc_id).collect();
+            if let Some(i) = decisions::short_check_rank(&db, &ids, &sessions, &raw_low, range)? {
+                if i >= limit && page[i].symbols >= page[limit - 1].symbols {
+                    page.swap(limit - 1, i);
+                }
+            }
+        }
+        page.truncate(limit);
+    }
     let terms = collect_search_terms(&raw_low, &primary_terms, &synonym_terms);
     let mut results = Vec::with_capacity(page.len());
     for rank in page {
         let Some(s) = sessions.remove(&rank.doc_id) else {
             continue;
         };
+        // Project reports read the winning source once, in their own evidence
+        // pass. Do not scan a long transcript here for an unused snippet.
+        if !matches!(mode, SearchMode::Search) {
+            results.push(session_to_hit(
+                &bindings,
+                s,
+                rank.tier,
+                rank.score,
+                rank.bm25,
+                rank.recency,
+                rank.cwd,
+                Vec::new(),
+                String::new(),
+                String::new(),
+            ));
+            continue;
+        }
         let source = db.load_winning_source_record(&s.canonical_id)?;
-        let found = source
-            .as_ref()
-            .and_then(|rec| source_matches(rec, &terms, 1).into_iter().next());
+        let found = source.as_ref().and_then(|rec| {
+            let hit = source_matches(rec, &terms, 1).into_iter().next()?;
+            Some(snippet::corrected_value(rec, &hit, &raw_low, &primary_terms).unwrap_or(hit))
+        });
         let (field, snippet) = if let Some(m) = &found {
-            (m.role.to_string(), m.excerpt(240))
+            (m.role.to_string(), m.snippet(&raw_low, &primary_terms))
         } else {
             extract_best_snippet(&s, &terms)
         };
@@ -579,6 +872,7 @@ pub fn run_search(
             )
             .collect();
         let mut hit = session_to_hit(
+            &bindings,
             s,
             rank.tier,
             rank.score,
@@ -589,7 +883,11 @@ pub fn run_search(
             field,
             snippet,
         );
-        hit.match_location = found.map(|m| m.location());
+        if let Some(m) = found {
+            let location = m.location();
+            hit.reference = Some(reference::seal(&hit.canonical_id, &location, m.text));
+            hit.match_location = Some(location);
+        }
         results.push(hit);
     }
 
@@ -602,7 +900,7 @@ fn collect_search_terms(raw_low: &str, primary: &[String], synonyms: &[String]) 
     if !trimmed.is_empty() {
         terms.push(trimmed.to_string());
         for piece in trimmed.split_whitespace().take(8) {
-            if !piece.is_empty() && !terms.iter().any(|t| t == piece) {
+            if !piece.is_empty() && !question_filler(piece) && !terms.iter().any(|t| t == piece) {
                 terms.push(piece.to_string());
             }
         }
@@ -625,6 +923,14 @@ struct SourceMatch<'a> {
 }
 
 impl SourceMatch<'_> {
+    fn value(&self) -> String {
+        self.text
+            .chars()
+            .skip(self.start)
+            .take(self.length)
+            .collect()
+    }
+
     fn location(&self) -> String {
         format!("{} #{} @ char {}", self.role, self.index, self.start)
     }
@@ -669,15 +975,57 @@ fn source_matches<'a>(
     terms: &[String],
     limit: usize,
 ) -> Vec<SourceMatch<'a>> {
+    let mut selected: Vec<_> = requested_artifacts(rec, terms, limit)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    if selected.len() >= limit {
+        return selected;
+    }
+    let matches = text_matches(rec, terms, limit);
+    if selected.is_empty() {
+        return matches;
+    }
+    for m in matches {
+        if !selected
+            .iter()
+            .any(|hit| hit.role == m.role && hit.index == m.index)
+        {
+            selected.push(m);
+            if selected.len() == limit {
+                break;
+            }
+        }
+    }
+    selected
+}
+
+fn text_matches<'a>(
+    rec: &'a SourceRecordRow,
+    terms: &[String],
+    limit: usize,
+) -> Vec<SourceMatch<'a>> {
     let mut found = Vec::new();
+    let mut phases = vec![Phase::Unknown; rec.asst.len()];
+    for turn in &rec.timeline {
+        if turn.role == Role::Assistant {
+            if let Some(phase) = phases.get_mut(turn.index) {
+                *phase = turn.phase;
+            }
+        }
+    }
     for (role, messages) in [("prompt", &rec.prompts), ("assistant", &rec.asst)] {
         for (index, text) in messages.iter().enumerate() {
             let folded = text.to_lowercase();
-            let mut count = 0;
+            let mut count = 0usize;
             let mut best = None;
+            let mut first = usize::MAX;
+            let mut last = 0;
             for (i, term) in terms.iter().enumerate() {
                 if let Some(byte) = folded.find(term) {
                     count += 1;
+                    first = first.min(byte);
+                    last = last.max(byte);
                     // Prefer the entire literal query over its identifiers and synonyms.
                     let key = (i == 0, term.chars().count(), std::cmp::Reverse(byte));
                     best = Some(best.map_or(key, |current| std::cmp::max(current, key)));
@@ -688,8 +1036,27 @@ fn source_matches<'a>(
             }
             if let Some((exact, length, std::cmp::Reverse(byte))) = best {
                 let start = match_position(text, &folded, byte);
+                // A progress message is a useful fallback, but a completed
+                // answer with comparable coverage is better reading material.
+                let assistant = role == "assistant";
+                let final_answer = assistant && phases[index] == Phase::FinalAnswer;
+                let progress = assistant
+                    && (phases[index] == Phase::Commentary
+                        || text.starts_with("[external_agent_tool_"));
+                // A long transcript can mention every keyword in unrelated
+                // sections. Allow a focused answer with similar coverage to win.
+                if count >= 4 && last - first > 4096 {
+                    count -= 2;
+                }
                 found.push((
-                    (exact, count, length),
+                    (
+                        exact,
+                        !progress,
+                        count + usize::from(final_answer),
+                        length,
+                        final_answer,
+                        if final_answer { index } else { 0 },
+                    ),
                     SourceMatch {
                         role,
                         index,
@@ -703,6 +1070,21 @@ fn source_matches<'a>(
     }
     found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     found.into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
+fn requested_artifacts<'a>(
+    rec: &'a SourceRecordRow,
+    terms: &[String],
+    limit: usize,
+) -> Vec<(&'static str, SourceMatch<'a>)> {
+    let Some(raw) = terms.first() else {
+        return Vec::new();
+    };
+    let kinds = artifacts::requested(raw);
+    if kinds.is_empty() {
+        return Vec::new();
+    }
+    artifacts::locate(rec, &kinds, terms, limit)
 }
 
 fn centered_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
@@ -769,6 +1151,7 @@ fn extract_best_snippet(s: &StoredSession, terms: &[String]) -> (String, String)
 
 #[allow(clippy::too_many_arguments)]
 fn session_to_hit(
+    bindings: &Bindings,
     s: StoredSession,
     tier: u8,
     score: f64,
@@ -779,6 +1162,9 @@ fn session_to_hit(
     match_field: String,
     snippet: String,
 ) -> SearchHit {
+    let manual = bindings.get(&s.canonical_id);
+    let cwd = Redactor::redact_inplace(manual.unwrap_or(&s.cwd));
+    let original_cwd = manual.map(|_| Redactor::redact_inplace(&s.cwd));
     SearchHit {
         tier,
         score,
@@ -789,7 +1175,8 @@ fn session_to_hit(
         canonical_id: s.canonical_id,
         agent: s.agent,
         title: Redactor::redact_inplace(&s.title),
-        cwd: Redactor::redact_inplace(&s.cwd),
+        cwd,
+        original_cwd,
         start: s.start,
         end: s.end,
         msgs: s.msgs,
@@ -800,6 +1187,7 @@ fn session_to_hit(
         match_field,
         snippet: Redactor::redact_inplace(&snippet),
         match_location: None,
+        reference: None,
         raw_path: s.raw_md_path,
         matched_terms,
     }
@@ -857,7 +1245,17 @@ pub fn show_session_configured(
         s.msgs,
         s.tokens
     ));
-    if !s.cwd.is_empty() {
+    let bindings = Bindings::load(&db)?;
+    let manual = bindings.get(&s.canonical_id);
+    if let Some(cwd) = manual {
+        out.push_str(&format!("- **Workspace**: `{cwd}`（手动指定）\n"));
+        let original = if s.cwd.is_empty() {
+            "未记录"
+        } else {
+            &s.cwd
+        };
+        out.push_str(&format!("- **原始目录**: `{original}`\n"));
+    } else if !s.cwd.is_empty() {
         out.push_str(&format!("- **Workspace**: `{}`\n", s.cwd));
     }
     if !s.tags.is_empty() {
@@ -875,7 +1273,11 @@ pub fn show_session_configured(
                 out.push_str("- （未抽取到显式标记结论，可用 `--mode summary` 查看原请求）\n");
             } else {
                 for c in &s.conclusions {
-                    out.push_str(&format!("- [{}] {}\n", c.kind, c.text));
+                    let origin = c
+                        .origin
+                        .map(|turn| format!(" · {} #{}", turn.label(), turn.index))
+                        .unwrap_or_default();
+                    out.push_str(&format!("- [{}{}] {}\n", c.kind, origin, c.text));
                 }
             }
             if !s.artifacts.is_empty() {
@@ -883,6 +1285,17 @@ pub fn show_session_configured(
                 for a in &s.artifacts {
                     out.push_str(&format!("- `{}` `{}`\n", a.kind, a.value));
                 }
+            }
+        }
+        "timeline" => {
+            if let Some(rec) = db.load_winning_source_record(&s.canonical_id)? {
+                let body = context::timeline(cfg, &rec, &s, query, max_tokens);
+                let project = manual
+                    .map(|cwd| format!(" · 手动归属 `{cwd}`"))
+                    .unwrap_or_default();
+                out = format!("{}{project}\n{body}", s.canonical_id);
+            } else {
+                out.push_str("缺少消息来源，无法恢复时间顺序。\n");
             }
         }
         "full" => {
@@ -922,7 +1335,11 @@ pub fn show_session_configured(
                 let raw_full = kb_root.join(&s.raw_md_path);
                 if raw_full.is_file() {
                     let text = fs::read_to_string(&raw_full)?;
-                    out = text;
+                    if manual.is_some() {
+                        out.push_str(&text);
+                    } else {
+                        out = text;
+                    }
                 } else {
                     append_summary_sections(&mut out, &s, true);
                 }
@@ -1120,7 +1537,12 @@ pub fn format_search_report(
             h.canonical_id
         ));
         if !h.cwd.is_empty() {
-            out.push_str(&format!("   cwd: {}\n", h.cwd));
+            let note = if h.original_cwd.is_some() {
+                "（手动指定）"
+            } else {
+                ""
+            };
+            out.push_str(&format!("   cwd: {}{note}\n", h.cwd));
         }
         if !h.tags.is_empty() {
             out.push_str(&format!("   topics: {}\n", h.tags.join(", ")));
@@ -1128,7 +1550,7 @@ pub fn format_search_report(
         if !h.matched_terms.is_empty() {
             out.push_str(&format!("   matched: {}\n", h.matched_terms.join(", ")));
         }
-        if let Some(ref loc) = h.match_location {
+        if let Some(loc) = h.reference.as_ref().or(h.match_location.as_ref()) {
             out.push_str(&format!("   location: {loc}\n"));
         }
         if !h.snippet.is_empty() {
@@ -1137,7 +1559,7 @@ pub fn format_search_report(
         out.push('\n');
     }
     out.push_str(&format!(
-        "提示：使用 `engram show <id> --mode conclusions` 查看完整结论，或 `--mode full --query <关键词>` 定位已归档正文。（{}）\n",
+        "使用 `engram show <id> --at '<location>'` 回查原文，或用 `--mode conclusions` 查看结论。（{}）\n",
         now_str()
     ));
     out

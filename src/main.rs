@@ -17,7 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+mod bench_quality;
 mod dsh_install;
+mod eval;
+mod memory_cli;
+mod privacy_cli;
+mod workspace_cli;
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +41,92 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(clap::Args)]
+struct EvidenceArgs {
+    /// Workspace root or configured alias (default: current directory)
+    #[arg(long, default_value = ".")]
+    cwd: String,
+    /// Time range filter e.g. 30d, 2w, 6m, 2026-01-01
+    #[arg(long)]
+    since: Option<String>,
+    /// Filter by client agent name
+    #[arg(long)]
+    agent: Option<String>,
+    /// Continue from a previous page using the same search conditions and view.
+    #[arg(long)]
+    cursor: Option<recall::DecisionCursor>,
+    /// Estimated text budget (normally 2000, 6000 with --deep, capped at 12000)
+    #[arg(long)]
+    max_tokens: Option<usize>,
+    /// Bypass the dormant gate only when explicitly requested
+    #[arg(long)]
+    force_gate: bool,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+#[group(multiple = false, conflicts_with_all = ["state", "view", "since_last", "cursor", "max_tokens", "profile", "reason", "summary", "item", "show_ids", "compact", "query", "all_terms", "any_term"])]
+struct InboxActions {
+    /// Mark this item as personally checked. This leaves the historical evidence intact.
+    #[arg(long, value_name = "ID")]
+    check: Option<recall::InboxId>,
+    /// Snooze this item until the time given by --until.
+    #[arg(long, value_name = "ID", requires = "until")]
+    later: Option<recall::InboxId>,
+    /// Ignore this item.
+    #[arg(long, value_name = "ID")]
+    ignore: Option<recall::InboxId>,
+    /// Remove this item's personal mark.
+    #[arg(long, value_name = "ID")]
+    clear: Option<recall::InboxId>,
+    /// Undo the last change to this item's personal mark.
+    #[arg(long, value_name = "ID")]
+    undo: Option<recall::InboxId>,
+    /// Save a checkpoint for the entire current project window, across all pages.
+    #[arg(long)]
+    checkpoint: bool,
+    /// Undo the last checkpoint for the same project and filters.
+    #[arg(long)]
+    undo_checkpoint: bool,
+}
+
+impl InboxActions {
+    fn change(
+        self,
+        until: Option<recall::SnoozeUntil>,
+    ) -> Option<(recall::InboxId, recall::InboxChange)> {
+        use recall::InboxChange::{Check, Clear, Ignore, Later, Undo};
+        self.check
+            .map(|id| (id, Check))
+            .or_else(|| self.later.zip(until).map(|(id, time)| (id, Later(time))))
+            .or_else(|| self.ignore.map(|id| (id, Ignore)))
+            .or_else(|| self.clear.map(|id| (id, Clear)))
+            .or_else(|| self.undo.map(|id| (id, Undo)))
+    }
+}
+
+enum EvidenceView {
+    Decisions {
+        query: String,
+        view: recall::DecisionView,
+        before: Option<String>,
+    },
+    Inbox {
+        filter: recall::InboxFilter,
+        profile: bool,
+    },
+    UpdateInbox {
+        id: recall::InboxId,
+        change: recall::InboxChange,
+        catch_up: bool,
+    },
+    Checkpoint {
+        undo: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -90,6 +181,24 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Back up the complete knowledge base into a new directory (JSON receipt)
+    Backup { dest: PathBuf },
+    /// Verify a backup and restore it into a new directory (JSON receipt)
+    Restore {
+        source: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Preview a build in an isolated copy and report migration changes as JSON
+    UpgradeCheck,
+    /// List, assign or correct local session workspaces
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_cli::Action,
+        /// Emit machine-readable JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Search conversations via SQLite FTS5 BM25 + bilingual synonym expansion
     Search {
         /// Search query (leave empty to list recent sessions)
@@ -125,15 +234,164 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show local totals, explicitly record a lookup outcome or reset counts (JSON)
+    Feedback {
+        #[arg(long, value_enum, conflicts_with = "clear")]
+        outcome: Option<engram::feedback::Outcome>,
+        /// How many lookups were needed (defaults to one)
+        #[arg(long,requires="outcome",value_parser=clap::value_parser!(u32).range(1..))]
+        calls: Option<u32>,
+        /// The user needed to explain previously given context again
+        #[arg(long, requires = "outcome")]
+        repeated: bool,
+        /// Clear only the local counters
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Preview or apply local exclusions and forgotten sessions (JSON)
+    Privacy {
+        #[command(subcommand)]
+        action: privacy_cli::Action,
+    },
+    /// Review, confirm, change and forget long-term project memories (JSON)
+    Memory(memory_cli::MemoryArgs),
+    /// Choose a single project lookup from a natural question or explicit intent
+    Recall {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        #[arg(long, value_enum, default_value = "auto")]
+        intent: recall::Intent,
+        /// Estimated text budget (default 2000 for decisions, 1200 otherwise)
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long)]
+        force_gate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume a project from archived requests, decisions and pending checks
+    Context {
+        /// Include a cross-session handoff and check local Git and package metadata
+        #[arg(long)]
+        brief: bool,
+        /// Optional search keywords (default: recent sessions)
+        #[arg(default_value = "")]
+        query: String,
+        /// Workspace root or configured alias (default: current directory)
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        /// Number of sessions (1-8)
+        #[arg(long, default_value_t = 3)]
+        limit: usize,
+        /// Estimated text budget (capped at 12000)
+        #[arg(long, default_value_t = 1200)]
+        max_tokens: usize,
+        #[arg(long)]
+        force_gate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trace one project's requests, decisions, corrections, commits, checks and open issues in time order. Verify historical evidence before relying on it.
+    Decisions {
+        /// Required topic, keywords or technical identifier
+        query: String,
+        #[command(flatten)]
+        evidence: EvidenceArgs,
+        /// Limit the timeline or overview to evidence before local midnight at the start of this date. Excludes that day. Can be combined with --since.
+        #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "status")]
+        before: Option<String>,
+        /// Default to 12 sessions and 6000 tokens. Explicit limits take precedence.
+        #[arg(long)]
+        deep: bool,
+        /// Group historical evidence by item and show its last reported status.
+        #[arg(long)]
+        status: bool,
+        /// Count all seven timeline categories without quotes. Omit --overview and --by-day when reading evidence with --kind.
+        #[arg(long, conflicts_with_all = ["status", "kind", "cursor"])]
+        overview: bool,
+        /// With --overview, count evidence from candidate sessions by local date, newest first. Date filters reselect sessions and can change the counts.
+        #[arg(long, requires = "overview")]
+        by_day: bool,
+        /// Filter the timeline. Repeat --kind to combine request, decision, user_update, implementation, verification, pending or artifact.
+        #[arg(long, conflicts_with = "status")]
+        kind: Vec<recall::DecisionKind>,
+        /// Number of candidate sessions (1-12, normally 6)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=12))]
+        limit: Option<u8>,
+    },
+    /// Review project follow-ups and manage personal marks and checkpoints.
+    Inbox {
+        #[command(flatten)]
+        evidence: EvidenceArgs,
+        /// Match a literal phrase in any evidence for the item, ignoring case (1-128 characters).
+        #[arg(long)]
+        query: Option<String>,
+        /// Require every whitespace-separated literal in the same statement, in any order.
+        #[arg(long, requires = "query")]
+        all_terms: bool,
+        /// Explicitly match any whitespace-separated literal. Never enabled automatically.
+        #[arg(long, requires = "query", conflicts_with = "all_terms")]
+        any_term: bool,
+        /// Select one historical status (pending, changed, reported_done, uncertain, verified or decided).
+        #[arg(long)]
+        state: Option<recall::DecisionStatus>,
+        /// Show active, marked, review, all or changes. Defaults to all for --query or --item, otherwise active.
+        #[arg(long)]
+        view: Option<recall::InboxView>,
+        /// Read changes since the last checkpoint without advancing it (alias for --view changes).
+        #[arg(long, conflicts_with = "view")]
+        since_last: bool,
+        /// Include changed sessions outside the recent window. Requires a checkpoint with session fingerprints.
+        #[arg(long, conflicts_with_all = ["checkpoint","undo_checkpoint"])]
+        catch_up: bool,
+        /// Filter changes by new_item, new_pending, user_update, updated or due.
+        #[arg(long)]
+        reason: Option<recall::ChangeReason>,
+        /// Page through all matching items with IDs, evidence counts and short previews.
+        #[arg(long, conflicts_with_all = ["summary", "item"])]
+        compact: bool,
+        /// Show totals, priority follow-ups and one source per representative item.
+        #[arg(long, conflicts_with = "cursor")]
+        summary: bool,
+        /// Read one exact item revision in chronological order, including its current personal mark.
+        #[arg(long, value_name = "ID", conflicts_with = "summary")]
+        item: Option<recall::InboxId>,
+        /// Include item IDs in the text list. Compact lists, summaries and item histories already show them.
+        #[arg(long)]
+        show_ids: bool,
+        /// Include read-side timings in microseconds (requires --json).
+        #[arg(long, requires = "json")]
+        profile: bool,
+        #[command(flatten)]
+        actions: InboxActions,
+        /// Required with --later. Use a duration such as 7d or a future RFC3339 timestamp.
+        #[arg(long, requires = "later")]
+        until: Option<recall::SnoozeUntil>,
+        /// Default to 64 sessions and 6000 tokens. Explicit limits take precedence.
+        #[arg(long)]
+        deep: bool,
+        /// Recent session window (1-64, normally 24). With --catch-up also controls the database batch size.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+        limit: Option<u8>,
+    },
     /// Show a historical session with an estimated token budget and rule-based redaction
     Show {
         session_id: String,
-        /// summary | conclusions | full
-        #[arg(long, default_value = "summary")]
-        mode: String,
-        /// Optional keywords to locate and show matching turns first in full mode
+        /// summary | conclusions | full | timeline (defaults to timeline with --at, summary otherwise)
+        #[arg(long)]
+        mode: Option<String>,
+        /// Optional keywords to locate and show matching turns first in full or timeline mode
         #[arg(long)]
         query: Option<String>,
+        /// Open a timeline reference such as "assistant #2 @ char 40" or "prompt #0 @ char 0", optionally with its ~checksum. Omit --query.
+        #[arg(long, value_name = "REFERENCE")]
+        at: Option<String>,
         /// Estimated token budget limit (default 1500, capped at 12000)
         #[arg(long, default_value_t = 1500)]
         max_tokens: usize,
@@ -193,6 +451,25 @@ enum Commands {
     },
     /// Start JSON-RPC 2.0 stdio MCP server
     Mcp,
+    /// Replay local questions on the current snapshot, without refreshing it
+    Eval {
+        /// Private JSON suite containing questions and expected evidence
+        file: PathBuf,
+        /// Score project decisions, corrections, verification and citations
+        #[arg(long)]
+        decisions: bool,
+        /// Score all available decision pages. MCP timing still covers the first page.
+        #[arg(long, requires = "decisions")]
+        all_pages: bool,
+        /// Timed MCP passes, after warmup
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=20))]
+        rounds: u8,
+        /// Exit with code 1 after reporting any unmet expectation
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a self-contained synthetic benchmark measuring cold build, incremental refresh, and FTS5 recall latency
     Bench {
         /// Number of synthetic sessions to generate
@@ -248,6 +525,33 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Commands::Bench { .. } => unreachable!(),
+        Commands::Backup { dest } => print_receipt(&engram::maintenance::backup(&kb_root, &dest)?),
+        Commands::Restore { source, to } => {
+            print_receipt(&engram::maintenance::restore(&source, &to)?)
+        }
+        Commands::UpgradeCheck => {
+            let report = engram::maintenance::check(&cfg, &kb_root)?;
+            let _ = print_receipt(&report)?;
+            Ok(if report.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Eval {
+            file,
+            decisions,
+            all_pages,
+            rounds,
+            strict,
+            json,
+        } => {
+            if decisions {
+                eval::decisions::run(&cfg, &kb_root, &file, rounds, strict, json, all_pages)
+            } else {
+                eval::run(&cfg, &kb_root, &file, rounds, strict, json)
+            }
+        }
 
         Commands::Init { no_build, json } => {
             if cli.kb.is_some() {
@@ -606,6 +910,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Workspace { action, json } => {
+            workspace_cli::run(&cfg, &kb_root, action, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Search {
             query,
             since,
@@ -625,7 +934,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if max_tokens == 0 {
                 bail!("--max-tokens must be >= 1");
             }
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, Some("hits"))? {
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &["hits"])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -647,36 +956,221 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     force_gate,
                 },
             )?;
+            let snapshot = recall::IndexSnapshot::read(&cfg, &kb_root)?;
             let elapsed = t0.elapsed().as_millis();
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
                     "elapsed_ms": elapsed,
+                    "checked_at": snapshot.checked_at,
+                    "has_unindexed_changes": snapshot.has_unindexed_changes,
                     "primary_terms": primary,
                     "synonym_terms": synonyms,
                     "hits": hits
                 }))?)?;
             } else {
-                let report = format_search_report(&hits, &primary, &synonyms, elapsed);
+                let report =
+                    snapshot.notice() + &format_search_report(&hits, &primary, &synonyms, elapsed);
                 write_stdout(&enforce_token_budget(&report, clamped_tokens))?;
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Feedback {
+            outcome,
+            calls,
+            repeated,
+            clear,
+        } => {
+            let report = if outcome.is_some() || clear {
+                engram::feedback::record(&kb_root, outcome, calls.unwrap_or(1), repeated)?
+            } else {
+                engram::feedback::stats(&kb_root)?
+            };
+            print_receipt(&report)
+        }
+        Commands::Privacy { action } => action.run(&cfg, &kb_root),
+        Commands::Memory(args) => args.run(&cfg, &kb_root),
+        Commands::Recall {
+            query,
+            cwd,
+            intent,
+            max_tokens,
+            force_gate,
+            json,
+        } => {
+            let request =
+                recall::Request::new(&cfg, &cwd, &query, intent, max_tokens.map(|n| n.min(12000)))?;
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &[])? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
+            let answer = request.run(&cfg, &kb_root)?;
+            if json {
+                return print_receipt(&answer);
+            }
+            write_stdout(&answer.text)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Context {
+            brief,
+            query,
+            cwd,
+            since,
+            agent,
+            limit,
+            max_tokens,
+            force_gate,
+            json,
+        } => {
+            let key = if brief { "items" } else { "sessions" };
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &[key])? {
+                ControlFlow::Continue(lock) => lock,
+                ControlFlow::Break(code) => return Ok(code),
+            };
+            let budget = max_tokens.min(12_000);
+            let opts = SearchOptions {
+                query,
+                cwd: Some(cwd),
+                since,
+                agent,
+                limit,
+                force_gate,
+                ..SearchOptions::default()
+            };
+            if brief {
+                let report = recall::project_brief(&cfg, &kb_root, &opts, budget)?;
+                if json {
+                    return print_receipt(&report);
+                }
+                write_stdout(&report.render(budget))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let report = recall::project_context(&cfg, &kb_root, &opts, budget)?;
+            if json {
+                writeln_stdout(&serde_json::to_string_pretty(&report)?)?;
+            } else {
+                write_stdout(&report.render(budget))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Decisions {
+            query,
+            evidence,
+            before,
+            deep,
+            status,
+            overview,
+            by_day,
+            kind,
+            limit,
+        } => evidence.run(
+            &cfg,
+            &kb_root,
+            EvidenceView::Decisions {
+                query,
+                before,
+                view: if status {
+                    recall::DecisionView::Status
+                } else if by_day {
+                    recall::DecisionView::ByDay
+                } else if overview {
+                    recall::DecisionView::Overview
+                } else {
+                    recall::DecisionView::TimelineKinds(kind.into_iter().collect())
+                },
+            },
+            deep,
+            limit,
+        ),
+
+        Commands::Inbox {
+            evidence,
+            query,
+            all_terms,
+            any_term,
+            state,
+            view,
+            since_last,
+            catch_up,
+            reason,
+            summary,
+            compact,
+            item,
+            show_ids,
+            profile,
+            actions,
+            until,
+            deep,
+            limit,
+        } => {
+            let request = if actions.checkpoint || actions.undo_checkpoint {
+                EvidenceView::Checkpoint {
+                    undo: actions.undo_checkpoint,
+                }
+            } else if let Some((id, change)) = actions.change(until) {
+                EvidenceView::UpdateInbox {
+                    id,
+                    change,
+                    catch_up,
+                }
+            } else {
+                let view = if since_last {
+                    Some(recall::InboxView::Changes)
+                } else {
+                    view
+                };
+                EvidenceView::Inbox {
+                    filter: recall::InboxFilter::new(view, state, reason, catch_up)?
+                        .with_summary(summary)
+                        .with_compact(compact)
+                        .with_query(
+                            query
+                                .as_deref()
+                                .map(|q| recall::InboxQuery::from_flags(q, all_terms, any_term))
+                                .transpose()?,
+                        )
+                        .with_item(item, show_ids),
+                    profile,
+                }
+            };
+            evidence.run(&cfg, &kb_root, request, deep, limit)
         }
 
         Commands::Show {
             session_id,
             mode,
             query,
+            at,
             max_tokens,
             unlimited,
             force_gate,
         } => {
-            if !matches!(mode.as_str(), "summary" | "conclusions" | "full") {
-                bail!("--mode must be one of: summary, conclusions, full (got `{mode}`)");
+            if session_id.trim().is_empty() {
+                bail!("session ID must not be empty");
             }
+            let mode = mode
+                .as_deref()
+                .unwrap_or(if at.is_some() { "timeline" } else { "summary" });
+            if !matches!(mode, "summary" | "conclusions" | "full" | "timeline") {
+                bail!("--mode must be one of summary, conclusions, full, timeline");
+            }
+            let at = if let Some(location) = at {
+                if query.is_some() || mode != "timeline" {
+                    bail!("--at requires timeline mode and cannot be combined with --query");
+                }
+                Some(
+                    location
+                        .parse::<recall::Reference>()
+                        .map_err(|_| anyhow::anyhow!("invalid --at reference"))?,
+                )
+            } else {
+                None
+            };
             if !unlimited && max_tokens == 0 {
                 bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
             }
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, None)? {
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, &[])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -685,20 +1179,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 max_tokens.min(12_000)
             };
-            match recall::show_session_configured(
-                &cfg,
-                &kb_root,
-                &session_id,
-                &mode,
-                query.as_deref(),
-                budget,
-            )? {
+            let body = match at {
+                Some(at) => recall::show_at(&kb_root, &session_id, &at, budget),
+                None => recall::show_session_configured(
+                    &cfg,
+                    &kb_root,
+                    &session_id,
+                    mode,
+                    query.as_deref(),
+                    budget,
+                ),
+            }?;
+            match body {
                 Some(body) => {
                     write_stdout(&body)?;
                     Ok(ExitCode::SUCCESS)
                 }
                 None => {
-                    let _ = writeln!(io::stderr(), "[!] 未找到会话：{session_id}");
+                    let _ = writeln!(io::stderr(), "[!] 未找到会话");
                     Ok(ExitCode::from(4))
                 }
             }
@@ -742,7 +1240,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !unlimited && max_tokens == 0 {
                 bail!("--max-tokens must be >= 1 (or pass --unlimited explicitly)");
             }
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, None)? {
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, false, &[])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -772,7 +1270,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if limit == 0 {
                 bail!("--limit must be >= 1");
             }
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, Some("edges"))? {
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &["edges"])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -808,6 +1306,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let db = Database::open_readonly(&kb_root)?;
             db.ensure_consistent_for_read(&kb_root)?;
             let gate = load_gate(&kb_root);
+            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let health = db.health(&discovery.skipped_files)?;
+            let pending = builder::has_changes_in_sources(&cfg, &kb_root, &discovery.sources)?;
             let topics = db.load_topics(false)?;
             let archives = db.load_topics(true)?;
             let sessions = db.load_all_sessions()?;
@@ -823,6 +1324,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "generated_at": builder::now_str(),
                     "gate": gate,
                     "sessions": sessions.len(),
+                    "health": health,
+                    "has_unindexed_changes": pending,
                     "by_agent": by_agent,
                     "topic_pages": topics.len(),
                     "archive_pages": archives.len().saturating_sub(topics.len()),
@@ -850,6 +1353,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         g.median_session_tokens,
                         g.median_page_tokens,
                         g.overhead_tokens
+                    ))?;
+                }
+                if pending {
+                    writeln_stdout("检测到未索引变化，可运行 engram build 更新。")?;
+                }
+                for (agent, h) in &health {
+                    writeln_stdout(&format!(
+                        "{agent}  仅提问 {} · 原始目录缺失 {} · 未归属 {} · 手动归属 {} · 未知顺序 {} · 截断 {} · 未识别消息 {} · 排除 {} · 空来源 {} · 超限文件 {}",
+                        h.prompt_only, h.missing_cwd, h.unassigned, h.workspace_overrides, h.timeline_unknown, h.truncated_messages,
+                        h.unsupported_messages, h.excluded_sessions, h.empty_files, h.oversized_files
                     ))?;
                 }
                 writeln_stdout(&format!(
@@ -951,6 +1464,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+fn print_receipt(report: &impl serde::Serialize) -> Result<ExitCode> {
+    writeln_stdout(&serde_json::to_string_pretty(report)?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
 const EMBEDDED_CLIENTS_MD: &str = include_str!("../references/clients.md");
 const EMBEDDED_COMMANDS_MD: &str = include_str!("../references/commands.md");
@@ -1025,6 +1543,18 @@ fn print_build_summary(s: &engram::model::BuildSummary) -> Result<()> {
         "构建完成（{} ms）｜ 扫描 {} 文件（解析 {}，增量跳过 {}，失败 {}）",
         s.elapsed_ms, s.files_total, s.files_parsed, s.files_skipped_cached, s.files_failed
     ))?;
+    if s.files_appended > 0 {
+        writeln_stdout(&format!(
+            "追加解析 {} 个 Codex 日志，已校验并跳过重复解码 {} 字节",
+            s.files_appended, s.jsonl_bytes_reused
+        ))?;
+    }
+    if s.secret_scan_bytes_reused > 0 || s.source_record_changes > 0 {
+        writeln_stdout(&format!(
+            "脱敏扫描跳过已校验的 {} 字节 ｜ 来源记录变更 {} 次",
+            s.secret_scan_bytes_reused, s.source_record_changes
+        ))?;
+    }
     writeln_stdout(&format!(
         "会话 {}（写入 {}，删除 {}）｜ 主题页 {} ｜ 月档 {} ｜ 图谱边 {} ｜ 拦截凭据 {}",
         s.sessions_total,
@@ -1219,6 +1749,30 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     let avg_q_us = q0.elapsed().as_micros() / (queries.len() as u128);
     let top5_hits = queries.len() - failures.len();
 
+    // Query strings deliberately absent from the synthetic dataset. Include
+    // scoring and the full substring fallback, outside the Top-5 timing.
+    let mut miss_times = [0.0; 2];
+    for (i, q) in [
+        "zqmppwcvylruxnsf",
+        "zqmppwcvylruxnsf pvqkbujfyxbkam tkmahfxnvgxyz dvvweopxqmnk rrowaplcojcxy itrrmtvoiuwq",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut samples = [0u128; 3];
+        for sample in &mut samples {
+            let start = Instant::now();
+            let hits = search(q, 0, 6)?;
+            *sample = start.elapsed().as_micros();
+            if !hits.is_empty() {
+                failures.push("无命中检索返回了无关会话".to_string());
+                break;
+            }
+        }
+        samples.sort_unstable();
+        miss_times[i] = samples[1] as f64 / 1000.0;
+    }
+
     // Check context absent from the query so an echoed heading cannot pass the test.
     let target = format!("codex:bench-sess-{long_session:04}");
     let long_hits = search(MIDDLE_NEEDLE, 0, 3)?;
@@ -1267,6 +1821,10 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         total_hits
     ))?;
     writeln_stdout(&format!(
+        "无命中检索中位数 ｜ 单词 {:.2} ms ｜ 六词 {:.2} ms",
+        miss_times[0], miss_times[1]
+    ))?;
+    writeln_stdout(&format!(
         "检索质量评测：Top-5 命中率 {}/{} ｜ 长正文分块定位={} ｜ full原文恢复={} ｜ 分页一致={}",
         top5_hits,
         queries.len(),
@@ -1310,7 +1868,112 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     if !failures.is_empty() {
         bail!("检索质量评测未通过：{}", failures.join("、"));
     }
+    bench_quality::run(&base)?;
     Ok(ExitCode::SUCCESS)
+}
+
+impl EvidenceArgs {
+    fn run(
+        self,
+        cfg: &Config,
+        root: &Path,
+        view: EvidenceView,
+        deep: bool,
+        limit: Option<u8>,
+    ) -> Result<ExitCode> {
+        let (defaults, empty_lists, before): (_, &[&str], _) = match &view {
+            EvidenceView::Decisions { query, before, .. } => {
+                if query.trim().is_empty() {
+                    bail!("query must not be empty");
+                }
+                (
+                    recall::decision_defaults(deep),
+                    &["events"],
+                    before.as_deref(),
+                )
+            }
+            EvidenceView::Inbox { .. }
+            | EvidenceView::UpdateInbox { .. }
+            | EvidenceView::Checkpoint { .. } => {
+                (recall::inbox_defaults(deep), &["events", "items"], None)
+            }
+        };
+        if self.cwd.trim().is_empty() {
+            bail!("--cwd must not be empty");
+        }
+        let (default_limit, default_budget) = defaults;
+        let budget = self.max_tokens.unwrap_or(default_budget).min(12_000);
+        if budget == 0 {
+            bail!("--max-tokens must be >= 1");
+        }
+        let range = recall::DecisionRange::parse(self.since.as_deref(), before)?;
+        let gate = match cli_gate_guard(cfg, root, self.force_gate, self.json, empty_lists)? {
+            ControlFlow::Continue(lock) => lock,
+            ControlFlow::Break(code) => return Ok(code),
+        };
+        let mut opts = SearchOptions {
+            cwd: Some(self.cwd),
+            since: self.since,
+            agent: self.agent,
+            limit: limit.map_or(default_limit, usize::from),
+            force_gate: self.force_gate,
+            ..SearchOptions::default()
+        };
+        let cursor = self.cursor.as_ref();
+        let report = match view {
+            EvidenceView::Decisions { query, view, .. } => {
+                opts.query = query;
+                view.page_in(cfg, root, &opts, budget, cursor, range)?
+            }
+            EvidenceView::Inbox { filter, profile } => {
+                let result = recall::filtered_inbox_page(cfg, root, &opts, budget, filter, cursor)?;
+                if profile {
+                    let mut out = serde_json::to_value(&result)?;
+                    out["timings_us"] = serde_json::to_value(&result.timings_us)?;
+                    writeln_stdout(&serde_json::to_string_pretty(&out)?)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                result
+            }
+            EvidenceView::Checkpoint { undo } => {
+                drop(gate);
+                let result = recall::update_checkpoint(cfg, root, &opts, undo)?;
+                if self.json {
+                    writeln_stdout(&serde_json::to_string_pretty(&result)?)?;
+                } else {
+                    write_stdout(&result.render())?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            EvidenceView::UpdateInbox {
+                id,
+                change,
+                catch_up,
+            } => {
+                // The writer rechecks the gate under its own exclusive lock.
+                drop(gate);
+                let undo = matches!(change, recall::InboxChange::Undo);
+                let result =
+                    recall::update_inbox_in_scope(cfg, root, &opts, &id, change, catch_up)?;
+                if self.json {
+                    writeln_stdout(&serde_json::to_string_pretty(&result)?)?;
+                } else {
+                    let mut receipt = result.render();
+                    if undo {
+                        receipt.insert_str(0, "已撤销上次操作 · ");
+                    }
+                    write_stdout(&receipt)?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+        };
+        if self.json {
+            writeln_stdout(&serde_json::to_string_pretty(&report)?)?;
+        } else {
+            write_stdout(&report.render(budget))?;
+        }
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 fn cli_gate_guard(
@@ -1318,7 +1981,7 @@ fn cli_gate_guard(
     kb_root: &Path,
     force_gate: bool,
     json: bool,
-    empty_list_key: Option<&str>,
+    empty_lists: &[&str],
 ) -> Result<ControlFlow<ExitCode, KbReadLock>> {
     let (check, lock) = gate_for_read(cfg, kb_root, force_gate, &mut 0)?;
     let (status, reason, code) = match check {
@@ -1329,7 +1992,7 @@ fn cli_gate_guard(
     };
     if json {
         let mut message = serde_json::json!({ "status": status, "reason": reason });
-        if let Some(key) = empty_list_key {
+        for &key in empty_lists {
             message[key] = serde_json::json!([]);
         }
         writeln_stdout(&serde_json::to_string_pretty(&message)?)?;

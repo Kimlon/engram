@@ -2,6 +2,66 @@ use crate::config::GateConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Positions refer to the already filtered role arrays. No message body is
+/// copied into the timeline; it follows the same redaction path as search.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Prompt,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Unknown,
+    Commentary,
+    FinalAnswer,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Turn {
+    pub role: Role,
+    pub index: usize,
+    pub ts: Option<f64>,
+    pub phase: Phase,
+}
+
+impl Turn {
+    pub fn prompt(index: usize, ts: Option<f64>) -> Self {
+        Self {
+            role: Role::Prompt,
+            index,
+            ts,
+            phase: Phase::Unknown,
+        }
+    }
+
+    pub fn assistant(index: usize, ts: Option<f64>) -> Self {
+        Self {
+            role: Role::Assistant,
+            ..Self::prompt(index, ts)
+        }
+    }
+
+    pub fn with_phase(mut self, phase: Option<&str>) -> Self {
+        self.phase = match phase {
+            Some("final_answer" | "final") => Phase::FinalAnswer,
+            Some("commentary") => Phase::Commentary,
+            _ => Phase::Unknown,
+        };
+        self
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.role {
+            Role::Prompt => "prompt",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawSession {
     pub id: String,
@@ -18,6 +78,19 @@ pub struct RawSession {
     pub bytes: u64,
     #[serde(default = "default_source_priority")]
     pub source_priority: u8,
+    #[serde(default)]
+    pub timeline: Vec<Turn>,
+    #[serde(default)]
+    pub truncated_messages: usize,
+    #[serde(default)]
+    pub unsupported_messages: usize,
+}
+
+impl RawSession {
+    pub fn with_timeline(mut self, timeline: Vec<Turn>) -> Self {
+        self.timeline = timeline;
+        self
+    }
 }
 
 fn default_source_priority() -> u8 {
@@ -30,10 +103,12 @@ pub struct Artifact {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Conclusion {
     pub kind: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Turn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +204,9 @@ pub struct SearchHit {
     pub agent: String,
     pub title: String,
     pub cwd: String,
+    /// Present only for a manual workspace. An empty value means no source directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_cwd: Option<String>,
     pub start: f64,
     pub end: f64,
     pub msgs: usize,
@@ -140,16 +218,50 @@ pub struct SearchHit {
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_location: Option<String>,
+    /// A message position with a checksum for use with show --at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     pub raw_path: String,
     pub matched_terms: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SourceHealth {
+    pub sessions: usize,
+    pub prompt_only: usize,
+    pub missing_cwd: usize,
+    #[serde(default)]
+    pub unassigned: usize,
+    #[serde(default)]
+    pub workspace_overrides: usize,
+    pub timeline_unknown: usize,
+    pub truncated_messages: usize,
+    pub unsupported_messages: usize,
+    pub excluded_sessions: usize,
+    pub empty_files: usize,
+    pub oversized_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildSummary {
     pub elapsed_ms: u128,
+    /// Non-overlapping wall time. Stages not run (e.g. a clean refresh) are absent.
+    #[serde(default)]
+    pub timings_ms: std::collections::BTreeMap<String, u128>,
     pub sources_found: usize,
     pub files_total: usize,
     pub files_parsed: usize,
+    /// Changed logs whose verified prefix did not need decoding again.
+    #[serde(default)]
+    pub files_appended: usize,
+    #[serde(default)]
+    pub jsonl_bytes_reused: u64,
+    /// Actual insert, update and delete counts for source_records.
+    #[serde(default)]
+    pub source_record_changes: usize,
+    /// Verified prefix bytes skipped by the secret pattern scanner, still read and hashed.
+    #[serde(default)]
+    pub secret_scan_bytes_reused: u64,
     pub files_skipped_cached: usize,
     pub files_failed: usize,
     pub sessions_total: usize,
@@ -178,4 +290,11 @@ pub struct LintReport {
     pub structural_errors: usize,
     pub io_errors: usize,
     pub issues: Vec<LintIssue>,
+}
+
+/// Tied to a single source record by the file-cache transaction. No raw messages.
+#[derive(Debug, Clone)]
+pub struct JsonlCursor {
+    pub offset: u64,
+    pub prefix_sha256: String,
 }

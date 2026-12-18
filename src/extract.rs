@@ -1,4 +1,4 @@
-use crate::model::{Artifact, Conclusion};
+use crate::model::{Artifact, Conclusion, Phase, Role, Turn};
 use crate::tokenizer::is_cjk;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -30,14 +30,14 @@ static MULTI_NL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unw
 static LIST_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:[-*•·>#]+\s+|\d{1,2}[.)、]\s+)").unwrap());
 
-static OFFER_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static OFFER_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:要不要我|要不要先|需要我|是否需要|需不需要|我可以(?:帮你|为你|继续|先)|你希望(?:我)?|请问|请确认|请告诉我|告诉我(?:你|您的)|你可以选择|如果你(?:需要|想要|希望)|如需|下一步(?:我)?(?:可以|要不要))",
     )
     .unwrap()
 });
 
-static OFFER_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static OFFER_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:would you like|do you want me to|shall i|should i|let me know if|feel free to|if you(?:'d| would) like|want me to|can i help)",
     )
@@ -45,7 +45,7 @@ static OFFER_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // Negation patterns that prevent unresolved/rejected statements from being promoted as conclusions.
-static NEG_FIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static NEG_FIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:尚未解决|还没解决|未解决|没有解决|无法解决|未能解决|尚未修复|还没修复|未修复|没有修复|未能修复|并非根因|not\s+(?:yet\s+)?(?:fixed|resolved|solved)|didn't\s+fix|doesn't\s+fix|failed\s+to\s+(?:fix|resolve)|still\s+(?:broken|failing))",
     )
@@ -163,21 +163,21 @@ const FINDING_EN: &[&str] = &[
 ];
 
 // Quoted paths (captures macOS `Application Support` and Windows `Program Files` intact!)
-static QUOTED_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static QUOTED_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["'`]((?:[A-Za-z]:\\|~?/(?:Users|home|etc|opt|var|usr|tmp|srv|app|workspace|Library))[^"'`\n]{3,220})["'`]"#)
         .unwrap()
 });
 
-static PATH_WIN_RE: LazyLock<Regex> =
+pub(crate) static PATH_WIN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z]:\\[^\s"'<>|，。；）】`]+"#).unwrap());
 
 // ASCII path segments only (prevents CJK gluing like `/etc/hosts文件`), allows `=` prefix (`--prefix=/opt/x`), up to 24 segments.
-static PATH_NIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PATH_NIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[\s(`"'=])((?:~|\.\.?|/(?:Users|home|etc|opt|var|usr|tmp|srv|app|workspace))(?:/[A-Za-z0-9_.\-@+]+){1,24})"#)
         .unwrap()
 });
 
-static REL_CODE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static REL_CODE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\b((?:src|tests|scripts|references|packages|apps|crates|cmd|internal|pkg|lib)/[A-Za-z0-9_.\-/]+\.(?:rs|py|ts|tsx|js|jsx|go|java|kt|cpp|c|h|md|toml|json|yaml|yml|sql|sh))\b"#)
         .unwrap()
 });
@@ -199,11 +199,15 @@ static CMD_BARE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static COMMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:commit(?:ted)?|提交(?:号|哈希)?|revision|sha)\s*(?:[:：#]|为|是)?\s*[`*]*([a-f0-9]{7,40})\b").unwrap()
+});
+
+pub(crate) static VER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b([A-Za-z][A-Za-z0-9_\-]{1,18}\s+v?\d+\.\d+(?:\.\d+)?|v\d+\.\d+\.\d+)\b").unwrap()
 });
 
-static VER_NOISE_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+pub(crate) static VER_NOISE_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         "at", "in", "on", "of", "to", "by", "for", "from", "with", "about", "around", "over",
         "under", "after", "before", "waited", "took", "spent", "cost", "used", "step", "line",
@@ -308,80 +312,140 @@ pub(crate) fn budget_prefix(text: &str, max_tokens: usize) -> &str {
     text
 }
 
-/// Split text into sentences while PRESERVING sentence-ending punctuation (`？`, `?`, `。`, `！`)
-/// so question filtering works reliably for both Chinese and English!
-fn split_sentences_preserving_punct(text: &str) -> Vec<String> {
+/// Borrow sentences with their original byte offsets. Keep terminal punctuation
+/// so question filtering works for both Chinese and English.
+pub(crate) fn sentence_spans(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    for i in 0..len {
-        let c = chars[i];
-        if c == '\n' {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-            cur.clear();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((pos, ch)) = chars.next() {
+        if chars.peek().is_some()
+            && !matches!(ch, '\n' | '。' | '！' | '？' | '；' | '?' | '!')
+            && !(ch == '.' && chars.peek().is_some_and(|(_, next)| next.is_whitespace()))
+        {
             continue;
         }
-        cur.push(c);
-        let end_cn = matches!(c, '。' | '！' | '？' | '；');
-        let end_en = matches!(c, '?' | '!')
-            || (c == '.' && chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(true));
-        if end_cn || end_en {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-            cur.clear();
+        let end = pos + ch.len_utf8();
+        let raw = &text[start..end];
+        let sentence = raw.trim_start();
+        let offset = end - sentence.len();
+        let sentence = sentence.trim_end();
+        if !sentence.is_empty() {
+            out.push((offset, sentence));
         }
-    }
-    let trimmed = cur.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_string());
+        start = end;
     }
     out
 }
 
+pub(crate) static USER_CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:更正|纠正一下|改一下|改成|改为|改用|换成|重新决定|撤回|作废|推翻|取消之前|之前.{0,12}不对|不再使用|以后不要|别再|默认关闭|默认开启|按这个来|以这[个次]为准|\b(?:actually|correction|instead|revert|scratch that|change (?:it |this )?to|no longer)\b)").unwrap()
+});
+
+pub(crate) static PENDING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)尚未|仍需|还需|未(?:做|完成|测试|验收|验证|运行|解决|修复|通过)|待(?:确认|核实|验证|测试|处理|回归|联调)|下一步|\b(?:todo|pending|unverified|not (?:yet )?(?:tested|verified|run|done)|still need|remaining work|next steps?)\b").unwrap()
+});
+pub(crate) static DONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)已(?:经)?(?:完成|实现|更新|修复|通过|合并|提交|发布|部署|推送)|(?:测试|回归|编译|构建)通过|\b(?:completed|tests? passed|deployed|merged|implemented|verified)\b").unwrap()
+});
+
 pub fn extract_conclusions(asst: &[String], cap: usize) -> Vec<Conclusion> {
+    extract_turn_conclusions(&[], asst, &[], cap)
+}
+
+/// Preserve the strongest evidence from the user even if many progress
+/// messages followed it. With no ordering data, make no cross-role claims.
+pub(crate) fn extract_turn_conclusions(
+    prompts: &[String],
+    asst: &[String],
+    timeline: &[Turn],
+    cap: usize,
+) -> Vec<Conclusion> {
     if cap == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let start = asst.len().saturating_sub(6);
-
-    for msg in asst[start..].iter().rev() {
-        let prose = strip_code_fences(msg);
-        for seg in split_sentences_preserving_punct(&prose) {
+    let mut seen = HashSet::new();
+    let mut last_change = None;
+    for (pos, &turn) in timeline
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, t)| t.role == Role::Prompt)
+    {
+        let Some(msg) = prompts.get(turn.index) else {
+            continue;
+        };
+        if !USER_CHANGE.is_match(msg) {
+            continue;
+        }
+        for (_, text) in sentence_spans(&strip_code_fences(msg)).into_iter().rev() {
+            if text.starts_with('>')
+                || text.ends_with(['?', '？'])
+                || text.chars().count() > 360
+                || !USER_CHANGE.is_match(text)
+                || !seen.insert(text.to_lowercase())
+            {
+                continue;
+            }
+            last_change.get_or_insert(pos);
+            out.push(Conclusion {
+                kind: "user_update".to_string(),
+                text: text.to_owned(),
+                origin: Some(turn),
+            });
+            break;
+        }
+        if out.len() >= cap.min(3) {
+            break;
+        }
+    }
+    let mut turns = vec![None; asst.len()];
+    for (pos, turn) in timeline.iter().enumerate() {
+        if turn.role == Role::Assistant && turn.index < turns.len() {
+            turns[turn.index] = Some((pos, *turn));
+        }
+    }
+    for (i, msg) in asst.iter().enumerate().rev() {
+        if out.len() >= cap {
+            break;
+        }
+        let origin = turns[i].map(|(_, t)| t);
+        if origin.is_some_and(|t| t.phase == Phase::Commentary) {
+            continue;
+        }
+        for (_, seg) in sentence_spans(&strip_code_fences(msg)) {
             let stripped = LIST_PREFIX_RE.replace(seg.trim(), "");
-            let s = stripped.trim();
-            // Reject questions BEFORE stripping punctuation!
-            if s.ends_with('?') || s.ends_with('？') {
+            let text = stripped.trim();
+            if text.ends_with(['?', '？'])
+                || !(5..=360).contains(&text.chars().count())
+                || OFFER_CN_RE.is_match(text)
+                || OFFER_EN_RE.is_match(text)
+            {
                 continue;
             }
-            let char_len = s.chars().count();
-            if !(14..=360).contains(&char_len) {
-                continue;
-            }
-            if OFFER_CN_RE.is_match(s) || OFFER_EN_RE.is_match(s) {
-                continue;
-            }
-            let Some(kind) = classify_conclusion(s) else {
+            let kind = if origin.is_some() && PENDING.is_match(text) {
+                "pending"
+            } else if let Some(kind) = classify_conclusion(text) {
+                if kind == "decision"
+                    && turns[i]
+                        .zip(last_change)
+                        .is_some_and(|((pos, _), change)| pos < change)
+                {
+                    "earlier_decision"
+                } else {
+                    kind
+                }
+            } else if origin.is_some() && DONE.is_match(text) && !NEG_FIX_RE.is_match(text) {
+                "reported_done"
+            } else {
                 continue;
             };
-            let dedup_key: String = s.chars().take(48).collect::<String>().to_lowercase();
-            if seen.insert(dedup_key) {
-                let text = if char_len > 280 {
-                    let head: String = s.chars().take(280).collect();
-                    format!("{head}...")
-                } else {
-                    s.to_string()
-                };
+            if seen.insert(text.to_lowercase()) {
                 out.push(Conclusion {
-                    kind: kind.to_string(),
-                    text,
+                    kind: kind.to_owned(),
+                    text: crate::db::clip_str(text, 280),
+                    origin,
                 });
                 if out.len() >= cap {
                     return out;
@@ -392,7 +456,7 @@ pub fn extract_conclusions(asst: &[String], cap: usize) -> Vec<Conclusion> {
     out
 }
 
-fn classify_conclusion(s: &str) -> Option<&'static str> {
+pub(crate) fn classify_conclusion(s: &str) -> Option<&'static str> {
     let low = s.to_lowercase();
     if !NEG_PITFALL_RE.is_match(s)
         && (PITFALL_CN.iter().any(|m| s.contains(m)) || PITFALL_EN.iter().any(|m| low.contains(m)))
@@ -533,6 +597,9 @@ pub fn extract_artifacts(prompts: &[String], asst: &[String], cap: usize) -> Vec
     let ver_cap = 2;
     let url_cap = 3;
 
+    for m in COMMIT_RE.captures_iter(&blob) {
+        push("commit", &m[1], false, 3, 40);
+    }
     for m in CMD_PROMPT_RE.captures_iter(&blob) {
         if let Some(c) = m.get(1) {
             push("cmd", c.as_str(), false, cmd_cap, 180);

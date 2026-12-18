@@ -1,13 +1,13 @@
-use crate::adapters::{self, DiscoveredSource, ParseOutcome};
+use crate::adapters::{self, DiscoveredSource, ParseOutcome, ParsedSource};
 use crate::config::{Config, INDEX_RULES_VERSION};
 use crate::db::{
     clip_str, CachedClusterTerms, CachedFileMeta, Database, DirtyFileUpdate, SchemaState,
     SessionTagUpdate, SourceRecordRow, StoredSession,
 };
-use crate::extract::{clean_text, est_tokens, extract_artifacts, extract_conclusions};
+use crate::extract::{clean_text, est_tokens, extract_artifacts, extract_turn_conclusions};
 use crate::model::{
-    BuildSummary, CleanSession, EntityGraph, GateState, GraphEdge, LintIssue, LintReport,
-    TopicPageMeta,
+    BuildSummary, CleanSession, EntityGraph, GateState, GraphEdge, JsonlCursor, LintIssue,
+    LintReport, RawSession, Role, TopicPageMeta,
 };
 
 type SessionUpsertEntry = (CleanSession, String, Vec<String>);
@@ -22,16 +22,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
+mod scan;
+
 const GENERATOR: &str = concat!("engram/", env!("CARGO_PKG_VERSION"));
 const MAX_SECRET_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_SCAN_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WIKI_TABLE_ROWS: usize = 200;
 
 static SLUG_BAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\s]+"#).unwrap());
@@ -69,7 +70,7 @@ pub struct KbReadLock {
 }
 
 impl KbLockGuard {
-    fn acquire(kb_root: &Path) -> Result<Self> {
+    pub(crate) fn acquire(kb_root: &Path) -> Result<Self> {
         let sys_dir = kb_root.join("_system");
         fs::create_dir_all(&sys_dir)?;
         let lock_path = sys_dir.join("build.lock");
@@ -239,7 +240,7 @@ fn normalize_graph_for_diff(json_str: &str) -> String {
 }
 
 /// Durable fsync'd atomic write for critical state/metadata files (`manifest.json`, `gate.json`, `build.intent`).
-fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
     atomic_write_impl(path, content, true)
 }
 
@@ -384,10 +385,25 @@ fn unescape_json_escapes(line: &str) -> String {
         .replace("\\\\", "\\")
 }
 
+fn collect_line(slice: &[u8], r: &mut Redactor) {
+    let line = String::from_utf8_lossy(slice);
+    if line_may_contain_secret_context(&line) {
+        r.collect(&line);
+        if line.contains('\\') {
+            r.collect(&unescape_json_escapes(&line));
+        }
+    }
+}
+
 /// Lossy, bounded-line secret scanner: rejects non-regular files (FIFO/device/symlink), enforces
 /// size cap, and uses `read_until(b'\n')` + `from_utf8_lossy` so a single invalid UTF-8 byte NEVER
 /// aborts secret collection for the rest of the file!
-fn scan_file_for_secrets(path: &Path, r: &mut Redactor) -> Result<()> {
+fn scan_file_for_secrets(
+    path: &Path,
+    r: &mut Redactor,
+    snapshot: bool,
+    plan: Option<&scan::Plan>,
+) -> Result<Option<scan::Log>> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!(
@@ -395,41 +411,105 @@ fn scan_file_for_secrets(path: &Path, r: &mut Redactor) -> Result<()> {
             path.display()
         );
     }
-    if meta.len() > MAX_SECRET_SCAN_BYTES {
+    let (file_limit, line_limit) = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    {
+        (adapters::MAX_JSONL_BYTES, adapters::MAX_JSONL_LINE_BYTES)
+    } else {
+        // Single-line JSON exports may legitimately exceed the JSONL line cap.
+        (MAX_SECRET_SCAN_BYTES, MAX_SECRET_SCAN_BYTES as usize)
+    };
+    if meta.len() > file_limit {
         bail!(
             "file exceeds secret-scan size limit ({} > {} bytes)",
             meta.len(),
-            MAX_SECRET_SCAN_BYTES
+            file_limit
         );
     }
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let slice = if buf.len() > MAX_SCAN_LINE_BYTES {
-            &buf[..MAX_SCAN_LINE_BYTES]
-        } else {
-            &buf[..]
-        };
-        let line = String::from_utf8_lossy(slice);
-        if line_may_contain_secret_context(&line) {
-            r.collect(&line);
-            if line.contains('\\') {
-                let unescaped = unescape_json_escapes(&line);
-                r.collect(&unescaped);
+    // A live log can grow throughout a build. Only publish the same bytes
+    // that went through this scan and leave later appends to the next refresh.
+    if snapshot {
+        return scan::read(file, meta.len(), r, plan).map(Some);
+    }
+    adapters::read_bounded_lines(file, file_limit, line_limit, |slice| collect_line(slice, r))?;
+    Ok(None)
+}
+
+fn sanitize_record(raw: RawSession, path_str: &str, redactor: &Redactor) -> SourceRecordRow {
+    let canonical_id = format!("{}:{}", raw.agent, raw.id);
+    let title = redactor.redact(&clean_text(&raw.title));
+    let cwd = redactor.redact(&raw.cwd);
+    let cleaned = |messages: Vec<String>| {
+        let mut kept = Vec::with_capacity(messages.len());
+        let positions = messages
+            .into_iter()
+            .map(|message| {
+                let value = redactor.redact(&clean_text(&message));
+                if value.is_empty() {
+                    return None;
+                }
+                kept.push(value);
+                Some(kept.len() - 1)
+            })
+            .collect::<Vec<_>>();
+        (kept, positions)
+    };
+    let (prompts, p_index) = cleaned(raw.prompts);
+    let (asst, a_index) = cleaned(raw.asst);
+    let timeline = raw
+        .timeline
+        .into_iter()
+        .filter_map(|mut turn| {
+            let positions = match turn.role {
+                Role::Prompt => &p_index,
+                Role::Assistant => &a_index,
+            };
+            turn.index = positions.get(turn.index).copied().flatten()?;
+            Some(turn)
+        })
+        .collect();
+    let raw_chars = prompts.iter().map(|s| s.chars().count()).sum::<usize>()
+        + asst.iter().map(|s| s.chars().count()).sum::<usize>();
+    SourceRecordRow {
+        source_path: path_str.to_owned(),
+        canonical_id,
+        native_id: raw.id,
+        agent: raw.agent,
+        source_priority: raw.source_priority,
+        msgs: raw.msgs,
+        raw_chars,
+        title,
+        title_src: raw.title_src,
+        cwd,
+        start: raw.start,
+        end: raw.end,
+        prompts,
+        asst,
+        timeline,
+        truncated_messages: raw.truncated_messages,
+        unsupported_messages: raw.unsupported_messages,
+    }
+}
+
+fn collect_decoded(redactor: &mut Redactor, outcome: &ParseOutcome) {
+    if let ParseOutcome::Sessions(batch) | ParseOutcome::Mixed(batch, _) = outcome {
+        for raw in batch {
+            redactor.collect(&raw.title);
+            redactor.collect(&raw.cwd);
+            for message in raw.prompts.iter().chain(&raw.asst) {
+                redactor.collect(message);
             }
         }
     }
-    Ok(())
 }
 
 struct SecretScanOutput {
+    reused: u64,
+    decoded: HashMap<String, ParseOutcome>,
     redactor: Redactor,
+    snapshots: HashMap<String, JsonlCursor>,
     cache_entries: Vec<(String, String, bool)>,
     failed_paths: HashSet<String>,
     incomplete_context: bool,
@@ -441,10 +521,13 @@ struct SecretScanOutput {
 /// dirty file in memory so global cross-file redaction stays complete.
 fn collect_global_redactor_incremental(
     all_files: &[(String, PathBuf, String)],
+    dirty_files: &[(String, PathBuf, String)],
     secret_cache: &HashMap<String, (String, bool)>,
     unavailable_secret_paths: &[String],
     force_rescan: bool,
+    plans: &mut scan::Plans,
 ) -> SecretScanOutput {
+    let dirty: HashSet<&Path> = dirty_files.iter().map(|(_, p, _)| p.as_path()).collect();
     let mut global = Redactor::new();
     let mut to_scan: Vec<&(String, PathBuf, String)> = Vec::new();
     for item in all_files {
@@ -459,17 +542,19 @@ fn collect_global_redactor_incremental(
         to_scan.push(item);
     }
 
-    let partials: Vec<(String, String, Redactor, Vec<String>)> = to_scan
+    let partials: Vec<_> = to_scan
         .par_iter()
         .map(|(agent, path, dep_sig)| {
             let p_str = path.to_string_lossy().to_string();
             let mut r = Redactor::new();
             let mut errs = Vec::new();
+            let mut snapshot = None;
+            let mut decoded = None;
             if path.is_dir() {
                 for entry_res in WalkDir::new(path).max_depth(6) {
                     match entry_res {
                         Ok(e) if e.file_type().is_file() => {
-                            if let Err(err) = scan_file_for_secrets(e.path(), &mut r) {
+                            if let Err(err) = scan_file_for_secrets(e.path(), &mut r, false, None) {
                                 errs.push(format!(
                                     "secret-scan failed ({}): {err}",
                                     e.path().display()
@@ -490,17 +575,12 @@ fn collect_global_redactor_incremental(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if agent == "dsh" || matches!(ext.as_str(), "sqlite" | "db" | "zstd") {
-                    match adapters::iter_sessions_checked(path, Some(agent.as_str())) {
-                        Ok(batch) => {
-                            for raw in batch {
-                                r.collect(&raw.title);
-                                r.collect(&raw.cwd);
-                                for p in &raw.prompts {
-                                    r.collect(p);
-                                }
-                                for a in &raw.asst {
-                                    r.collect(a);
-                                }
+                    // Keep the exact snapshot we scanned, including any exclusions.
+                    match adapters::iter_sessions_with_outcome(path, Some(agent.as_str())) {
+                        Ok(outcome) => {
+                            collect_decoded(&mut r, &outcome);
+                            if dirty.contains(path.as_path()) {
+                                decoded = Some(outcome);
                             }
                         }
                         Err(err) => errs.push(format!(
@@ -508,14 +588,27 @@ fn collect_global_redactor_incremental(
                             path.display()
                         )),
                     }
-                } else if let Err(err) = scan_file_for_secrets(path, &mut r) {
-                    errs.push(format!("secret-scan failed ({}): {err}", path.display()));
+                } else {
+                    match scan_file_for_secrets(
+                        path,
+                        &mut r,
+                        agent == "codex" && ext == "jsonl",
+                        plans.get(&p_str),
+                    ) {
+                        Ok(s) => snapshot = s,
+                        Err(err) => {
+                            errs.push(format!("secret-scan failed ({}): {err}", path.display()))
+                        }
+                    }
                 }
             }
-            (p_str, dep_sig.clone(), r, errs)
+            (p_str, dep_sig.clone(), r, errs, snapshot, decoded)
         })
         .collect();
 
+    let mut reused = 0;
+    let mut decoded = HashMap::new();
+    let mut snapshots = HashMap::new();
     let mut new_cache_entries = Vec::new();
     let mut failed_paths = HashSet::new();
     let mut warnings = Vec::new();
@@ -526,8 +619,16 @@ fn collect_global_redactor_incremental(
             "secret-scan context incomplete: previously secret-bearing source unavailable (preserving existing archive): {p}"
         ));
     }
-    for (p_str, dep_sig, r, errs) in partials {
+    for (p_str, dep_sig, r, errs, snapshot, outcome) in partials {
         if errs.is_empty() {
+            if let Some(outcome) = outcome {
+                decoded.insert(p_str.clone(), outcome);
+            }
+            if let Some(log) = snapshot {
+                reused += log.reused;
+                plans.update(&p_str, log.plan);
+                snapshots.insert(p_str.clone(), log.cursor);
+            }
             let has_secrets = r.has_secrets();
             global.merge_from(&r);
             new_cache_entries.push((p_str, dep_sig, has_secrets));
@@ -546,7 +647,10 @@ fn collect_global_redactor_incremental(
     }
     global.finalize();
     SecretScanOutput {
+        reused,
         redactor: global,
+        decoded,
+        snapshots,
         cache_entries: new_cache_entries,
         failed_paths,
         incomplete_context,
@@ -660,17 +764,44 @@ fn ensure_redact_salt(db: &Database, kb_root: &Path) -> Result<String> {
 /// Lightweight read-only check whether configured sources have unindexed changes relative
 /// to `_system/engram.db`, without initializing Jieba or parsing session files.
 pub fn has_unindexed_changes(cfg: &Config, kb_root: &Path) -> Result<bool> {
+    check_sources(cfg, kb_root, &mut SourceTimings::default())
+}
+
+#[derive(Default, Serialize)]
+pub struct SourceTimings {
+    discovery: u128,
+    cache_read: u128,
+    signatures: u128,
+}
+
+pub(crate) fn check_sources(
+    cfg: &Config,
+    kb_root: &Path,
+    timings: &mut SourceTimings,
+) -> Result<bool> {
     let _lock = KbReadLock::acquire(kb_root)?;
+    let start = Instant::now();
     let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
-    has_changes_in_sources(cfg, kb_root, &discovery.sources)
+    timings.discovery = start.elapsed().as_micros();
+    check_discovered(cfg, kb_root, &discovery.sources, timings)
 }
 
 /// The caller holds a read lock and may already have discovered the sources for status reporting.
-pub(crate) fn has_changes_in_sources(
+pub fn has_changes_in_sources(
     cfg: &Config,
     kb_root: &Path,
     sources: &[DiscoveredSource],
 ) -> Result<bool> {
+    check_discovered(cfg, kb_root, sources, &mut SourceTimings::default())
+}
+
+fn check_discovered(
+    cfg: &Config,
+    kb_root: &Path,
+    sources: &[DiscoveredSource],
+    timings: &mut SourceTimings,
+) -> Result<bool> {
+    let start = Instant::now();
     match Database::schema_state(kb_root) {
         SchemaState::Fresh => return Ok(sources.iter().any(|s| !s.files.is_empty())),
         SchemaState::Outdated(_) | SchemaState::Corrupt(_) => return Ok(true),
@@ -686,25 +817,27 @@ pub(crate) fn has_changes_in_sources(
         return Ok(true);
     }
 
-    let file_cache = db.load_file_cache()?;
-    let mut current_paths = HashSet::new();
+    let file_cache = db.file_signatures()?;
+    timings.cache_read = start.elapsed().as_micros();
+    let start = Instant::now();
+    let mut current_paths = HashSet::with_capacity(file_cache.len());
     for src in sources {
+        let mut batch = adapters::SignatureBatch::default();
         let pver = adapters::parser_version(&src.agent);
         for f in &src.files {
-            let key = f.to_string_lossy().to_string();
+            let key = f.to_string_lossy();
             if !current_paths.insert(key.clone()) {
                 continue;
             }
-            let dep_sig = adapters::dependency_signature(f, &src.agent);
-            match file_cache.get(&key) {
-                Some(cached)
-                    if cached.dep_sig == dep_sig
-                        && cached.agent == src.agent
-                        && cached.parser_ver == pver => {}
-                _ => return Ok(true),
+            if !matches!(file_cache.get(key.as_ref()), Some((agent, signature, version))
+                if agent == &src.agent && *version == pver && *signature == batch.signature(f, &src.agent))
+            {
+                timings.signatures = start.elapsed().as_micros();
+                return Ok(true);
             }
         }
     }
+    timings.signatures = start.elapsed().as_micros();
 
     let mut active_roots: Vec<PathBuf> = Vec::new();
     if !cfg.sources_only {
@@ -716,7 +849,8 @@ pub(crate) fn has_changes_in_sources(
         active_roots.push(crate::config::expand_tilde(&sc.root));
     }
     for cached_path in file_cache.keys() {
-        if !current_paths.contains(cached_path) && is_confirmed_removed(cached_path, &active_roots)
+        if !current_paths.contains(cached_path.as_str())
+            && is_confirmed_removed(cached_path, &active_roots)
         {
             return Ok(true);
         }
@@ -725,14 +859,30 @@ pub(crate) fn has_changes_in_sources(
 }
 
 pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
-    let t0 = Instant::now();
     fs::create_dir_all(kb_root.join("raw"))?;
     fs::create_dir_all(kb_root.join("wiki"))?;
     fs::create_dir_all(kb_root.join("_system"))?;
 
     // Serialize writers on this KB (and coordinate with shared readers/lint)
-    let _lock = KbLockGuard::acquire(kb_root)?;
+    let lock = KbLockGuard::acquire(kb_root)?;
+    run_locked(cfg, kb_root, opts, &lock, None)
+}
 
+pub(crate) fn run_locked(
+    cfg: &Config,
+    kb_root: &Path,
+    opts: &BuildOptions,
+    _lock: &KbLockGuard,
+    change: Option<(&crate::privacy::Policy, &HashSet<String>)>,
+) -> Result<BuildSummary> {
+    let t0 = Instant::now();
+    let mut timings_ms = std::collections::BTreeMap::new();
+    let mut previous_ms = 0;
+    let mut finish_stage = |name: &str| {
+        let elapsed = t0.elapsed().as_millis();
+        timings_ms.insert(name.to_owned(), elapsed - previous_ms);
+        previous_ms = elapsed;
+    };
     cleanup_stale_tmp_files(&kb_root.join("_system"));
     cleanup_stale_tmp_files(&kb_root.join("wiki"));
 
@@ -745,7 +895,13 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         schema_state,
         SchemaState::Outdated(_) | SchemaState::Corrupt(_)
     );
-    let use_staging = opts.force || needs_migration;
+    let published = crate::privacy::Policy::load(kb_root)?;
+    let policy = change.map_or(&published, |(rules, _)| rules);
+    let repairing_privacy = prev_intent_leftover && kb_root.join(crate::privacy::FILE).is_file();
+    if matches!(schema_state, SchemaState::Current) && !repairing_privacy {
+        published.verify(&Database::open_readonly(kb_root)?)?;
+    }
+    let use_staging = opts.force || needs_migration || repairing_privacy;
 
     let live_db_path = kb_root.join("_system").join("engram.db");
     let legacy_staging_db_path = kb_root.join("_system").join("engram.db.staging");
@@ -880,10 +1036,11 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     let mut all_files: Vec<(String, PathBuf, String)> = Vec::new();
     let mut current_path_set: HashSet<String> = HashSet::new();
     for src in &sources {
+        let mut batch = adapters::SignatureBatch::default();
         for f in &src.files {
             let p_str = f.to_string_lossy().to_string();
             if current_path_set.insert(p_str) {
-                let dep_sig = adapters::dependency_signature(f, &src.agent);
+                let dep_sig = batch.signature(f, &src.agent);
                 all_files.push((src.agent.clone(), f.clone(), dep_sig));
             }
         }
@@ -1005,6 +1162,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && !needs_repair
     {
         if let Some(gate) = existing_gate {
+            crate::recall::refresh_inbox_spans(&db, std::iter::empty())?;
             let topics = db.load_topics(true)?;
             let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
             let a_cnt = topics.iter().filter(|t| t.is_archive).count();
@@ -1013,11 +1171,17 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
                 .unwrap_or(0);
             let sessions_total = db.count_sessions()?;
+            finish_stage("inventory");
             return Ok(BuildSummary {
                 elapsed_ms: t0.elapsed().as_millis(),
+                timings_ms,
                 sources_found: sources.len(),
                 files_total,
                 files_parsed: 0,
+                files_appended: 0,
+                jsonl_bytes_reused: 0,
+                source_record_changes: 0,
+                secret_scan_bytes_reused: 0,
                 files_skipped_cached,
                 files_failed: 0,
                 sessions_total,
@@ -1033,6 +1197,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         }
     }
 
+    finish_stage("inventory");
     // Defer Jieba initialization until after the zero-change fast path returns!
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
 
@@ -1050,6 +1215,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && (needs_view_repair || config_changed)
     {
         let all_sessions = db.load_all_sessions()?;
+        crate::recall::refresh_inbox_spans(&db, std::iter::empty())?;
         let empty_redactor = Redactor::new();
         atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
         db.set_meta("build_in_progress", "1")?;
@@ -1077,11 +1243,17 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
         db.set_meta("build_in_progress", "0")?;
         let _ = fs::remove_file(&intent_path);
+        finish_stage("views");
         let summary = BuildSummary {
             elapsed_ms: t0.elapsed().as_millis(),
+            timings_ms,
             sources_found: sources.len(),
             files_total,
             files_parsed: 0,
+            files_appended: 0,
+            jsonl_bytes_reused: 0,
+            source_record_changes: 0,
+            secret_scan_bytes_reused: 0,
             files_skipped_cached,
             files_failed: 0,
             sessions_total: all_sessions.len(),
@@ -1124,12 +1296,21 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         })
         .cloned()
         .collect();
-    let scan_out = collect_global_redactor_incremental(
+    let mut plans = if use_staging || redact_rules_changed {
+        scan::Plans::default()
+    } else {
+        scan::Plans::load(&db)?
+    };
+    finish_stage("setup");
+    let mut scan_out = collect_global_redactor_incremental(
         &all_files,
+        &dirty_files,
         &secret_cache,
         &unavailable_secret_paths,
         use_staging || redact_rules_changed,
+        &mut plans,
     );
+    finish_stage("scan");
     let mut redactor = scan_out.redactor;
     let mut new_secret_cache_entries = scan_out.cache_entries;
     let scan_failed_paths = scan_out.failed_paths;
@@ -1159,9 +1340,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             });
             return Ok(BuildSummary {
                 elapsed_ms: t0.elapsed().as_millis(),
+                timings_ms,
                 sources_found: sources.len(),
                 files_total,
                 files_parsed: 0,
+                files_appended: 0,
+                jsonl_bytes_reused: 0,
+                source_record_changes: 0,
+                secret_scan_bytes_reused: 0,
                 files_skipped_cached,
                 files_failed: dirty_files.len(),
                 sessions_total: existing_sessions_count,
@@ -1195,37 +1381,73 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         })
         .collect();
 
-    let parsed_results: Vec<(String, String, String, Result<ParseOutcome>)> = parse_candidates
-        .par_iter()
-        .map(|(agent, path, dep_sig)| {
-            let res = adapters::iter_sessions_with_outcome(path, Some(agent.as_str()));
+    // Read SQLite on this thread before passing owned checkpoints to Rayon.
+    let mut resumable = Vec::with_capacity(parse_candidates.len());
+    for (agent, path, dep_sig) in parse_candidates {
+        let key = path.to_string_lossy();
+        let log = agent == "codex"
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+        let cached = file_cache.get(key.as_ref());
+        let checkpoint = if log
+            && !use_staging
+            && !redact_rules_changed
+            && cached.is_some_and(|m| {
+                m.agent == agent
+                    && m.parser_ver == adapters::parser_version(&agent)
+                    && m.session_ids.len() == 1
+            }) {
+            db.codex_checkpoint(&key)?
+        } else {
+            None
+        };
+        let scanned = scan_out.decoded.remove(key.as_ref());
+        resumable.push((agent, path, dep_sig, log, checkpoint, scanned));
+    }
+    let parsed_results: Vec<_> = resumable
+        .into_par_iter()
+        .map(|(agent, path, dep_sig, log, checkpoint, scanned)| {
+            let already_collected = scanned.is_some();
+            let was_excluding = adapters::is_codex_history(&path)
+                && inventory_cache
+                    .get(path.to_string_lossy().as_ref())
+                    .is_some_and(|prev| !prev.excluded_ids.is_empty());
+            let res = if was_excluding && !adapters::codex_state_available(&path) {
+                Err(anyhow::anyhow!(
+                    "Codex state unavailable; preserving prior exclusions and history"
+                ))
+            } else if let Some(outcome) = scanned {
+                Ok(ParsedSource::from(outcome))
+            } else if log {
+                let snapshot = scan_out.snapshots.get(path.to_string_lossy().as_ref());
+                adapters::parse_codex_log(&path, checkpoint, snapshot)
+            } else {
+                adapters::iter_sessions_with_outcome(&path, Some(&agent)).map(ParsedSource::from)
+            };
             (
-                path.to_string_lossy().to_string(),
-                agent.clone(),
-                dep_sig.clone(),
+                path.to_string_lossy().into_owned(),
+                agent,
+                dep_sig,
+                already_collected,
                 res,
             )
         })
         .collect();
 
+    finish_stage("parse");
     // Also collect from decoded parsed fields (catches any escaped format missed by raw line scan).
     let mut secret_cache_has_secrets_idx: HashMap<String, usize> = HashMap::new();
     for (idx, (p, _, _)) in new_secret_cache_entries.iter().enumerate() {
         secret_cache_has_secrets_idx.insert(p.clone(), idx);
     }
-    for (path_str, _, dep_sig, res) in &parsed_results {
-        if let Ok(ParseOutcome::Sessions(batch)) = res {
+    for (path_str, _, dep_sig, already_collected, res) in &parsed_results {
+        if *already_collected {
+            continue;
+        }
+        if let Ok(parsed) = res {
             let before = redactor.secret_count();
-            for raw in batch {
-                redactor.collect(&raw.title);
-                redactor.collect(&raw.cwd);
-                for p in &raw.prompts {
-                    redactor.collect(p);
-                }
-                for a in &raw.asst {
-                    redactor.collect(a);
-                }
-            }
+            collect_decoded(&mut redactor, &parsed.outcome);
             if redactor.secret_count() > before {
                 if let Some(&idx) = secret_cache_has_secrets_idx.get(path_str) {
                     new_secret_cache_entries[idx].2 = true;
@@ -1242,18 +1464,29 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         && ((prev_redact_fp.is_empty() && existing_sessions_count > 0)
             || (!prev_redact_fp.is_empty() && prev_redact_fp != redact_fp));
 
+    finish_stage("collect");
     let mut files_parsed = 0usize;
+    let mut files_appended = 0;
+    let mut jsonl_bytes_reused = 0;
     let mut dirty_db_updates: Vec<DirtyFileUpdate> = Vec::new();
     let mut affected_canonicals: HashSet<String> = HashSet::new();
 
-    for (path_str, agent, dep_sig, res) in parsed_results {
+    for (path_str, agent, dep_sig, _, res) in parsed_results {
         let pver = adapters::parser_version(&agent);
-        match res {
+        let ParsedSource {
+            outcome,
+            cursor,
+            reused,
+        } = match res {
+            Ok(parsed) => parsed,
             Err(err) => {
                 files_failed += 1;
                 warnings.push(format!("parse failed ({path_str}): {err}"));
+                continue;
             }
-            Ok(ParseOutcome::Empty) => {
+        };
+        let (batch, excluded_ids) = match outcome {
+            ParseOutcome::Empty => {
                 if !use_staging
                     && !opts.allow_prune
                     && file_cache
@@ -1264,83 +1497,73 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                     warnings.push(format!(
                         "previously archived source parsed empty (preserving cached sessions; pass --allow-prune to delete): {path_str}"
                     ));
-                } else {
-                    files_parsed += 1;
-                    dirty_db_updates.push(DirtyFileUpdate {
-                        path: path_str,
-                        agent,
-                        dep_sig,
-                        parser_ver: pver,
-                        excluded_ids: Vec::new(),
-                        rows: Vec::new(),
-                    });
+                    continue;
                 }
+                (Vec::new(), Vec::new())
             }
-            Ok(ParseOutcome::Excluded(ex_ids)) => {
-                files_parsed += 1;
-                for cid in &ex_ids {
-                    affected_canonicals.insert(cid.clone());
-                }
-                dirty_db_updates.push(DirtyFileUpdate {
-                    path: path_str,
-                    agent,
-                    dep_sig,
-                    parser_ver: pver,
-                    excluded_ids: ex_ids,
-                    rows: Vec::new(),
-                });
-            }
-            Ok(ParseOutcome::Sessions(batch)) => {
-                files_parsed += 1;
-                let mut rows = Vec::with_capacity(batch.len());
-                for raw in batch {
-                    let canonical_id = format!("{}:{}", raw.agent, raw.id);
-                    affected_canonicals.insert(canonical_id.clone());
-                    let title = redactor.redact(&clean_text(&raw.title));
-                    let cwd = redactor.redact(&raw.cwd);
-                    let prompts: Vec<String> = raw
-                        .prompts
-                        .iter()
-                        .map(|p| redactor.redact(&clean_text(p)))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let asst: Vec<String> = raw
-                        .asst
-                        .iter()
-                        .map(|a| redactor.redact(&clean_text(a)))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let raw_chars = prompts.iter().map(|s| s.chars().count()).sum::<usize>()
-                        + asst.iter().map(|s| s.chars().count()).sum::<usize>();
-                    rows.push(SourceRecordRow {
-                        source_path: path_str.clone(),
-                        canonical_id,
-                        native_id: raw.id,
-                        agent: raw.agent,
-                        source_priority: raw.source_priority,
-                        msgs: raw.msgs,
-                        raw_chars,
-                        title,
-                        title_src: raw.title_src,
-                        cwd,
-                        start: raw.start,
-                        end: raw.end,
-                        prompts,
-                        asst,
-                    });
-                }
-                dirty_db_updates.push(DirtyFileUpdate {
-                    path: path_str,
-                    agent,
-                    dep_sig,
-                    parser_ver: pver,
-                    excluded_ids: Vec::new(),
-                    rows,
-                });
-            }
+            ParseOutcome::Excluded(ids) => (Vec::new(), ids),
+            ParseOutcome::Sessions(batch) => (batch, Vec::new()),
+            ParseOutcome::Mixed(batch, ids) => (batch, ids),
+        };
+        files_parsed += 1;
+        if reused > 0 {
+            files_appended += 1;
+            jsonl_bytes_reused += reused;
         }
+        affected_canonicals.extend(excluded_ids.iter().cloned());
+        let rows: Vec<_> = batch
+            .into_par_iter()
+            .map(|raw| sanitize_record(raw, &path_str, &redactor))
+            .collect();
+        affected_canonicals.extend(rows.iter().map(|row| row.canonical_id.clone()));
+        let truncated: usize = rows.iter().map(|r| r.truncated_messages).sum();
+        let unsupported: usize = rows.iter().map(|r| r.unsupported_messages).sum();
+        if truncated + unsupported > 0 {
+            warnings.push(format!("{agent} source {path_str}: {truncated} truncated, {unsupported} unsupported message(s)"));
+        }
+        dirty_db_updates.push(DirtyFileUpdate {
+            path: path_str,
+            agent,
+            dep_sig,
+            parser_ver: pver,
+            cursor,
+            excluded_ids,
+            rows,
+        });
     }
 
+    let hidden = policy.filter(
+        kb_root,
+        &db,
+        &mut dirty_db_updates,
+        change.map(|(_, ids)| ids),
+    )?;
+    if !use_staging && !hidden.ids.is_empty() {
+        // A newly blocked copy may have counterparts in unchanged sources.
+        // Stage a clean generation instead of leaving those rows or FTS pages.
+        let previous = db.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_records WHERE canonical_id IN (SELECT value FROM json_each(?1)))",
+            [serde_json::to_string(&hidden.ids)?],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if previous {
+            drop(db);
+            return run_locked(
+                cfg,
+                kb_root,
+                &BuildOptions {
+                    force: true,
+                    ..opts.clone()
+                },
+                _lock,
+                None,
+            );
+        }
+    }
+    let private_publish = change.is_some()
+        || repairing_privacy
+        || (use_staging && policy.active() && !prev_live_session_ids.is_disjoint(&hidden.ids));
+    finish_stage("sanitize");
     // Never publish an incomplete archive on destructive `--force` or schema migration!
     if use_staging && files_failed > 0 {
         drop(db);
@@ -1366,7 +1589,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                         .get(new)
                         .is_some_and(|cached| cached.session_ids.contains(id)),
                 };
-                if !replaced {
+                if !replaced && !hidden.ids.contains(id) {
                     bail!("DSH replacement did not restore the previous session; archive preserved: {new}");
                 }
             }
@@ -1381,7 +1604,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             affected_canonicals.extend(prev.session_ids.iter().chain(&prev.excluded_ids).cloned());
         }
     }
-    if redact_changed || use_staging || index_changed || redact_rules_changed || needs_repair {
+    let reindex_all =
+        redact_changed || use_staging || index_changed || redact_rules_changed || needs_repair;
+    if reindex_all {
         for cid in db.load_all_canonical_ids_in_sources()? {
             affected_canonicals.insert(cid);
         }
@@ -1418,17 +1643,24 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
      -> Result<WinnerResolution> {
         let removed_set: HashSet<&str> = rem_paths.iter().map(|s| s.as_str()).collect();
         let dirty_path_set: HashSet<&str> = dirty_updates.iter().map(|u| u.path.as_str()).collect();
-        let mut dirty_by_cid: HashMap<String, Vec<SourceRecordRow>> = HashMap::new();
+        let mut dirty_by_cid: HashMap<&str, Vec<&SourceRecordRow>> = HashMap::new();
         for u in dirty_updates {
             for r in &u.rows {
-                dirty_by_cid
-                    .entry(r.canonical_id.clone())
-                    .or_default()
-                    .push(r.clone());
+                dirty_by_cid.entry(&r.canonical_id).or_default().push(r);
             }
         }
         let mut upserts = Vec::new();
         let mut deletes = Vec::new();
+        // A single changed WAL marks a whole SQLite history dirty. Its source
+        // cache and exclusions still advance, but unchanged winners already
+        // have the right snapshot, search index and chunk positions.
+        let mut present = db_ref
+            .conn
+            .prepare_cached("SELECT 1 FROM sessions WHERE canonical_id=?1")?;
+        let mut indexed = db_ref.conn.prepare_cached(
+            "SELECT 1 FROM sessions WHERE canonical_id=?1 AND source_path=?2
+             AND raw_md_path=?3 AND content_hash=?4",
+        )?;
         let mut sorted: Vec<String> = affected.iter().cloned().collect();
         sorted.sort();
 
@@ -1437,16 +1669,16 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 deletes.push(cid.clone());
                 continue;
             }
-            let mut candidates: Vec<SourceRecordRow> = db_ref
-                .load_source_records_for_canonical(cid)?
-                .into_iter()
+            let previous = db_ref.load_source_records_for_canonical(cid)?;
+            let mut candidates: Vec<_> = previous
+                .iter()
                 .filter(|r| {
                     !removed_set.contains(r.source_path.as_str())
                         && !dirty_path_set.contains(r.source_path.as_str())
                 })
                 .collect();
-            if let Some(new_rows) = dirty_by_cid.get(cid) {
-                candidates.extend(new_rows.iter().cloned());
+            if let Some(new_rows) = dirty_by_cid.get(cid.as_str()) {
+                candidates.extend(new_rows.iter().copied());
             }
             candidates.sort_by(|a, b| {
                 b.msgs
@@ -1459,8 +1691,22 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
                 deletes.push(cid.clone());
                 continue;
             }
+            // Compare the complete ordered input, not just the selected body:
+            // other copies can supply titles, workspaces and timestamps. An
+            // unexcluded session may still need to be restored to the index.
+            if !reindex_all
+                && previous.iter().eq(candidates.iter().copied())
+                && present.exists([cid])?
+            {
+                continue;
+            }
             if let Some(clean) = merge_and_extract_winner(&candidates, red) {
                 let rel_raw = raw_snapshot_rel_path(&clean.canonical_id, clean.end);
+                if !reindex_all
+                    && indexed.exists([cid, &clean.source_path, &rel_raw, &clean.content_hash])?
+                {
+                    continue;
+                }
                 upserts.push((clean, rel_raw, Vec::new()));
             } else {
                 deletes.push(cid.clone());
@@ -1471,6 +1717,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
     let mut active_excluded =
         collect_active_exclusions(&file_cache, &removed_paths, &dirty_db_updates);
+    active_excluded.extend(hidden.ids.iter().cloned());
     let (mut to_upsert, mut to_delete) = resolve_winners(
         &db,
         &affected_canonicals,
@@ -1561,13 +1808,24 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         db.set_meta("build_in_progress", "1")?;
     }
 
+    for path in &removed_paths {
+        plans.update(path, None);
+    }
+    plans.save(&db)?;
     if !new_secret_cache_entries.is_empty() {
         db.upsert_file_secret_cache(&new_secret_cache_entries)?;
     }
 
-    // If global secret context expanded, re-redact all cached source records (updating raw_chars too)
+    // Parsed rows were already sanitized with the new context. Scrub only
+    // retained copies so a changed row is never written twice.
+    let mut source_record_changes = 0;
     if redact_changed {
-        db.re_redact_source_records(&redactor)?;
+        let replaced: Vec<_> = removed_paths
+            .iter()
+            .map(String::as_str)
+            .chain(dirty_db_updates.iter().map(|u| u.path.as_str()))
+            .collect();
+        source_record_changes += db.re_redact_source_records(&redactor, &replaced)?;
         let (u2, d2) = resolve_winners(
             &db,
             &affected_canonicals,
@@ -1580,6 +1838,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
         to_delete = d2;
     }
 
+    finish_stage("resolve");
     let out_root = if use_staging {
         staging_dir.as_path()
     } else {
@@ -1596,19 +1855,26 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
     let sessions_upserted = to_upsert.len();
     // SINGLE ATOMIC IMMEDIATE TRANSACTION for file_cache + source_records + deletions + sessions + FTS5!
-    let deleted_raw_paths = db.commit_incremental_atomically(
+    let (deleted_raw_paths, applied) = db.commit_incremental_atomically(
         &removed_paths,
         &dirty_db_updates,
         &to_delete,
         &to_upsert,
         &tokenizer,
     )?;
+    source_record_changes += applied;
+    crate::recall::refresh_inbox_spans(
+        &db,
+        to_upsert.iter().map(|(s, _, _)| s.canonical_id.as_str()),
+    )?;
+    db.update_health()?;
     let sessions_deleted = if use_staging {
         staging_deleted_count
     } else {
         deleted_raw_paths.len()
     };
 
+    finish_stage("index");
     let all_sessions = db.load_all_sessions()?;
     let sessions_total = all_sessions.len();
 
@@ -1626,6 +1892,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             manifest_corrupt,
         )?;
 
+    finish_stage("views");
     // Compute retained raw files & pending cleanup
     let active_raw_set: HashSet<String> =
         all_sessions.iter().map(|s| s.raw_md_path.clone()).collect();
@@ -1665,6 +1932,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
     db.set_meta("pipeline_fingerprint", &pipeline_fp)?;
     db.set_meta("tokenizer_fingerprint", &tokenizer_fp)?;
+    policy.stamp(&db, &hidden)?;
     db.set_meta("redact_fingerprint", &redact_fp)?;
     db.set_meta("redact_rules_version", REDACT_RULES_VERSION)?;
     db.set_meta("build_in_progress", "0")?;
@@ -1713,7 +1981,14 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             check_promotion_target(kb_root, rel)?;
         }
 
-        if live_db_path.exists() {
+        if private_publish {
+            check_promotion_target(kb_root, crate::privacy::FILE)?;
+            for target in crate::privacy::ARCHIVE_BACKUPS {
+                check_promotion_target(kb_root, target)?;
+            }
+            crate::bindings::Bindings::load(&Database::open_readonly(kb_root)?)?;
+            crate::memory::validate_store(kb_root)?;
+        } else if live_db_path.exists() {
             let backup = "_system/engram.db.bak";
             check_promotion_target(kb_root, backup)?;
             let staged_backup = staging_dir.join(backup);
@@ -1743,6 +2018,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 
         // From here on, an interrupted promotion must block reads until the next repair.
         atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
+        if private_publish {
+            policy.publish(kb_root, &hidden.ids)?;
+        }
         for suffix in ["-wal", "-shm", "-journal"] {
             let p = PathBuf::from(format!("{}{suffix}", live_db_path.display()));
             if p.exists() {
@@ -1792,6 +2070,9 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
             }
         }
         if !pending_cleanup.is_empty() {
+            if private_publish {
+                anyhow::bail!("incomplete privacy cleanup; repair file permissions and rebuild");
+            }
             pending_cleanup.sort();
             pending_cleanup.dedup();
             save_manifest(
@@ -1840,11 +2121,17 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
     // Redact warnings before persisting `last_build.json` so parse-error snippets can never leak secrets.
     let safe_warnings: Vec<String> = warnings.into_iter().map(|w| redactor.redact(&w)).collect();
 
+    finish_stage("publish");
     let summary = BuildSummary {
         elapsed_ms: t0.elapsed().as_millis(),
+        timings_ms,
         sources_found: sources.len(),
         files_total,
         files_parsed,
+        files_appended,
+        jsonl_bytes_reused,
+        source_record_changes,
+        secret_scan_bytes_reused: scan_out.reused,
         files_skipped_cached,
         files_failed,
         sessions_total,
@@ -1867,7 +2154,7 @@ pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<Bu
 /// Deterministic winner selection across all surviving source records for the same `canonical_id`.
 /// Input `candidates` is already sorted by `(msgs DESC, raw_chars DESC, source_priority DESC, source_path ASC)`.
 fn merge_and_extract_winner(
-    candidates: &[SourceRecordRow],
+    candidates: &[&SourceRecordRow],
     redactor: &Redactor,
 ) -> Option<CleanSession> {
     let winner = candidates.first()?;
@@ -1925,7 +2212,7 @@ fn merge_and_extract_winner(
     let joined_all = format!("{}\n{}", prompts.join("\n"), asst.join("\n"));
     let raw_chars = joined_all.chars().count();
     let tokens = est_tokens(&joined_all);
-    let conclusions = extract_conclusions(&asst, 14);
+    let conclusions = extract_turn_conclusions(&winner.prompts, &winner.asst, &winner.timeline, 14);
     let artifacts = extract_artifacts(&prompts, &asst, 12);
 
     let mut hasher = Sha256::new();
@@ -1958,6 +2245,7 @@ fn merge_and_extract_winner(
         hasher.update(a.as_bytes());
     }
     hasher.update(conclusions.len().to_le_bytes());
+    hasher.update(serde_json::to_vec(&winner.timeline).expect("typed turn metadata"));
     for c in &conclusions {
         hasher.update(c.kind.len().to_le_bytes());
         hasher.update(c.kind.as_bytes());
@@ -3197,9 +3485,38 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
         }
     }
 
-    // 3. Scan generated index.md, _system/graph.json, and _system/last_build.json
-    for rel in ["index.md", "_system/graph.json", "_system/last_build.json"] {
+    // 3. Check generated files and the independent manual workspace settings.
+    const WORKSPACES: &str = "_system/workspaces.json";
+    const INBOX: &str = "_system/inbox.json";
+    const FEEDBACK: &str = crate::feedback::FILE;
+    const PRIVACY: &str = crate::privacy::FILE;
+    const MEMORY: &str = "_system/memory.json";
+    const CHECKPOINTS: &str = "_system/inbox-checkpoints.json";
+    for rel in [
+        "index.md",
+        "_system/graph.json",
+        "_system/last_build.json",
+        WORKSPACES,
+        INBOX,
+        CHECKPOINTS,
+        MEMORY,
+        PRIVACY,
+        FEEDBACK,
+    ] {
         let p = kb_root.join(rel);
+        if matches!(
+            rel,
+            WORKSPACES | INBOX | CHECKPOINTS | MEMORY | PRIVACY | FEEDBACK
+        ) && fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file())
+        {
+            structural_errors += 1;
+            issues.push(LintIssue {
+                file: rel.to_string(),
+                severity: "error".to_string(),
+                message: format!("{rel} 必须是普通文件"),
+            });
+            continue;
+        }
         if p.exists() {
             files_checked += 1;
             match fs::read_to_string(&p) {
@@ -3212,6 +3529,46 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                     });
                 }
                 Ok(text) => {
+                    if matches!(rel, INBOX | CHECKPOINTS | MEMORY | PRIVACY | FEEDBACK) {
+                        let (name, validation) = if rel == FEEDBACK {
+                            (
+                                "召回反馈",
+                                crate::feedback::Totals::parse(text.as_bytes()).map(|_| ()),
+                            )
+                        } else if rel == PRIVACY {
+                            (
+                                "隐私规则",
+                                crate::privacy::Policy::parse(text.as_bytes()).map(|_| ()),
+                            )
+                        } else if rel == MEMORY {
+                            ("长期记忆", crate::memory::validate(text.as_bytes()))
+                        } else if rel == INBOX {
+                            ("个人标记", crate::recall::validate_marks(text.as_bytes()))
+                        } else {
+                            (
+                                "待办检查点",
+                                crate::recall::validate_checkpoints(text.as_bytes()),
+                            )
+                        };
+                        if let Err(err) = validation {
+                            structural_errors += 1;
+                            issues.push(LintIssue {
+                                file: rel.to_string(),
+                                severity: "error".to_string(),
+                                message: format!("{name}文件无效，请检查或从备份恢复。{err}"),
+                            });
+                        }
+                    }
+                    if rel == WORKSPACES {
+                        if let Err(err) = crate::bindings::Bindings::parse(text.as_bytes()) {
+                            structural_errors += 1;
+                            issues.push(LintIssue {
+                                file: rel.to_string(),
+                                severity: "error".to_string(),
+                                message: format!("项目绑定文件无效，请检查或从备份恢复。{err}"),
+                            });
+                        }
+                    }
                     let hits = Redactor::scan(&text);
                     if !hits.is_empty() {
                         leak_count += hits.len();
@@ -3267,6 +3624,17 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
     }
     if db_path.exists() {
         let db = Database::open_readonly(kb_root)?;
+        if crate::privacy::Policy::load(kb_root)
+            .and_then(|p| p.verify(&db))
+            .is_err()
+        {
+            structural_errors += 1;
+            issues.push(LintIssue {
+                file: PRIVACY.into(),
+                severity: "error".into(),
+                message: "隐私规则与当前索引不一致，请恢复匹配的备份。".into(),
+            });
+        }
         if db.get_meta("build_in_progress")?.as_deref() == Some("1") {
             structural_errors += 1;
             issues.push(LintIssue {
@@ -3451,4 +3819,45 @@ pub fn format_ymdhms(ts: f64) -> String {
 
 pub fn now_str() -> String {
     Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_log_reads_the_scanned_prefix_despite_live_appends_but_rejects_rewrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout-live.jsonl");
+        let original=concat!(
+            "{\"type\":\"session_meta\",\"timestamp\":1765000000,\"payload\":{\"session_id\":\"live\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"before\"}}\n"
+        );
+        let appended="{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"later\"}}\n";
+        fs::write(&path, original).unwrap();
+        let snapshot = scan_file_for_secrets(&path, &mut Redactor::new(), true, None)
+            .unwrap()
+            .unwrap()
+            .cursor;
+        fs::write(&path, format!("{original}{appended}")).unwrap();
+        let parsed = adapters::parse_codex_log(&path, None, Some(&snapshot)).unwrap();
+        let ParseOutcome::Sessions(records) = parsed.outcome else {
+            panic!("lost session")
+        };
+        assert_eq!(records[0].prompts, ["before"]);
+        assert!(records[0].asst.is_empty());
+        assert_eq!(parsed.cursor.unwrap().offset, original.len() as u64);
+        assert_eq!(
+            adapters::parse_codex(&path).unwrap().unwrap().asst,
+            ["later"]
+        );
+        fs::write(
+            &path,
+            format!("{}{appended}", original.replace("before", "edited")),
+        )
+        .unwrap();
+        assert!(adapters::parse_codex_log(&path, None, Some(&snapshot)).is_err());
+        fs::write(&path, "short").unwrap();
+        assert!(adapters::parse_codex_log(&path, None, Some(&snapshot)).is_err());
+    }
 }

@@ -131,6 +131,39 @@ static INTERROG_CN: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     .collect()
 });
 
+// A conversational particle alone is still searchable. In a longer question
+// it shouldn't retrieve a session solely because it says "那个" or "哪些".
+pub(crate) fn question_filler(term: &str) -> bool {
+    INTERROG_CN.contains(term)
+        || matches!(
+            term,
+            "哪个"
+                | "哪些"
+                | "哪份"
+                | "哪次"
+                | "哪种"
+                | "是哪个"
+                | "是多少"
+                | "什么"
+                | "怎么"
+                | "哪里"
+                | "多少"
+                | "几个"
+                | "那个"
+                | "这个"
+                | "上次"
+                | "当时"
+                | "之前"
+                | "之后"
+                | "后来"
+                | "最后"
+                | "原来"
+                | "还要"
+                | "可不"
+                | "到底"
+        )
+}
+
 const CJK_BIGRAM_STOP_CHARS: &str = "的了在是有不这就人我他她它们与和或也都很么呢吧啊吗着过得地被把让给对从到以于为之而其但并及若如请帮";
 
 /// Tightly scoped bilingual synonym cliques (avoids conflating distinct technical concepts).
@@ -155,6 +188,10 @@ const BUILTIN_SYNONYMS: &[&[&str]] = &[
     &["延迟", "latency", "ttft"],
     &["吞吐", "throughput", "qps"],
     &["部署", "发布", "上线", "deploy", "deployment", "release"],
+    &["打包", "安装包", "发行包", "installer", "packaging"],
+    &["调试", "debugging", "debugger", "debug"],
+    &["技能", "skill", "skills"],
+    &["提交号", "提交哈希", "commit", "commits"],
     &[
         "报错",
         "故障",
@@ -231,6 +268,25 @@ pub struct ExpandedQuery {
     pub raw: String,
     pub primary_terms: Vec<String>,
     pub synonym_terms: Vec<String>,
+}
+
+pub(crate) struct QueryConcept {
+    pub terms: Vec<String>,
+    pub exact_symbol: bool,
+}
+
+impl QueryConcept {
+    pub(crate) fn matches(&self, folded: &str) -> bool {
+        self.terms.iter().any(|term| {
+            if !self.exact_symbol {
+                return folded.contains(term);
+            }
+            let ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+            folded.match_indices(term).any(|(at, _)| {
+                !folded[..at].ends_with(ident) && !folded[at + term.len()..].starts_with(ident)
+            })
+        })
+    }
 }
 
 pub struct Tokenizer {
@@ -548,6 +604,21 @@ impl Tokenizer {
                 word_pool.push(tok);
             }
         }
+        // Jieba can split a dictionary term such as 登录态 in a continuous
+        // question. Recover those roots before expanding their translations.
+        if bounded.chars().any(is_cjk) {
+            let mut compounds: Vec<_> = self
+                .synonym_map
+                .keys()
+                .filter(|t| t.chars().all(is_cjk) && !seen_primary.contains(*t))
+                .filter_map(|t| bounded.find(t).map(|at| (at, t)))
+                .collect();
+            compounds.sort_unstable();
+            for (_, term) in compounds {
+                seen_primary.insert(term.clone());
+                word_pool.push(term.clone());
+            }
+        }
         // If all words were generic/verb CN, allow them back so the query isn't empty
         if word_pool.is_empty() {
             for tok in self.tokenize_units(&bounded, false) {
@@ -613,6 +684,38 @@ impl Tokenizer {
             primary.push(o);
         }
 
+        // Keep internal dots in identifiers but drop sentence punctuation.
+        if primary.iter().any(|term| term.ends_with('.')) {
+            seen_primary.clear();
+            primary.retain_mut(|term| {
+                term.truncate(term.trim_end_matches('.').len());
+                !term.is_empty() && seen_primary.insert(term.clone())
+            });
+        }
+
+        let keep = |term: &String| {
+            !question_filler(term)
+                || self.domain_words_lower.contains(term)
+                || self.synonym_map.contains_key(term)
+        };
+        if primary.iter().any(keep) {
+            primary.retain(keep);
+        }
+
+        // Identifiers are split for recall, but a numeric fragment of an
+        // identifier must not match unrelated ports, dates or status codes.
+        // Keep the full symbol and numbers explicitly supplied on their own.
+        if bounded.bytes().any(|b| b.is_ascii_alphabetic()) {
+            primary.retain(|term| {
+                !term.bytes().all(|b| b.is_ascii_digit())
+                    || bounded
+                        .split(|c: char| {
+                            !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.')
+                        })
+                        .any(|s| s.trim_matches(['.', '-']) == term)
+            });
+        }
+
         // Fallback if query was a single CJK char or pure stopword
         if primary.is_empty() && !bounded.is_empty() {
             let fallback: String = bounded.chars().take(64).collect::<String>().to_lowercase();
@@ -643,6 +746,86 @@ impl Tokenizer {
             primary_terms: primary,
             synonym_terms: synonyms,
         }
+    }
+
+    /// One vote per non-overlapping word, not per Jieba subword, identifier
+    /// component or translation. The original expanded pool still drives recall.
+    pub(crate) fn concepts(&self, query: &ExpandedQuery, synonyms: bool) -> Vec<QueryConcept> {
+        let low = query.raw.to_lowercase();
+        let mut spans = Vec::new();
+        for word in &query.primary_terms {
+            if word.chars().any(is_cjk) {
+                if !self.synonym_map.contains_key(word)
+                    && (GENERIC_CN.contains(word.as_str())
+                        || VERB_CN.contains(word.as_str())
+                        || INTERROG_CN.contains(word.as_str())
+                        || self.jieba().cut(word, true).len() > 1)
+                {
+                    continue;
+                }
+            } else if !word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                continue;
+            }
+            spans.extend(low.match_indices(word).map(|(pos, _)| (pos, word)));
+        }
+        spans.sort_unstable_by_key(|(pos, word)| (*pos, std::cmp::Reverse(word.len())));
+        let mut groups = Vec::new();
+        let mut end = 0;
+        let mut used = HashSet::new();
+        for (pos, root) in spans {
+            if pos < end {
+                continue;
+            }
+            end = pos + root.len();
+            if !used.insert(root) {
+                continue;
+            }
+            let exact_symbol = root.is_ascii()
+                && (root.contains(['.', '_', '-'])
+                    || root.starts_with("0x")
+                    || root.bytes().all(|b| b.is_ascii_digit())
+                    || ASCII_IDENT_RE.find_iter(&query.raw).any(|m| {
+                        let token = m.as_str().trim_end_matches('.');
+                        token.eq_ignore_ascii_case(root) && Self::split_identifier(token).len() > 1
+                    }));
+            let mut terms = vec![root.clone()];
+            if !exact_symbol && synonyms {
+                // Adjacent custom and built-in cliques may share a query word.
+                // Traverse only explicit query roots and already selected aliases.
+                let mut i = 0;
+                while let Some(word) = terms.get(i) {
+                    i += 1;
+                    if !query.primary_terms.contains(word) {
+                        continue;
+                    }
+                    if let Some(aliases) = self.synonym_map.get(word) {
+                        for alias in aliases {
+                            if (query.primary_terms.contains(alias)
+                                || query.synonym_terms.contains(alias))
+                                && used.insert(alias)
+                            {
+                                terms.push(alias.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !root.is_ascii() {
+                for term in &query.primary_terms {
+                    if root.contains(term) && used.insert(term) {
+                        terms.push(term.clone());
+                    }
+                }
+            }
+            groups.push(QueryConcept {
+                terms,
+                exact_symbol,
+            });
+        }
+        groups
     }
 
     pub fn synonyms_of(&self, term: &str) -> Vec<String> {

@@ -1,0 +1,372 @@
+//! A project handoff built from the same scoped candidates as ordinary context.
+//! Keep current observations separate from historical, directly openable quotes.
+use super::{
+    candidates, context_selection, message, Evidence, IndexSnapshot, SearchOptions, Tokenizer,
+};
+use crate::config::Config;
+use crate::db::{Database, SourceRecordRow};
+use crate::extract::{budget_prefix, est_tokens, sentence_spans};
+use crate::inspect::{self, Snapshot};
+use crate::model::{Phase, Role, Turn};
+use crate::recall::{decisions::relevant, reference::seal, Workspace};
+use crate::redact::Redactor;
+use anyhow::Result;
+use chrono::{Local, TimeZone};
+use regex::{Regex, RegexSet};
+use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+/// A short, direct user statement can suggest a durable memory. These are
+/// leads for manual review only. Never apply a candidate as an instruction.
+pub fn candidate_kind(text: &str) -> Option<&'static str> {
+    static SKIP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)[?？\r\n]|^[>"'“「『]|(?:吗|么|呢)[。！]?$|是否|要不要|能不能|可不可以|这次|这轮|本次|临时|暂时|举例|示例|例如|比如|假设|如果|不用记|不要记|不必记|无需记|忘掉|忘记|(?:^|\b)(?:example|if|this time|for now|temporarily|forget)\b"#).unwrap()
+    });
+    static DURABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)以后|今后|往后|始终|长期|一直|默认|每次|每当|一律|保持手动|继续(?:保持|使用|保留|沿用)|务必|必须|禁止|不得|不允许|只允许|请记住|记住这|项目约定|我(?:的)?(?:更)?(?:偏好|喜欢|习惯|不喜欢)|\b(?:always|never|from now on|by default|each time|every time|i prefer|keep using|remember that|must)\b").unwrap()
+    });
+    static BACKGROUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:项目|仓库|工具).{0,20}(?:个人(?:自用|使用)|自己(?:在)?用|自用|主要用于|长期用于|仅供|面向)|\b(?:project|repository|tool) is (?:only )?for (?:my )?personal use\b").unwrap()
+    });
+    static CATEGORIES: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new([
+            r"(?i)踩坑|教训|曾经|曾导致|会导致|会丢失|防止|避免|\b(?:pitfall|avoid|causes?)\b",
+            r"(?i)偏好|喜欢|习惯|回复|回答|请用中文|请用英文|\b(?:i prefer|reply|respond)\b",
+            r"(?i)每次|每当|流程|先.{1,32}再|(?:提交|修改|改完|构建|测试|完成)(?:后|前)|\b(?:each time|every time|after|before|workflow)\b",
+            r"(?i)决定|采用|使用|选用|保留|沿用|改用|选型|\b(?:use|using|adopt|decided|retain)\b",
+        ]).unwrap()
+    });
+    let text = text.trim();
+    if !(4..=360).contains(&text.chars().take(361).count())
+        || text.contains('`')
+        || SKIP.is_match(text)
+    {
+        return None;
+    }
+    if BACKGROUND.is_match(text) {
+        return Some("background");
+    }
+    if !DURABLE.is_match(text) {
+        return None;
+    }
+    Some(match CATEGORIES.matches(text).iter().next() {
+        Some(0) => "pitfall",
+        Some(1) => "preference",
+        Some(2) => "workflow",
+        Some(3) => "decision",
+        _ => "rule",
+    })
+}
+
+// The last prompt alone often omits a standing constraint. Look at recent
+// direct user messages without interpreting pasted code or quoted text.
+fn user_notes(rec: &SourceRecordRow, matches: &impl Fn(&str) -> bool) -> Vec<Evidence> {
+    let mut notes = Vec::new();
+    for (index, text) in rec.prompts.iter().enumerate().rev().take(16) {
+        if text.contains("```") || text.contains("~~~") {
+            continue;
+        }
+        let origin = rec
+            .timeline
+            .iter()
+            .find(|t| t.role == Role::Prompt && t.index == index);
+        for (_, sentence) in sentence_spans(text).into_iter().rev() {
+            if candidate_kind(sentence).is_none() || !matches(sentence) {
+                continue;
+            }
+            notes.push(Evidence {
+                kind: "user_note".to_owned(),
+                origin: origin.copied(),
+                text: Redactor::redact_inplace(sentence),
+            });
+            if notes.len() == 2 {
+                return notes;
+            }
+        }
+    }
+    notes
+}
+
+#[derive(Serialize)]
+pub struct ProjectBrief {
+    #[serde(flatten)]
+    snapshot: IndexSnapshot,
+    current: Option<Snapshot>,
+    selected_sessions: usize,
+    items: Vec<BriefItem>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct BriefItem {
+    #[serde(flatten)]
+    evidence: Evidence,
+    session_id: String,
+    date: Option<String>,
+    ordered: bool,
+    reference: String,
+    clipped: bool,
+}
+
+impl BriefItem {
+    fn category(&self) -> u8 {
+        match self.evidence.kind.as_str() {
+            "user_update" | "user_note" => 0,
+            "pending" => 1,
+            "reported_done" | "fix" => 2,
+            "decision" => 3,
+            "request" => 4,
+            "commit" | "path" | "version" => 5,
+            "pitfall" | "finding" => 6,
+            "answer" | "match" => 7,
+            _ => 8,
+        }
+    }
+
+    fn prefix(&self) -> String {
+        let date = self.date.as_deref().unwrap_or(if self.ordered {
+            "时间未知"
+        } else {
+            "时间和顺序未知"
+        });
+        format!(
+            "- {} [{date} · {} · {}] ",
+            self.evidence.title(),
+            self.session_id,
+            self.reference,
+        )
+    }
+
+    fn line(&self) -> String {
+        let tail = if self.clipped { "…" } else { "" };
+        format!("{}{}{tail}\n", self.prefix(), self.evidence.text)
+    }
+}
+
+const PARTIAL: &str = "部分历史未显示。\n";
+
+impl ProjectBrief {
+    fn header(&self, empty: bool) -> String {
+        let mut body = self.snapshot.notice();
+        if let Some(current) = &self.current {
+            body.push_str(&current.render());
+        }
+        body.push_str(if empty {
+            "当前范围内没有匹配的可引用历史记录。\n"
+        } else {
+            "历史摘录，尚未核对当前实现和验证结果。\n"
+        });
+        body
+    }
+
+    /// Never return half of a reference or an unattributed quote, even if a
+    /// caller re-renders the brief with a smaller budget.
+    pub fn render(&self, max_tokens: usize) -> String {
+        let mut body = self.header(self.items.is_empty() && !self.truncated);
+        if est_tokens(&body) > max_tokens {
+            return budget_prefix("预算不足，请增加 max_tokens。", max_tokens).to_owned();
+        }
+        let mut left = max_tokens.saturating_sub(est_tokens(&body));
+        let mut partial = self.truncated;
+        for item in &self.items {
+            let line = item.line();
+            let cost = est_tokens(&line);
+            if cost + est_tokens(PARTIAL) > left {
+                partial = true;
+                break;
+            }
+            body.push_str(&line);
+            left -= cost;
+        }
+        if partial && left >= est_tokens(PARTIAL) {
+            body.push_str(PARTIAL);
+        }
+        body
+    }
+}
+
+// With no timeline, locate an actual matching role/index but do not infer
+// dates, adjacency or ordering from independent prompt and reply arrays.
+fn unordered_origin(rec: &SourceRecordRow, kind: &str, quote: &str) -> Option<Turn> {
+    let assistant = || {
+        rec.asst
+            .iter()
+            .rposition(|text| text.contains(quote))
+            .map(|i| Turn::assistant(i, None))
+    };
+    let prompt = || {
+        rec.prompts
+            .iter()
+            .rposition(|text| text.contains(quote))
+            .map(|i| Turn::prompt(i, None))
+    };
+    match kind {
+        "request" | "user_note" => prompt(),
+        "path" | "commit" | "version" | "match" => assistant().or_else(prompt),
+        _ => assistant(),
+    }
+}
+
+fn anchor(
+    rec: &SourceRecordRow,
+    mut evidence: Evidence,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<BriefItem> {
+    let mut quote = evidence.text.as_str();
+    if evidence.kind == "match" {
+        quote = quote.strip_prefix("...").unwrap_or(quote);
+    }
+    let clipped = quote.ends_with("...");
+    quote = quote.strip_suffix("...").unwrap_or(quote).trim();
+    if quote.is_empty() {
+        return None;
+    }
+    let turn = match evidence.origin {
+        Some(t) if rec.timeline.is_empty() => Turn { ts: None, ..t },
+        Some(t) => *rec
+            .timeline
+            .iter()
+            .find(|entry| entry.role == t.role && entry.index == t.index)?,
+        None if rec.timeline.is_empty() => unordered_origin(rec, &evidence.kind, quote)?,
+        None => return None,
+    };
+    let text = message(rec, turn)?;
+    if turn.phase == Phase::Commentary || text.starts_with("[external_agent_tool_") {
+        return None;
+    }
+    // A reply or artifact can belong to the matching exchange without
+    // repeating its subject. Do not inherit across user messages.
+    if !matches(quote) {
+        let artifact = matches!(evidence.kind.as_str(), "commit" | "path" | "version");
+        if !(artifact && matches(text)) {
+            let pos = rec.timeline.iter().position(|t| *t == turn)?;
+            let prompt = rec.timeline[..pos]
+                .iter()
+                .rfind(|t| t.role == Role::Prompt)?;
+            if turn.role != Role::Assistant || !matches(message(rec, *prompt)?) {
+                return None;
+            }
+        }
+    }
+    let byte = text.find(quote)?;
+    let offset = text[..byte].chars().count();
+    let location = format!("{} #{} @ char {offset}", turn.label(), turn.index);
+    let date = turn
+        .ts
+        .filter(|t| t.is_finite() && *t > 0.)
+        .and_then(|t| Local.timestamp_opt(t as i64, 0).single())
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string());
+    evidence.text = quote.to_owned();
+    evidence.origin = Some(turn);
+    Some(BriefItem {
+        evidence,
+        date,
+        ordered: !rec.timeline.is_empty(),
+        session_id: Redactor::redact_inplace(&rec.canonical_id),
+        reference: seal(&rec.canonical_id, &location, text),
+        clipped,
+    })
+}
+
+pub fn project_brief(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    budget: usize,
+) -> Result<ProjectBrief> {
+    let (lock, hits, terms, snapshot) = context_selection(cfg, root, opts, budget)?;
+    let groups = if terms.is_empty() {
+        Vec::new()
+    } else {
+        let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
+        tokenizer.concepts(&tokenizer.expand_query(&opts.query), opts.use_synonyms)
+    };
+    let matches = |text: &str| terms.first().is_none_or(|raw| relevant(&groups, raw, text));
+    let db = Database::open_readonly(root)?;
+    let mut quotes = Vec::new();
+    for hit in &hits {
+        let Some(session) = db.get_session_by_id_or_prefix(&hit.canonical_id)? else {
+            continue;
+        };
+        let Some(rec) = db.load_winning_source_record(&hit.canonical_id)? else {
+            continue;
+        };
+        quotes.extend(
+            candidates(&session, &rec, &terms)
+                .into_iter()
+                .chain(user_notes(&rec, &matches))
+                .filter_map(|e| anchor(&rec, e, &matches)),
+        );
+    }
+    drop(db);
+    drop(lock);
+
+    // Give each kind of evidence a turn before spending the rest of a small
+    // budget on repetitions of a frequent category. Keep the newest duplicate.
+    quotes.sort_by_key(|item| {
+        let time = item
+            .evidence
+            .origin
+            .and_then(|t| t.ts)
+            .map(|ts| (ts * 1000.) as i64);
+        (item.category(), Reverse(time))
+    });
+    let mut seen = HashSet::new();
+    let mut counts = BTreeMap::new();
+    let mut ranked = Vec::new();
+    for item in quotes {
+        let user = item.evidence.origin.is_some_and(|t| t.role == Role::Prompt);
+        if !seen.insert((user, item.evidence.text.clone())) {
+            continue;
+        }
+        let count = counts.entry(item.category()).or_insert(0);
+        ranked.push((*count, item));
+        *count += 1;
+    }
+    ranked.sort_by_key(|(round, _)| *round);
+
+    // A path fragment or multi-root alias can select historical records,
+    // but cannot identify a local checkout to inspect.
+    let current = opts
+        .cwd
+        .as_deref()
+        .and_then(|cwd| match Workspace::new(cfg, cwd) {
+            Workspace::Roots(roots) if roots.len() == 1 => inspect::snapshot(cfg, &roots[0]),
+            _ => None,
+        });
+    let mut report = ProjectBrief {
+        snapshot,
+        current,
+        selected_sessions: hits.len(),
+        items: Vec::new(),
+        truncated: false,
+    };
+    let mut left =
+        budget.saturating_sub(est_tokens(&report.header(ranked.is_empty())) + est_tokens(PARTIAL));
+    for (_, mut item) in ranked {
+        let available = left.saturating_sub(est_tokens(&item.prefix()) + 2);
+        let limit = available.min((budget / 6).clamp(40, 160));
+        let cost = est_tokens(&item.evidence.text);
+        if limit < cost.min(12) {
+            report.truncated = true;
+            continue;
+        }
+        if cost > limit {
+            item.evidence
+                .text
+                .truncate(budget_prefix(&item.evidence.text, limit).len());
+            item.clipped = true;
+        }
+        let cost = est_tokens(&item.line());
+        if cost > left {
+            report.truncated = true;
+            continue;
+        }
+        left -= cost;
+        report.items.push(item);
+    }
+    Ok(report)
+}

@@ -6,7 +6,7 @@
 |---|---|---|
 | **Antigravity** | `antigravity` | `~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl` |
 | **Codex CLI / Desktop** | `codex` | `~/.codex/sessions/**/rollout-*.jsonl` |
-| **Codex Desktop 实时库** | `codex` | `~/.codex/thread_history_1.sqlite`（自动关联 `sqlite/codex.db` 标题与 cwd） |
+| **Codex Desktop 实时库** | `codex` | `~/.codex/thread_history_*.sqlite`（关联同目录的 `state_*.sqlite` 与 `sqlite/codex.db`） |
 | **DeepSeek Harness** | `dsh` | `$DSH_HOME/sessions/<项目>/<会话>/session[.vN].jsonl[.zstd]` |
 | **DeepSeek Harness 可选 SQLite 后端** | `dsh` | `$DSH_HOME/sessions/.segments/sessions.sqlite`（含 `sessions.sqlite.cold/` 冷归档） |
 | **Claude Code** | `claude` | `~/.claude/projects/**/*.jsonl`（自动跳过 `isSidechain` 子代理） |
@@ -22,6 +22,21 @@
 | **aider** | `aider` | `.aider.chat.history.md` |
 | **任意自定义 Agent** | `generic` | 含 `role`/`sender` + `content`/`text` 的 JSON / JSONL |
 
+用表中的标识限定客户端，例如 `engram inbox --agent codex --view review`。回查近期会话范围外的[个人标记](./commands.md#管理个人标记)时，同样遵守客户端筛选条件。若保存检查点时指定了 `--agent codex`，下次用 `engram inbox --agent codex --since-last` [查看待办变化](./commands.md#查看待办变化)。省略 `--agent` 时，跨客户端查询使用独立的检查点。
+
+## Codex
+
+- 从 1.3.1 起，SQLite 中的助手回复优先读取 `agentMessage.text`，为空时读取 `content` 的文本块。按 `rollout_ordinal` 保留顺序，来源提供阶段时区分进度和最终答复。
+- `sqlite/codex.db` 可提供标题和工作目录。`state_*.sqlite` 按数字版本从新到旧补全缺失的 `cwd`，并帮助排除子代理线程。JSONL 同时有 `id` 和 `session_id` 时以线程 `id` 为准。子代理可能与父会话共享 `session_id`。旧客户端可缺少状态库。已有状态库无法读取时会报错，避免把已排除的会话纳入检索。
+- 增量构建也检查 SQLite 的 WAL，能识别尚未写回主库的变化。Codex JSONL 的前缀通过 SHA-256 校验后只解码追加记录。旧日志缺少换行、元数据或可用时间戳，存在待去重的用户事件，或已知前缀被改写时，重新解析整个文件。脱敏扫描期间仍可追加新记录，扫描范围之外的内容会在后续刷新时处理。已扫描部分在解析前被改写时，本轮跳过该文件并报告错误。
+- 对以换行结束、至少 64 KiB 的 Codex JSONL，1.7.0 起保存文件路径摘要、已扫描长度、引入敏感值的行偏移和校验值。缓存不含凭据明文。下次仍读取和校验整个已知前缀，在内存中重读相关行以恢复跨文件脱敏上下文，再扫描新增内容。改写、截断、偏移损坏或规则变更时重新扫描。
+
+## 日志大小与截断
+
+除 DSH 外，单个 `.jsonl` 文件上限为 256 MiB，逐行读取时每行最多 4 MiB（含换行符）。单行超限时会报告该文件读取失败，增量构建保留此前的有效归档。单个 `.json` 文件上限为 32 MiB。用 `engram probe --json` 的 `skipped_files` 查看超限文件。
+
+单条消息最多归档 262,144 个字符。超长消息保留首尾，中间有截断标记。`engram report --json` 的 `health` 按客户端统计截断消息和超限文件。增大查询预算无法恢复已截掉的正文。
+
 ## DeepSeek Harness（DSH）
 
 `DSH_HOME` 默认为 `~/.dsh`。如果 DSH 使用了自定义目录，运行 Engram 时也要设置同一个环境变量，或在 `sources` 中指定会话目录。
@@ -33,7 +48,7 @@
 
 ## 添加自定义来源
 
-在 `~/.engram/config.json` 的 `sources` 中添加目录或导出文件：
+在 `~/.engram/config.json` 的 `sources` 中添加目录或导出文件。默认还会发现内置来源。只收录指定来源时设置 `sources_only` 为 `true`。
 
 ```json
 {

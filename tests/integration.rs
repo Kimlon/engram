@@ -761,7 +761,7 @@ fn explicit_missing_config_fails_instead_of_silently_widening_scope() {
 }
 
 #[test]
-fn mcp_real_subprocess_stdio_protocol_and_all_six_tools() {
+fn mcp_real_subprocess_stdio_protocol_and_tool_discovery() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     let kb = dir.path().join("kb");
@@ -882,7 +882,11 @@ fn mcp_real_subprocess_stdio_protocol_and_all_six_tools() {
     assert_eq!(resps[1]["error"]["code"], -32600);
     assert_eq!(resps[2]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(resps[3]["error"]["code"], -32601);
-    assert_eq!(resps[4]["result"]["tools"].as_array().unwrap().len(), 6);
+    let tools = resps[4]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    assert!(tools.iter().any(|t| t["name"] == "engram_recall"));
+    assert!(tools.iter().any(|t| t["name"] == "engram_decisions"));
+    assert!(tools.iter().any(|t| t["name"] == "engram_inbox"));
     assert_eq!(resps[5]["error"]["code"], -32602);
     assert_eq!(resps[6]["error"]["code"], -32602);
 
@@ -2191,7 +2195,7 @@ fn v101_secret_cache_never_stores_plaintext_handles_cross_file_offline_and_legac
 
 #[test]
 fn v101_unified_deletion_and_offline_protection_across_force_migration_and_mcp() {
-    assert_eq!(engram::db::SCHEMA_VERSION, "4");
+    assert_eq!(engram::db::SCHEMA_VERSION, "5");
     assert_ne!(engram::db::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"));
 
     let dir = TempDir::new().unwrap();

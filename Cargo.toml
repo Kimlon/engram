@@ -1,6 +1,6 @@
 [package]
 name = "engram"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Engram — Zero-LLM local conversation memory archive, SQLite FTS5 BM25 recall engine, and MCP server for 15+ AI coding clients"
@@ -15,6 +15,7 @@ name = "engram"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -29,9 +30,7 @@ serde-saphyr = { version = "1.3", default-features = false, features = ["deseria
 sha2 = "0.10"
 walkdir = "2.5"
 zstd = { version = "0.14", default-features = false }
-
-[dev-dependencies]
-tempfile = "3.14"
+tempfile = "3.20"
 
 [profile.release]
 opt-level = 3

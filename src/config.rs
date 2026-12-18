@@ -2,11 +2,12 @@ use crate::redact::REDACT_RULES_VERSION;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const INDEX_RULES_VERSION: &str = "2";
+pub const INDEX_RULES_VERSION: &str = "3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
@@ -139,6 +140,9 @@ pub struct Config {
     pub domain_words: Vec<String>,
     #[serde(default)]
     pub synonyms: Vec<Vec<String>>,
+    /// Query-time names for explicit workspace roots. No index rebuild needed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_aliases: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub gate: GateConfig,
     #[serde(default)]
@@ -159,6 +163,7 @@ impl Default for Config {
             sources_only: false,
             domain_words: Vec::new(),
             synonyms: Vec::new(),
+            workspace_aliases: BTreeMap::new(),
             gate: GateConfig::default(),
             read_hint: ReadHintConfig::default(),
             clustering: ClusterConfig::default(),
@@ -235,6 +240,21 @@ impl Config {
     pub fn validate(&mut self) -> Result<()> {
         if self.kb_root.trim().is_empty() {
             self.kb_root = default_kb_root();
+        }
+        let mut aliases = HashSet::new();
+        for (name, roots) in &self.workspace_aliases {
+            if name.trim().is_empty()
+                || name.trim() != name
+                || matches!(name.as_str(), "." | ".." | "~")
+                || matches!(name.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+                || name.contains(['/', '\\', '\0'])
+                || !aliases.insert(name.to_ascii_lowercase())
+            {
+                bail!("invalid config: workspace_aliases keys must be unique non-empty names, not paths");
+            }
+            if roots.is_empty() || roots.iter().any(|root| workspace_root(root).is_none()) {
+                bail!("invalid config: workspace_aliases entries require absolute directories or ~/ paths");
+            }
         }
         if !self.gate.min_compression.is_finite() || self.gate.min_compression < 0.0 {
             bail!("invalid config: gate.min_compression must be finite and >= 0");
@@ -319,6 +339,47 @@ impl Config {
         }
         format!("{:x}", h.finalize())[..16].to_string()
     }
+}
+
+/// Compare archived paths lexically. A project can be offline or on another OS.
+/// A trailing slash makes prefix matching respect directory boundaries.
+pub(crate) fn workspace_root(path: &str) -> Option<String> {
+    if path.contains('\0') {
+        return None;
+    }
+    let path = expand_tilde(&path.trim().replace('\\', "/"));
+    let mut path = path.to_str()?.replace('\\', "/");
+    let (prefix, protected) = if path.starts_with("//") {
+        ("//", 2) // UNC server and share
+    } else if path.starts_with('/') {
+        ("/", 0)
+    } else if matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        ("", 1) // Windows drive
+    } else {
+        return None;
+    };
+    if protected > 0 {
+        path.make_ascii_lowercase();
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.len() <= protected => return None,
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.len() < protected {
+        return None;
+    }
+    let mut root = format!("{prefix}{}", parts.join("/"));
+    if !root.ends_with('/') {
+        root.push('/');
+    }
+    Some(root)
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {

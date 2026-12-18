@@ -1,14 +1,17 @@
-use crate::model::{Artifact, CleanSession, Conclusion, GraphEdge, TopicPageMeta};
+use crate::bindings::Bindings;
+use crate::model::{
+    Artifact, CleanSession, Conclusion, GraphEdge, JsonlCursor, SourceHealth, TopicPageMeta, Turn,
+};
 use crate::redact::Redactor;
 use crate::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 
 // Both row types share one FTS corpus so BM25 uses the same document frequencies.
 // SQLite autoincrement IDs are positive: doc_id for a session, -chunk_id for an excerpt.
@@ -48,6 +51,7 @@ pub struct DirtyFileUpdate {
     pub parser_ver: u32,
     pub excluded_ids: Vec<String>,
     pub rows: Vec<SourceRecordRow>,
+    pub cursor: Option<JsonlCursor>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +62,7 @@ pub struct CachedClusterTerms {
     pub prompt_terms: HashMap<String, usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceRecordRow {
     pub source_path: String,
     pub canonical_id: String,
@@ -74,6 +78,9 @@ pub struct SourceRecordRow {
     pub end: f64,
     pub prompts: Vec<String>,
     pub asst: Vec<String>,
+    pub timeline: Vec<Turn>,
+    pub truncated_messages: usize,
+    pub unsupported_messages: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +275,11 @@ impl Database {
                 parser_ver INTEGER NOT NULL DEFAULT 0,
                 excluded_ids TEXT NOT NULL DEFAULT '[]'
             );
+            CREATE TABLE IF NOT EXISTS jsonl_cursors (
+                path TEXT PRIMARY KEY,
+                byte_offset INTEGER NOT NULL,
+                prefix_sha256 TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS session_cluster_terms (
                 canonical_id TEXT PRIMARY KEY,
                 content_hash TEXT NOT NULL,
@@ -295,6 +307,9 @@ impl Database {
                 end_ts REAL NOT NULL,
                 prompts_json TEXT NOT NULL,
                 asst_json TEXT NOT NULL,
+                timeline_json TEXT NOT NULL DEFAULT '[]',
+                truncated_messages INTEGER NOT NULL DEFAULT 0,
+                unsupported_messages INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source_path, canonical_id)
             );
             CREATE INDEX IF NOT EXISTS idx_sr_canonical ON source_records(canonical_id);
@@ -404,7 +419,19 @@ impl Database {
         if self.get_meta("build_in_progress")?.as_deref() == Some("1") {
             bail!("archive has an interrupted build (build_in_progress=1); run `engram build` to repair before reading");
         }
-        Ok(())
+        crate::privacy::Policy::load(kb_root)?.verify(self)
+    }
+
+    /// Read-side freshness checks never need the (sometimes very large)
+    /// session ID and exclusion lists used to reconcile a build.
+    pub(crate) fn file_signatures(&self) -> Result<HashMap<String, (String, String, u32)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, agent, dep_sig, parser_ver FROM file_cache")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn load_file_cache(&self) -> Result<HashMap<String, CachedFileMeta>> {
@@ -475,6 +502,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM file_cache;
+             DELETE FROM jsonl_cursors;
              DELETE FROM file_secret_cache;
              DELETE FROM source_records;
              DELETE FROM session_cluster_terms;
@@ -488,13 +516,30 @@ impl Database {
         Ok(())
     }
 
+    /// Resume exactly this file's own sanitized record, not the winner
+    /// (which can be a different source for the same thread).
+    pub(crate) fn codex_checkpoint(
+        &self,
+        path: &str,
+    ) -> Result<Option<(JsonlCursor, SourceRecordRow)>> {
+        Ok(self.conn.query_row(
+            "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages, byte_offset, prefix_sha256
+               FROM source_records JOIN jsonl_cursors ON path=source_path
+              WHERE source_path=?1 AND agent='codex' AND truncated_messages=0",
+            [path], |r| Ok((JsonlCursor{offset:r.get(17)?,prefix_sha256:r.get(18)?},row_to_source_record(r)?))
+        ).optional()?)
+    }
+
     pub fn load_source_records_for_canonical(
         &self,
         canonical_id: &str,
     ) -> Result<Vec<SourceRecordRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
-                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages
              FROM source_records
              WHERE canonical_id = ?1
              ORDER BY msgs DESC, raw_chars DESC, source_priority DESC, source_path ASC",
@@ -513,7 +558,8 @@ impl Database {
     ) -> Result<Option<SourceRecordRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
-                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages
              FROM source_records
              WHERE canonical_id = ?1 AND source_path =
                  (SELECT source_path FROM sessions WHERE canonical_id = ?1)",
@@ -521,6 +567,28 @@ impl Database {
         Ok(stmt
             .query_row(params![canonical_id], row_to_source_record)
             .optional()?)
+    }
+
+    /// Stream the selected winners in a single bounded query. Starting at
+    /// json_each keeps both lookups indexed even for a tiny project window.
+    pub(crate) fn visit_winners(
+        &self,
+        ids: &[&str],
+        mut visit: impl FnMut(usize, SourceRecordRow),
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT r.source_path,r.canonical_id,r.native_id,r.agent,r.source_priority,r.msgs,r.raw_chars,
+                    r.title,r.title_src,r.cwd,r.start_ts,r.end_ts,r.prompts_json,r.asst_json,
+                    r.timeline_json,r.truncated_messages,r.unsupported_messages,requested.key
+             FROM json_each(?1) AS requested
+             CROSS JOIN sessions s ON s.canonical_id=requested.value
+             CROSS JOIN source_records r ON r.canonical_id=s.canonical_id AND r.source_path=s.source_path",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(ids)?])?;
+        while let Some(row) = rows.next()? {
+            visit(row.get(17)?, row_to_source_record(row)?);
+        }
+        Ok(())
     }
 
     pub fn max_session_end_ts(&self) -> Result<f64> {
@@ -547,7 +615,8 @@ impl Database {
     pub fn load_all_source_records(&self) -> Result<Vec<SourceRecordRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
-                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages
              FROM source_records",
         )?;
         let rows = stmt.query_map([], row_to_source_record)?;
@@ -558,9 +627,15 @@ impl Database {
         Ok(out)
     }
 
-    /// Re-redact all persisted `source_records` in bounded keyset batches (no full-DB RAM spike),
+    /// Re-redact retained `source_records` in bounded keyset batches (no full-DB RAM spike),
     /// recalculating `raw_chars` so multi-source winner tie-breaking matches full builds!
-    pub fn re_redact_source_records(&mut self, redactor: &Redactor) -> Result<()> {
+    pub fn re_redact_source_records(
+        &mut self,
+        redactor: &Redactor,
+        replaced: &[&str],
+    ) -> Result<usize> {
+        let mut changed = 0;
+        let replaced = serde_json::to_string(replaced)?;
         const BATCH_SIZE: i64 = 200;
         let tx = self
             .conn
@@ -568,9 +643,11 @@ impl Database {
         {
             let mut sel = tx.prepare(
                 "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
-                        title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
+                        title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages
                  FROM source_records
-                 WHERE (source_path > ?1) OR (source_path = ?1 AND canonical_id > ?2)
+                 WHERE ((source_path > ?1) OR (source_path = ?1 AND canonical_id > ?2))
+                   AND source_path NOT IN (SELECT value FROM json_each(?4))
                  ORDER BY source_path ASC, canonical_id ASC
                  LIMIT ?3",
             )?;
@@ -586,7 +663,7 @@ impl Database {
                 let mut batch = Vec::new();
                 {
                     let rows = sel.query_map(
-                        params![&cursor_sp, &cursor_cid, BATCH_SIZE],
+                        params![&cursor_sp, &cursor_cid, BATCH_SIZE, &replaced],
                         row_to_source_record,
                     )?;
                     for r in rows {
@@ -604,7 +681,15 @@ impl Database {
                     let asst: Vec<String> = row.asst.iter().map(|a| redactor.redact(a)).collect();
                     let raw_chars = prompts.iter().map(|s| s.chars().count()).sum::<usize>()
                         + asst.iter().map(|s| s.chars().count()).sum::<usize>();
-                    upd.execute(params![
+                    if title == row.title
+                        && cwd == row.cwd
+                        && prompts == row.prompts
+                        && asst == row.asst
+                        && raw_chars == row.raw_chars
+                    {
+                        continue;
+                    }
+                    changed += upd.execute(params![
                         row.source_path,
                         row.canonical_id,
                         title,
@@ -624,7 +709,7 @@ impl Database {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
     pub fn load_all_canonical_ids_in_sessions(&self) -> Result<Vec<String>> {
@@ -639,7 +724,82 @@ impl Database {
         Ok(out)
     }
 
-    /// Count total rows in `sessions` without loading full records.
+    /// Count only the selected transcript of each searchable session. Calculate
+    /// this once per build so a status call never has to read entire transcripts.
+    pub fn update_health(&self) -> Result<()> {
+        let mut health = BTreeMap::<String, SourceHealth>::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT s.agent, count(*), sum(r.prompts_json <> '[]' AND r.asst_json = '[]'),
+                    sum(trim(s.cwd) = ''), sum(r.timeline_json = '[]'),
+                    sum(r.truncated_messages), sum(r.unsupported_messages)
+             FROM sessions s JOIN source_records r USING (canonical_id, source_path)
+             GROUP BY s.agent",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            health.insert(
+                r.get(0)?,
+                SourceHealth {
+                    sessions: r.get(1)?,
+                    prompt_only: r.get(2)?,
+                    missing_cwd: r.get(3)?,
+                    timeline_unknown: r.get(4)?,
+                    truncated_messages: r.get(5)?,
+                    unsupported_messages: r.get(6)?,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.agent, count(DISTINCT ex.value),
+                    sum(f.session_ids='[]' AND f.excluded_ids='[]')
+             FROM file_cache f LEFT JOIN json_each(f.excluded_ids) ex GROUP BY f.agent",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stat = health.entry(r.get(0)?).or_default();
+            stat.excluded_sessions = r.get(1)?;
+            stat.empty_files = r.get(2)?;
+        }
+        self.set_meta("archive_health", &serde_json::to_string(&health)?)
+    }
+
+    pub fn health(
+        &self,
+        skipped: &[crate::adapters::SkippedSourceFile],
+    ) -> Result<BTreeMap<String, SourceHealth>> {
+        let mut health: BTreeMap<String, SourceHealth> = self
+            .get_meta("archive_health")?
+            .map(|text| serde_json::from_str(&text))
+            .transpose()?
+            .unwrap_or_default();
+        // Raw quality is cached at build time. Manual projects take effect
+        // immediately, including when a bound session goes offline.
+        for stat in health.values_mut() {
+            stat.unassigned = stat.missing_cwd;
+        }
+        let bindings = Bindings::load(self)?;
+        if bindings.iter().next().is_some() {
+            let mut stmt = self.conn.prepare(
+                "SELECT agent, count(*), sum(trim(cwd) = '') FROM sessions
+                 WHERE canonical_id IN (SELECT value FROM json_each(?1)) GROUP BY agent",
+            )?;
+            let mut rows = stmt.query([bindings.active_ids_json()?])?;
+            while let Some(row) = rows.next()? {
+                let stat = health.entry(row.get::<_, String>(0)?).or_default();
+                stat.workspace_overrides = row.get(1)?;
+                stat.unassigned = stat.missing_cwd.saturating_sub(row.get(2)?);
+            }
+        }
+        for file in skipped {
+            health
+                .entry(file.agent.clone())
+                .or_default()
+                .oversized_files += 1;
+        }
+        Ok(health)
+    }
+
     pub fn count_sessions(&self) -> Result<usize> {
         let n: i64 = self
             .conn
@@ -656,15 +816,24 @@ impl Database {
         to_delete: &[String],
         to_upsert: &[(CleanSession, String, Vec<String>)],
         tokenizer: &Tokenizer,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, usize)> {
+        let mut source_changes = 0;
         let mut removed_raw_paths = Vec::new();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut del_fc = tx.prepare("DELETE FROM file_cache WHERE path = ?1")?;
+            let mut del_cursor = tx.prepare("DELETE FROM jsonl_cursors WHERE path=?1")?;
+            let mut ins_cursor = tx.prepare(
+                "INSERT INTO jsonl_cursors (path, byte_offset, prefix_sha256) VALUES (?1,?2,?3)",
+            )?;
             let mut del_fsc = tx.prepare("DELETE FROM file_secret_cache WHERE path = ?1")?;
             let mut del_sr = tx.prepare("DELETE FROM source_records WHERE source_path = ?1")?;
+            let mut del_missing = tx.prepare(
+                "DELETE FROM source_records WHERE source_path = ?1
+                   AND canonical_id NOT IN (SELECT value FROM json_each(?2))",
+            )?;
             let mut ins_fc = tx.prepare(
                 "INSERT INTO file_cache (path, agent, dep_sig, session_ids, parser_ver, excluded_ids)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -678,8 +847,9 @@ impl Database {
             let mut ins_sr = tx.prepare(
                 "INSERT INTO source_records (
                     source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
-                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
+                    timeline_json, truncated_messages, unsupported_messages
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(source_path, canonical_id) DO UPDATE SET
                     native_id = excluded.native_id,
                     agent = excluded.agent,
@@ -692,29 +862,48 @@ impl Database {
                     start_ts = excluded.start_ts,
                     end_ts = excluded.end_ts,
                     prompts_json = excluded.prompts_json,
-                    asst_json = excluded.asst_json",
+                    asst_json = excluded.asst_json,
+                    timeline_json = excluded.timeline_json,
+                    truncated_messages = excluded.truncated_messages,
+                    unsupported_messages = excluded.unsupported_messages
+                 WHERE (native_id, agent, source_priority, msgs, raw_chars, title, title_src, cwd,
+                        start_ts, end_ts, prompts_json, asst_json, timeline_json,
+                        truncated_messages, unsupported_messages)
+                    IS NOT (excluded.native_id, excluded.agent, excluded.source_priority,
+                        excluded.msgs, excluded.raw_chars, excluded.title, excluded.title_src,
+                        excluded.cwd, excluded.start_ts, excluded.end_ts, excluded.prompts_json,
+                        excluded.asst_json, excluded.timeline_json, excluded.truncated_messages,
+                        excluded.unsupported_messages)",
             )?;
 
             for p in removed_paths {
                 del_fc.execute(params![p])?;
+                del_cursor.execute([p])?;
                 del_fsc.execute(params![p])?;
-                del_sr.execute(params![p])?;
+                source_changes += del_sr.execute(params![p])?;
             }
             for u in dirty_updates {
-                del_sr.execute(params![u.path])?;
+                del_cursor.execute([&u.path])?;
+                if let Some(cursor) = &u.cursor {
+                    ins_cursor.execute(params![u.path, cursor.offset, cursor.prefix_sha256])?;
+                }
                 let mut cids: Vec<String> = u.rows.iter().map(|r| r.canonical_id.clone()).collect();
                 cids.sort();
                 cids.dedup();
+                // A history file can contain hundreds of sessions. Keep unchanged
+                // records in place and remove just the IDs missing in this snapshot.
+                let ids = serde_json::to_string(&cids)?;
+                source_changes += del_missing.execute(params![u.path, ids])?;
                 ins_fc.execute(params![
                     u.path,
                     u.agent,
                     u.dep_sig,
-                    serde_json::to_string(&cids)?,
+                    ids,
                     u.parser_ver as i64,
                     serde_json::to_string(&u.excluded_ids)?,
                 ])?;
                 for r in &u.rows {
-                    ins_sr.execute(params![
+                    source_changes += ins_sr.execute(params![
                         r.source_path,
                         r.canonical_id,
                         r.native_id,
@@ -729,6 +918,9 @@ impl Database {
                         r.end,
                         serde_json::to_string(&r.prompts)?,
                         serde_json::to_string(&r.asst)?,
+                        serde_json::to_string(&r.timeline)?,
+                        r.truncated_messages as i64,
+                        r.unsupported_messages as i64,
                     ])?;
                 }
             }
@@ -766,7 +958,7 @@ impl Database {
             upsert_sessions_in_tx(&tx, to_upsert, tokenizer)?;
         }
         tx.commit()?;
-        Ok(removed_raw_paths)
+        Ok((removed_raw_paths, source_changes))
     }
 
     /// Delete orphaned sessions and their FTS rows using O(log N) integer `rowid`!
@@ -1286,7 +1478,8 @@ impl Database {
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(path) DO UPDATE SET
                    dep_sig = excluded.dep_sig,
-                   has_secrets = excluded.has_secrets",
+                   has_secrets = excluded.has_secrets
+                 WHERE dep_sig IS NOT excluded.dep_sig OR has_secrets IS NOT excluded.has_secrets",
             )?;
             for (path, sig, has_secrets) in entries {
                 let flag: i64 = if *has_secrets { 1 } else { 0 };
@@ -1809,6 +2002,9 @@ fn row_to_source_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecordR
         end: r.get(11)?,
         prompts: parse_json_col(&p_s, 12)?,
         asst: parse_json_col(&a_s, 13)?,
+        timeline: parse_json_col(&r.get::<_, String>(14)?, 14)?,
+        truncated_messages: r.get(15)?,
+        unsupported_messages: r.get(16)?,
     })
 }
 

@@ -2,8 +2,8 @@
 //! optional SQLite backend exposes the same logical header and event payloads.
 mod sqlite;
 
-use super::{make_session, truncate_chars, MAX_JSONL_BYTES, MAX_JSONL_LINE_BYTES, MAX_MSG_CHARS};
-use crate::model::RawSession;
+use super::{make_session, MAX_DSH_BYTES, MAX_JSONL_LINE_BYTES};
+use crate::model::{RawSession, Turn};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -71,7 +71,7 @@ fn read_jsonl(reader: impl Read, cold: bool) -> Result<(Session, usize)> {
     let limit = if cold {
         256 * 1024 * 1024
     } else {
-        MAX_JSONL_BYTES
+        MAX_DSH_BYTES
     };
     let mut reader = BufReader::new(reader.take(limit + 1));
     let mut line = Vec::new();
@@ -128,6 +128,7 @@ struct Session {
     end: f64,
     prompts: Vec<String>,
     answers: Vec<String>,
+    timeline: Vec<Turn>,
     subagent: bool,
 }
 
@@ -161,6 +162,7 @@ impl Session {
             end: start,
             prompts: Vec::new(),
             answers: Vec::new(),
+            timeline: Vec::new(),
             subagent: header["origin"] == "subagent"
                 || header["delegationDepth"].as_u64().unwrap_or(0) > 0,
         })
@@ -173,7 +175,7 @@ impl Session {
         if self.subagent || !needs_data(kind) {
             return Ok(());
         }
-        let (target, content) = match kind {
+        let content = match kind {
             "session/title" => {
                 self.title = data["title"]
                     .as_str()
@@ -185,10 +187,8 @@ impl Session {
                 self.cwd = data["cwd"].as_str().context("missing DSH cwd")?.to_owned();
                 return Ok(());
             }
-            "user/message" if data["source"]["kind"] == "user" => {
-                (&mut self.prompts, &data["content"])
-            }
-            "assistant/message" => (&mut self.answers, &data["message"]["content"]),
+            "user/message" if data["source"]["kind"] == "user" => &data["content"],
+            "assistant/message" => &data["message"]["content"],
             _ => return Ok(()),
         };
         // The stream repeats the answer. Other blocks include reasoning, tool
@@ -201,14 +201,20 @@ impl Session {
             .collect::<Vec<_>>()
             .join("\n");
         if !text.trim().is_empty() {
-            target.push(truncate_chars(text.trim(), MAX_MSG_CHARS));
+            if kind == "user/message" {
+                self.timeline.push(Turn::prompt(self.prompts.len(), time));
+                self.prompts.push(text);
+            } else {
+                self.timeline
+                    .push(Turn::assistant(self.answers.len(), time));
+                self.answers.push(text);
+            }
         }
         Ok(())
     }
 
     fn finish(self, path: &Path, priority: u8) -> Option<RawSession> {
-        let msgs = self.prompts.len() + self.answers.len();
-        if msgs == 0 {
+        if self.timeline.is_empty() {
             return None;
         }
         make_session(
@@ -221,8 +227,9 @@ impl Session {
             self.answers,
             Some(self.start),
             Some(self.end),
-            msgs,
+            self.timeline.len(),
             priority,
         )
+        .map(|s| s.with_timeline(self.timeline))
     }
 }
