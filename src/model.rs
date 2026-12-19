@@ -4,11 +4,20 @@ use std::collections::HashMap;
 
 /// Positions refer to the already filtered role arrays. No message body is
 /// copied into the timeline; it follows the same redaction path as search.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Prompt,
     Assistant,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Assistant => "assistant",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -55,10 +64,7 @@ impl Turn {
     }
 
     pub fn label(self) -> &'static str {
-        match self.role {
-            Role::Prompt => "prompt",
-            Role::Assistant => "assistant",
-        }
+        self.role.label()
     }
 }
 
@@ -215,6 +221,8 @@ pub struct SearchHit {
     pub wiki_pages: Vec<String>,
     pub conclusions: Vec<Conclusion>,
     pub match_field: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub also_in_other_role: bool,
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_location: Option<String>,
@@ -232,6 +240,8 @@ pub struct SourceHealth {
     pub missing_cwd: usize,
     #[serde(default)]
     pub unassigned: usize,
+    #[serde(default)]
+    pub general: usize,
     #[serde(default)]
     pub workspace_overrides: usize,
     pub timeline_unknown: usize,

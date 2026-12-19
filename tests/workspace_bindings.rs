@@ -153,6 +153,161 @@ fn binding_one_missing_session_leaves_its_cross_client_namesake_unassigned() {
 }
 
 #[test]
+fn general_is_an_explicit_decision_not_an_unassigned_or_project_session() {
+    let a = Archive::new();
+    let id = "claude:shared";
+    a.reject(&["workspace", "general", "shared"]);
+    let item = a.json(&["workspace", "general", id]);
+    assert_eq!(item["bound"], true);
+    assert_eq!(item["general"], true);
+    assert_eq!(item["cwd"], "");
+    assert_eq!(item["original_cwd"], "");
+    assert_eq!(a.json(&["workspace", "list"])["sessions"][0], item);
+    for command in [
+        &["workspace", "list", "--missing", "--agent", "claude"][..],
+        &["workspace", "review", "--agent", "claude"],
+    ] {
+        assert_eq!(a.json(command)["sessions"], json!([]));
+    }
+    let health = &a.json(&["report"])["health"]["claude"];
+    assert_eq!(health["missing_cwd"], 1);
+    assert_eq!(health["unassigned"], 0);
+    assert_eq!(health["workspace_overrides"], 1);
+    assert_eq!(health["general"], 1);
+    assert!(a.cli(&["report"]).contains("含通用对话 1"));
+    let preview = a.cli(&["search", TOPIC, "--agent", "claude"]);
+    assert!(preview.contains("通用对话（手动指定）"), "{preview}");
+    assert!(preview.contains(id));
+    assert_eq!(a.json(&["workspace", "undo", id])["general"], false);
+    assert_eq!(a.json(&["workspace", "list", "--missing"])["total"], 2);
+}
+
+#[test]
+fn general_overrides_a_source_and_preserves_undo_across_rebuild_and_rebinding() {
+    let a = Archive::new();
+    let path = a.0.path().join("kb/_system/workspaces.json");
+    let state = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    a.bind(KNOWN, TARGET);
+    assert_eq!(state()["version"], 1);
+    let mark = || a.json(&["workspace", "general", KNOWN]);
+    assert_eq!(mark()["original_cwd"], ORIGINAL);
+    assert_eq!(mark()["general"], true);
+    assert_eq!(state()["version"], 2);
+    assert_eq!(state()["bindings"][KNOWN]["cwd"], "general");
+    a.cli(&["build", "--force"]);
+    a.assert_source_cwd(KNOWN, ORIGINAL);
+    for project in ["both", TARGET, ORIGINAL, "desktop", "/"] {
+        let rows = a.json(&["search", TOPIC, "--cwd", project]);
+        assert!(!rows["hits"].to_string().contains(KNOWN), "{rows}");
+    }
+    assert!(a.cli(&["show", KNOWN]).contains("通用对话"));
+    assert_eq!(a.json(&["workspace", "undo", KNOWN])["cwd"], TARGET);
+    assert_eq!(state()["version"], 1);
+    mark();
+    assert_eq!(a.json(&["workspace", "unbind", KNOWN])["cwd"], ORIGINAL);
+    assert_eq!(state()["version"], 2);
+    assert_eq!(state()["bindings"][KNOWN]["previous"], "general");
+    assert_eq!(a.json(&["workspace", "undo", KNOWN])["general"], true);
+    a.reject(&["workspace", "undo", KNOWN]);
+    assert_eq!(a.bind(KNOWN, TARGET)["general"], false);
+    assert_eq!(a.json(&["workspace", "undo", KNOWN])["general"], true);
+}
+
+#[test]
+fn general_requires_an_explicit_valid_marker_and_version() {
+    let a = Archive::new();
+    let path = a.0.path().join("kb/_system/workspaces.json");
+    for (version, cwd) in [
+        (1, json!("general")),
+        (2, json!("")),
+        (2, json!("GENERAL")),
+        (2, json!(true)),
+        (2, json!({"general":null})),
+        (3, json!("general")),
+    ] {
+        let broken = json!({"version":version,"bindings":{
+            KNOWN:{"cwd":cwd,"previous":null,"can_undo":true}
+        }})
+        .to_string();
+        fs::write(&path, &broken).unwrap();
+        a.reject(&["workspace", "general", KNOWN]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+}
+
+#[test]
+fn directory_links_are_explicit_read_only_and_respect_effective_directories() {
+    let a = Archive::new();
+    let related = |cwd: &str| a.json(&["workspace", "related", "--cwd", cwd]);
+    let initial = related("reader");
+    assert_eq!(initial["total"], 1);
+    assert_eq!(
+        initial["candidates"][0],
+        json!({
+            "cwd":ORIGINAL,"aliases":["both"],"rebindings":0,"source_copies":0,"sessions":2
+        })
+    );
+    assert_eq!(related("/somewhere/desktop")["total"], 0);
+    assert_eq!(related("/work/reader-old")["total"], 0);
+    for name in ["unknown", "", "/", "/tmp/reader"] {
+        a.reject(&["workspace", "related", "--cwd", name]);
+    }
+    assert!(!a.0.path().join("kb/_system/workspaces.json").exists());
+    a.bind(KNOWN, TARGET);
+    a.bind("claude:shared", "/work/reader/plugin");
+    a.bind(MISSING, "/work/reader-old");
+    let after = related(TARGET);
+    assert_eq!(after["candidates"][0]["rebindings"], 1);
+    assert_eq!(after["candidates"][0]["sessions"], 1);
+    let both = related("both");
+    assert_eq!(both["total"], 2);
+    assert!(both["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["rebindings"] == 1));
+    assert_eq!(related(ORIGINAL)["candidates"][0]["sessions"], 2);
+    let claude = a.json(&[
+        "workspace",
+        "related",
+        "--cwd",
+        ORIGINAL,
+        "--agent",
+        "claude",
+    ]);
+    assert_eq!(claude["candidates"][0]["sessions"], 1);
+    assert_eq!(claude["candidates"][0]["rebindings"], 0);
+    let hits = a.json(&["search", TOPIC, "--cwd", ORIGINAL]);
+    assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["hits"][0]["canonical_id"], "codex:peer");
+    a.bind(KNOWN, "/new/location");
+    assert_eq!(related("/new/location")["candidates"][0]["cwd"], ORIGINAL);
+    assert_eq!(related(TARGET)["total"], 1, "must not link transitively");
+    a.cli(&["workspace", "general", KNOWN]);
+    assert_eq!(related("/new/location")["total"], 0);
+}
+
+#[test]
+fn multiple_copies_of_one_session_provide_one_move_hint() {
+    let a = Archive::new();
+    let codex = a.0.path().join("codex");
+    let text = fs::read_to_string(codex.join("rollout-peer.jsonl")).unwrap();
+    for suffix in ["z1", "z2"] {
+        fs::write(
+            codex.join(format!("rollout-{suffix}.jsonl")),
+            text.replace(ORIGINAL, "/old/location"),
+        )
+        .unwrap();
+    }
+    a.cli(&["build"]);
+    let hints = || a.json(&["workspace", "related", "--cwd", "/old/location"]);
+    assert_eq!(hints()["candidates"][0]["cwd"], ORIGINAL);
+    assert_eq!(hints()["candidates"][0]["source_copies"], 1);
+    a.cli(&["workspace", "general", "codex:peer"]);
+    assert_eq!(hints()["total"], 0);
+}
+
+#[test]
 fn manual_scope_precedes_pagination_and_does_not_bypass_other_filters() {
     let a = Archive::new();
     a.bind(KNOWN, TARGET);

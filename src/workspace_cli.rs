@@ -14,7 +14,7 @@ pub enum Action {
     Review {
         #[arg(long)]
         agent: Option<String>,
-        /// Show only command directories matching this project path or alias
+        /// Show only directory evidence matching this project path or alias
         #[arg(long)]
         cwd: Option<String>,
         /// Create an editable JSON checklist (never overwrites an existing file)
@@ -37,6 +37,15 @@ pub enum Action {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// Show possible moves and configured directory links without merging projects
+    Related {
+        /// An explicit project directory or configured alias
+        #[arg(long)]
+        cwd: String,
+        /// Restrict session counts and archive evidence to this client
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// Assign or correct a workspace using the full session ID
     Bind {
         session_id: String,
@@ -44,6 +53,8 @@ pub enum Action {
         #[arg(long)]
         cwd: String,
     },
+    /// Keep this conversation outside all projects and out of the review queue
+    General { session_id: String },
     /// Return to the workspace supplied by the source
     Unbind { session_id: String },
     /// Undo this session's last manual change once
@@ -56,7 +67,9 @@ fn display(item: &WorkspaceRecord) -> Result<()> {
     } else {
         &item.original_cwd
     };
-    let project = if item.bound {
+    let project = if item.general {
+        format!("通用对话（原目录 {original}）")
+    } else if item.bound {
         if item.available {
             format!("{}（手动指定，原目录 {original}）", item.cwd)
         } else {
@@ -115,14 +128,14 @@ pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> 
             for item in sheet.sessions {
                 let hint = match item.status.as_str() {
                     "candidate" => format!(
-                        "命令执行目录 {}（{} 次）",
+                        "候选目录 {}（{} 次）",
                         item.cwd.as_deref().unwrap_or_default(),
                         item.observations
                     ),
-                    "conflict" => format!("命令涉及 {} 个目录，需人工判断", item.distinct),
+                    "conflict" => format!("涉及 {} 个目录，需人工判断", item.distinct),
                     "generic" => "仅有通用目录或临时目录".to_owned(),
-                    "unavailable" => "命令目录证据不可用".to_owned(),
-                    _ => "没有可用的命令执行目录".to_owned(),
+                    "unavailable" => "目录证据不可用".to_owned(),
+                    _ => "没有可用的目录证据".to_owned(),
                 };
                 writeln_stdout(&format!(
                     "{}  {}  {}\n  {}\n  {hint}",
@@ -150,15 +163,12 @@ pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> 
                 }))?);
             }
             if confirm {
-                writeln_stdout(&format!("已绑定 {total} 条会话，可按会话 ID 撤销"))?;
+                writeln_stdout(&format!("已标记 {total} 条会话，可按会话 ID 撤销"))?;
             } else {
-                writeln_stdout(&format!("预览 {total} 条绑定 · 未写入，确认后加 --confirm"))?;
+                writeln_stdout(&format!("预览 {total} 条变更 · 未写入，确认后加 --confirm"))?;
             }
             for item in sessions {
-                writeln_stdout(&format!(
-                    "{}  {}\n  {}",
-                    item.session_id, item.title, item.cwd
-                ))?;
+                display(&item)?;
             }
             return Ok(());
         }
@@ -170,14 +180,35 @@ pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> 
                     &serde_json::json!({"sessions": sessions, "total": total}),
                 )?);
             }
-            let kind = if missing { "未归属" } else { "手动归属" };
+            let kind = if missing { "未归属" } else { "手动标记" };
             writeln_stdout(&format!("{kind} · {total} 条会话"))?;
             for item in &sessions {
                 display(item)?;
             }
             return Ok(());
         }
+        Action::Related { cwd, agent } => {
+            let candidates = bindings::related(cfg, root, &cwd, agent.as_deref())?;
+            let total = candidates.len();
+            if json {
+                return writeln_stdout(&serde_json::to_string_pretty(
+                    &serde_json::json!({"total": total, "candidates": candidates}),
+                )?);
+            }
+            writeln_stdout(&format!("关联目录 {total} 个 · 仅供核对，未变更检索范围"))?;
+            for item in candidates {
+                writeln_stdout(&format!(
+                    "{} · {} 条会话 · 手工改绑 {} 条 · 异目录副本 {} 条",
+                    item.cwd, item.sessions, item.rebindings, item.source_copies
+                ))?;
+                if !item.aliases.is_empty() {
+                    writeln_stdout(&format!("  项目别名 {}", item.aliases.join("、")))?;
+                }
+            }
+            return Ok(());
+        }
         Action::Bind { session_id, cwd } => (session_id, Change::Bind(cwd)),
+        Action::General { session_id } => (session_id, Change::General),
         Action::Unbind { session_id } => (session_id, Change::Unbind),
         Action::Undo { session_id } => (session_id, Change::Undo),
     };

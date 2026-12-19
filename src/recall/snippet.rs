@@ -8,6 +8,22 @@ use std::sync::LazyLock;
 
 const MAX: usize = 240;
 
+/// A pasted log may contain a correction about an entirely different topic.
+/// Only a correction in the sentence containing the hit can displace the
+/// original instruction. Prefer a focused request over a lengthy repetition.
+pub(super) fn prompt_priority(text: &str, byte: usize) -> (bool, bool) {
+    let direct = text.chars().nth(MAX).is_none();
+    let correction = USER_CHANGE.is_match(text)
+        && crate::extract::sentence_spans(text)
+            .iter()
+            .any(|(start, sentence)| {
+                (*start..*start + sentence.len()).contains(&byte)
+                    && !sentence.ends_with(['?', '？'])
+                    && USER_CHANGE.is_match(sentence)
+            });
+    (correction, direct)
+}
+
 /// Prefer a quote within a longer request. A complete question by itself
 /// should still use the answer, artifact and correction selection below.
 pub(super) fn literal_prompt<'a>(rec: &'a SourceRecordRow, query: &str) -> Option<SourceMatch<'a>> {
@@ -251,4 +267,88 @@ impl SourceMatch<'_> {
             if b + blen < n { "…" } else { "" }
         )
     }
+}
+
+/// Recognize first/second person questions only when a subject remains.
+/// A quoted sentence containing "我" or "你" alone carries no speaker intent.
+pub(super) fn speaker_query(query: &str) -> Option<(Role, &str)> {
+    let q = query.trim().trim_end_matches(['？', '?', '。']);
+    for (role, markers) in [
+        (
+            Role::Prompt,
+            &[
+                "我之前要求",
+                "我当时要求",
+                "我之前说过",
+                "我当时说",
+                "我上次说",
+                "我当时纠正",
+                "我上次纠正",
+                "我的原话",
+                "我之前对",
+                "我当时对",
+            ][..],
+        ),
+        (
+            Role::Assistant,
+            &[
+                "你上次是怎么解决",
+                "你上次怎么解决",
+                "你当时是怎么解决",
+                "你当时怎么解决",
+                "你之前怎么解决",
+                "你上次怎么回答",
+                "你上次说",
+                "你当时说",
+                "你之前说过",
+                "你上次的回复",
+                "你当时的答复",
+            ][..],
+        ),
+    ] {
+        for marker in markers {
+            if let Some(rest) = q.strip_prefix(marker) {
+                let mut topic =
+                    rest.trim_matches(|c: char| c.is_whitespace() || "：:，,“”「」".contains(c));
+                for suffix in [
+                    "有什么要求",
+                    "有哪些要求",
+                    "说了什么",
+                    "是怎么做的",
+                    "的问题",
+                    "了什么",
+                    "什么",
+                    "的",
+                ] {
+                    if let Some(t) = topic.strip_suffix(suffix) {
+                        topic = t.trim();
+                        break;
+                    }
+                }
+                if topic.chars().count() >= 2 {
+                    return Some((role, topic));
+                }
+            }
+        }
+    }
+    // Keep the requested kind of evidence in the query. Stripping "验证结果"
+    // would give an unrelated final reply the same weight as a test report.
+    if q.ends_with("上次测试结果怎么样") || q.ends_with("上次验证结果怎么样") {
+        return Some((Role::Assistant, query));
+    }
+    for (role, suffix) in [
+        (Role::Prompt, "我当时怎么说的"),
+        (Role::Prompt, "我之前有什么要求"),
+        (Role::Prompt, "我后来怎么纠正的"),
+        (Role::Assistant, "你上次是怎么解决的"),
+        (Role::Assistant, "你当时怎么回答的"),
+    ] {
+        if let Some(topic) = q.strip_suffix(suffix) {
+            let topic = topic.trim_end_matches(|c: char| c.is_whitespace() || "，,：:".contains(c));
+            if topic.chars().count() >= 2 {
+                return Some((role, topic));
+            }
+        }
+    }
+    None
 }

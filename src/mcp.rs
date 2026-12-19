@@ -2,9 +2,10 @@ use crate::adapters;
 use crate::builder::{self, BuildOptions, KbReadLock};
 use crate::config::Config;
 use crate::db::Database;
+use crate::model::Role;
 use crate::recall::{
-    self, enforce_token_budget, format_search_report, gate_for_read, load_gate, read_topic_page,
-    show_session_configured, GateCheck, SearchOptions,
+    self, enforce_token_budget, gate_for_read, load_gate, read_topic_page, show_session_configured,
+    GateCheck, SearchOptions,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -458,6 +459,7 @@ fn handle_rpc_inner(
 fn tool_definitions() -> Value {
     let kinds = recall::DecisionKind::ALL;
     let project = json!({"type":"string","minLength":1,"description":"Absolute path or alias"});
+    let role = json!({"type":"string","enum":[Role::Prompt, Role::Assistant]});
     let since = json!({"type":"string","description":"e.g. 30d or YYYY-MM-DD"});
     let gate = json!({
         "type":"boolean","default":false,"description":"Bypass dormancy only on explicit user request"
@@ -488,11 +490,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name":"engram_recall",
-            "description":"Start here for one project. Ask a question, give intent and topic, or omit query to resume.",
+            "description":"Start here for one project. Omit query to resume. Role requires a query and auto or search intent.",
             "annotations":{"readOnlyHint":true},
             "inputSchema":{"type":"object","properties":{
                 "cwd":project,
                 "query":{"type":"string","maxLength":512},
+                "role":role,
                 "intent":{"type":"string","enum":["auto","resume","decisions","inbox","search","memory"],"default":"auto"},
                 "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Default 1200, decisions 2000"},
                 "force_gate":gate
@@ -500,11 +503,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_search",
-            "description": "Search past conversations. Omit cwd for cross-project search. Reuse query and filters with the suggested offset for more.",
+            "description": "Search messages. Omit cwd for cross-project search. Reuse query and filters when paging.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "minLength": 1 },
+                    "role": role,
                     "since": since,
                     "agent": { "type": "string", "description": "Client name" },
                     "cwd": { "type": "string", "description": "Workspace path, segment or alias" },
@@ -687,6 +691,15 @@ fn opt_str(args: &Value, key: &str) -> std::result::Result<Option<String>, RpcEr
             format!("parameter `{key}` must be a string"),
         )),
     }
+}
+
+fn search_role(args: &Value) -> std::result::Result<Option<Role>, RpcError> {
+    if args.get("role").is_none() {
+        return Ok(None);
+    }
+    <Role as clap::ValueEnum>::from_str(req_nonempty_str(args, "role")?, false)
+        .map(Some)
+        .map_err(|_| RpcError::new(JSONRPC_INVALID_PARAMS, "expected role prompt or assistant"))
 }
 
 fn opt_bool(args: &Value, key: &str, default: bool) -> std::result::Result<bool, RpcError> {
@@ -971,7 +984,7 @@ fn dispatch_tool(
         "engram_recall" => {
             validate_allowed_keys(
                 args,
-                &["cwd", "intent", "query", "max_tokens", "force_gate"],
+                &["cwd", "intent", "query", "role", "max_tokens", "force_gate"],
             )?;
             let cwd = req_nonempty_str(args, "cwd")?;
             project_directory(cfg, cwd)?;
@@ -991,8 +1004,15 @@ fn dispatch_tool(
                 None
             };
             let force = flag(args, "force_gate")?;
-            let request = recall::Request::new(cfg, cwd, &query, intent, budget)
-                .map_err(|e| RpcError::new(JSONRPC_INVALID_PARAMS, e.to_string()))?;
+            let request = recall::Request::new_with_role(
+                cfg,
+                cwd,
+                &query,
+                intent,
+                search_role(args)?,
+                budget,
+            )
+            .map_err(|e| RpcError::new(JSONRPC_INVALID_PARAMS, e.to_string()))?;
             let _gate = match mcp_gate_guard(cfg, kb_root, force, refresh_count, "暂不查询项目")
             {
                 Ok(lock) => lock,
@@ -1008,6 +1028,7 @@ fn dispatch_tool(
                 args,
                 &[
                     "query",
+                    "role",
                     "since",
                     "agent",
                     "cwd",
@@ -1019,6 +1040,7 @@ fn dispatch_tool(
                 ],
             )?;
             let query = req_nonempty_str(args, "query")?.to_string();
+            let role = search_role(args)?;
             let since = opt_str(args, "since")?;
             if let Err(e) = recall::parse_since_strict(since.as_deref()) {
                 return Err(RpcError::new(JSONRPC_INVALID_PARAMS, e.to_string()));
@@ -1050,6 +1072,7 @@ fn dispatch_tool(
             };
             let opts = SearchOptions {
                 query,
+                role,
                 since,
                 agent,
                 cwd,
@@ -1068,19 +1091,13 @@ fn dispatch_tool(
                 );
             }
             let t0 = Instant::now();
-            match recall::run_search(cfg, kb_root, &opts) {
-                Ok((hits, primary, synonyms)) => {
+            match recall::search_page(cfg, kb_root, &opts) {
+                Ok(page) => {
                     let snapshot = match recall::IndexSnapshot::read(cfg, kb_root) {
                         Ok(value) => value,
                         Err(e) => return Ok(text_err(format!("snapshot failed: {e}"))),
                     };
-                    let report = snapshot.notice()
-                        + &format_search_report(
-                            &hits,
-                            &primary,
-                            &synonyms,
-                            t0.elapsed().as_millis(),
-                        );
+                    let report = snapshot.notice() + &page.report(t0.elapsed().as_millis());
                     Ok(text_ok(enforce_token_budget(
                         &report,
                         MAX_SEARCH_REPORT_TOKENS,

@@ -7,6 +7,7 @@ use super::{
 use crate::builder::{format_ymd, KbReadLock};
 use crate::config::Config;
 use crate::extract::est_tokens;
+use crate::model::Role;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::path::Path;
@@ -32,6 +33,7 @@ pub struct Request {
     intent: Intent,
     cwd: String,
     topic: String,
+    role: Option<Role>,
     phrase: Option<InboxQuery>,
     budget: usize,
 }
@@ -40,6 +42,10 @@ fn route(query: &str) -> (Intent, String) {
     let lower = query.to_lowercase();
     if lower.is_empty() {
         return (Intent::Resume, String::new());
+    }
+    // "你上次说待办…" asks for the speaker's words, not a list of tasks.
+    if query.contains(['我', '你']) && super::snippet::speaker_query(query).is_some() {
+        return (Intent::Search, query.to_owned());
     }
     if lower == "memory" {
         return (Intent::Memory, String::new());
@@ -154,10 +160,27 @@ impl Request {
         intent: Intent,
         budget: Option<usize>,
     ) -> Result<Self> {
+        Self::new_with_role(cfg, cwd, query, intent, None, budget)
+    }
+
+    pub fn new_with_role(
+        cfg: &Config,
+        cwd: &str,
+        query: &str,
+        intent: Intent,
+        role: Option<Role>,
+        budget: Option<usize>,
+    ) -> Result<Self> {
         let cwd = crate::memory::scope(cfg, cwd)?;
         ensure!(query.chars().count() <= 512, "query exceeds 512 characters");
         let query = query.trim();
-        let (intent, topic) = if intent == Intent::Auto {
+        let (intent, topic) = if role.is_some() {
+            ensure!(
+                matches!(intent, Intent::Auto | Intent::Search),
+                "role requires auto or search intent"
+            );
+            (Intent::Search, query.to_owned())
+        } else if intent == Intent::Auto {
             route(query)
         } else {
             (intent, query.to_string())
@@ -181,6 +204,7 @@ impl Request {
             intent,
             cwd,
             topic,
+            role,
             phrase,
             budget,
         })
@@ -199,6 +223,7 @@ impl Request {
         let opts = SearchOptions {
             cwd: Some(self.cwd),
             query: self.topic,
+            role: self.role,
             limit,
             ..Default::default()
         };
@@ -274,9 +299,14 @@ pub fn search_preview(
         } else {
             "未命中。\n"
         });
+        if opts.offset == 0 {
+            text.push_str(&page.empty_hint);
+        }
         return Ok(enforce_token_budget(&text, budget));
     };
-    if !hit.cwd.is_empty() && (opts.cwd.is_none() || hit.original_cwd.is_some()) {
+    if hit.cwd.is_empty() && hit.original_cwd.is_some() {
+        text.push_str("通用对话（手动指定）\n");
+    } else if !hit.cwd.is_empty() && (opts.cwd.is_none() || hit.original_cwd.is_some()) {
         let note = if hit.original_cwd.is_some() {
             "（手动指定）"
         } else {
@@ -286,13 +316,19 @@ pub fn search_preview(
     }
     if page.has_more {
         let next = opts.offset + 1;
+        let role = opts.role.map(Role::label);
+        let cli_role = role.map(|r| format!(" --role {r}")).unwrap_or_default();
         if next <= 500 {
-            text.push_str(&format!("更多：同条件 engram_search offset={next}, limit=4（CLI --offset {next} --limit 4）\n"));
+            let mcp_role = role.map(|r| format!(", role={r}")).unwrap_or_default();
+            text.push_str(&format!("更多：同条件 engram_search offset={next}, limit=4{mcp_role}（CLI --offset {next} --limit 4{cli_role}）\n"));
         } else {
             text.push_str(&format!(
-                "更多：同条件 engram search --offset {next} --limit 4\n"
+                "更多：同条件 engram search --offset {next} --limit 4{cli_role}\n"
             ));
         }
+    }
+    if hit.also_in_other_role {
+        text.push_str("用户和助手均提到该原文。\n");
     }
     let reference = hit.reference.as_deref().unwrap_or("无精确引用");
     let quote = if hit.snippet.is_empty() {

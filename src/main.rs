@@ -5,9 +5,10 @@ use engram::builder::{self, BuildOptions, KbReadLock};
 use engram::config::{abs_path, Config, SourceConfig};
 use engram::db::Database;
 use engram::mcp;
+use engram::model::Role;
 use engram::recall::{
-    self, enforce_token_budget, format_search_report, gate_for_read, load_gate, read_topic_page,
-    show_session_with_query, GateCheck, SearchOptions,
+    self, enforce_token_budget, gate_for_read, load_gate, read_topic_page, show_session_with_query,
+    GateCheck, SearchOptions,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -204,6 +205,9 @@ enum Commands {
         /// Search query (leave empty to list recent sessions)
         #[arg(default_value = "")]
         query: String,
+        /// Only return matches from this speaker (requires a query)
+        #[arg(long, value_enum)]
+        role: Option<Role>,
         /// Time range filter e.g. 30d, 2w, 6m, 2026-01-01
         #[arg(long)]
         since: Option<String>,
@@ -263,6 +267,9 @@ enum Commands {
         cwd: String,
         #[arg(long, value_enum, default_value = "auto")]
         intent: recall::Intent,
+        /// Search only this speaker's messages (requires a query and auto or search)
+        #[arg(long, value_enum)]
+        role: Option<Role>,
         /// Estimated text budget (default 2000 for decisions, 1200 otherwise)
         #[arg(long)]
         max_tokens: Option<usize>,
@@ -917,6 +924,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
         Commands::Search {
             query,
+            role,
             since,
             agent,
             cwd,
@@ -928,6 +936,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            if role.is_some() && query.trim().is_empty() {
+                bail!("--role requires a non-empty search query");
+            }
             let preview = !json && !query.trim().is_empty() && limit.is_none();
             let limit = limit.unwrap_or(if preview { 1 } else { 6 });
             if limit == 0 {
@@ -944,6 +955,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let clamped_tokens = max_tokens.min(16_000);
             let opts = SearchOptions {
                 query,
+                role,
                 since,
                 agent,
                 cwd,
@@ -963,7 +975,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
-            let (hits, primary, synonyms) = recall::run_search(&cfg, &kb_root, &opts)?;
+            let page = recall::search_page(&cfg, &kb_root, &opts)?;
             let snapshot = recall::IndexSnapshot::read(&cfg, &kb_root)?;
             let elapsed = t0.elapsed().as_millis();
             if json {
@@ -971,13 +983,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "elapsed_ms": elapsed,
                     "checked_at": snapshot.checked_at,
                     "has_unindexed_changes": snapshot.has_unindexed_changes,
-                    "primary_terms": primary,
-                    "synonym_terms": synonyms,
-                    "hits": hits
+                    "primary_terms": page.primary,
+                    "synonym_terms": page.synonyms,
+                    "empty_hint": page.empty_hint,
+                    "hits": page.hits
                 }))?)?;
             } else {
-                let report =
-                    snapshot.notice() + &format_search_report(&hits, &primary, &synonyms, elapsed);
+                let report = snapshot.notice() + &page.report(elapsed);
                 write_stdout(&enforce_token_budget(&report, clamped_tokens))?;
             }
             Ok(ExitCode::SUCCESS)
@@ -1002,12 +1014,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             query,
             cwd,
             intent,
+            role,
             max_tokens,
             force_gate,
             json,
         } => {
-            let request =
-                recall::Request::new(&cfg, &cwd, &query, intent, max_tokens.map(|n| n.min(12000)))?;
+            let request = recall::Request::new_with_role(
+                &cfg,
+                &cwd,
+                &query,
+                intent,
+                role,
+                max_tokens.map(|n| n.min(12000)),
+            )?;
             let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &[])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
@@ -1368,8 +1387,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 for (agent, h) in &health {
                     writeln_stdout(&format!(
-                        "{agent}  仅提问 {} · 原始目录缺失 {} · 未归属 {} · 手动归属 {} · 未知顺序 {} · 截断 {} · 未识别消息 {} · 排除 {} · 空来源 {} · 超限文件 {}",
-                        h.prompt_only, h.missing_cwd, h.unassigned, h.workspace_overrides, h.timeline_unknown, h.truncated_messages,
+                        "{agent}  仅提问 {} · 原始目录缺失 {} · 未归属 {} · 手动归属 {}（含通用对话 {}） · 未知顺序 {} · 截断 {} · 未识别消息 {} · 排除 {} · 空来源 {} · 超限文件 {}",
+                        h.prompt_only, h.missing_cwd, h.unassigned, h.workspace_overrides, h.general, h.timeline_unknown, h.truncated_messages,
                         h.unsupported_messages, h.excluded_sessions, h.empty_files, h.oversized_files
                     ))?;
                 }

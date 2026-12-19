@@ -1,8 +1,8 @@
 //! A review is a proposal. Only selected rows that still refer to the
 //! reviewed, unassigned session may change the local bindings.
 use super::{
-    evidence, list_records, normalize, valid_id, Bindings, Database, KbLockGuard, KbReadLock,
-    ReviewDirectory, WorkspaceRecord,
+    evidence, list_records, normalize, valid_id, Assignment, Bindings, Database, KbLockGuard,
+    KbReadLock, ReviewDirectory, WorkspaceRecord,
 };
 use crate::builder::format_ymdhms;
 use crate::db::clip_str;
@@ -33,7 +33,11 @@ pub struct ReviewItem {
     /// Display only. Older checklists contain just the proposed cwd.
     #[serde(default)]
     pub directories: Vec<ReviewDirectory>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub cwd: Option<String>,
+    /// Must be explicitly set; a missing directory alone is never approval.
+    #[serde(default)]
+    pub general: bool,
     pub approved: bool,
     content_hash: String,
 }
@@ -66,6 +70,7 @@ pub fn review(root: &Path, agent: Option<&str>) -> Result<Review> {
             distinct: hint.distinct,
             directories: hint.directories,
             cwd: hint.candidate,
+            general: false,
             approved: false,
             content_hash,
         });
@@ -98,8 +103,18 @@ pub fn apply_review(root: &Path, review: Review, confirm: bool) -> Result<Vec<Wo
             continue;
         }
         ensure!(valid_id(&id), "row {n}: invalid session ID");
-        let path = row.cwd.context(format!("row {n}: missing workspace"))?;
-        let cwd = normalize(&path).with_context(|| format!("row {n}"))?;
+        let assignment = if row.general {
+            ensure!(row.cwd.is_none(), "row {n}: general requires a null cwd");
+            Assignment::General
+        } else {
+            let path = row.cwd.context(format!("row {n}: missing workspace"))?;
+            let cwd = normalize(&path).with_context(|| format!("row {n}"))?;
+            ensure!(
+                !privacy.project(&cwd),
+                "row {n}: workspace excluded by privacy rules"
+            );
+            Assignment::Directory(cwd)
+        };
         ensure!(
             data.get(&id).is_none(),
             "row {n}: already assigned; review again"
@@ -110,11 +125,7 @@ pub fn apply_review(root: &Path, review: Review, confirm: bool) -> Result<Vec<Wo
             .with_context(|| {
                 format!("row {n}: missing, assigned or changed session; review again")
             })?;
-        ensure!(
-            !privacy.project(&cwd),
-            "row {n}: workspace excluded by privacy rules"
-        );
-        data.assign(&id, Some(cwd), false);
+        data.assign(&id, Some(assignment), false);
         changes.push(data.record(id, title, original, true));
     }
     if confirm && !changes.is_empty() {

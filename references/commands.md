@@ -25,6 +25,7 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 - `install dsh` 也可写作 `install deepseek-harness`。去掉 `--dry-run` 执行安装。`install all` 只包含 WorkBuddy 和 CodeBuddy。
 - `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
 - `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
+- 从 2.0.x 升到 2.1.0 沿用 SQLite 结构版本 5。运行普通的 `engram build` 即可补解析旧版收录的 Antigravity 记录。首次标记[通用对话](#手工指定会话所属项目)前，请保留升级前的备份。
 - `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
 
 `build --json` 的 `files_appended` 统计通过追加校验的 Codex 日志，计入 `files_parsed`。`jsonl_bytes_reused` 统计跳过重复解码的原始字节数。为了校验文件和脱敏，这部分字节仍需读取。
@@ -80,9 +81,12 @@ engram recall
 engram recall "还有什么没做"
 engram recall "为什么选择 SQLite"
 engram recall "SQLite WAL" --intent search --cwd . --json
+engram recall "SQLite WAL" --role assistant --cwd .
 ```
 
 在 MCP 中使用 `engram_recall`，传入项目绝对路径或别名 `cwd`。默认 `intent=auto` 按中英文关键词选一种查询。也可以指定 `resume`（接续）、`decisions`（决策）、`inbox`（待办）、`search`（检索）或 `memory`（长期记忆），此时 `query` 只填主题。待办按连续短语检索。结果标出实际选择，未命中不跨项目、也不改变匹配模式。需要日期、分页和类型筛选时用对应专用工具。CLI 的 `--json` 含 `intent` 和 `text`，决策默认预算 2,000 Token，其他模式 1,200。CLI 和 MCP 分别上限 12,000 和 6,000。
+
+2.1.0 起，`--role prompt` 只查用户消息，`--role assistant` 只查助手消息。必须给出非空查询，`auto` 会选择 `search`。也可显式指定 `--intent search`，其他意图不能与 `--role` 同用。MCP 的 `role` 遵循同样规则。后续翻页用[关键词检索](#跨客户端检索与展开)，保留发言人和项目范围。
 
 ### 接续项目
 
@@ -695,16 +699,30 @@ engram workspace bind 'codex:example' --cwd /work/reader --json
 
 | 命令 | 作用 |
 |---|---|
-| `engram workspace list [--missing] [--agent <agent>]` | 默认列出当前手工绑定。加 `--missing` 只列出仍无有效目录的会话。两种列表都可用 `--agent` 限定客户端 |
+| `engram workspace list [--missing] [--agent <agent>]` | 默认列出手工绑定和通用对话。加 `--missing` 只列出仍未归属的会话。两种列表都可用 `--agent` 限定客户端 |
 | `engram workspace bind <session_id> --cwd <path>` | 指定一个目录。再次绑定可纠正归属，重复绑定到同一目录不会覆盖撤销记录 |
-| `engram workspace unbind <session_id>` | 取消绑定，恢复来源记录的目录。若来源没有目录，会话重新列入 `--missing` |
+| `engram workspace general <session_id>` | 标为通用对话。即使来源有目录，也不会再归入项目或列入待核对清单。跨项目检索仍可找到该会话 |
+| `engram workspace unbind <session_id>` | 清除手工绑定或通用标记，恢复来源记录的目录。若来源没有目录，会话重新列入 `--missing` |
 | `engram workspace undo <session_id>` | 撤销这条会话最近一次实际变更。各会话独立保留一步，不能连续撤销 |
 
 建议使用绝对路径。也可传 `.`、`./reader`、`~/work/reader` 或只指向一个目录的别名。多目录别名和未配置的短名称不能用于绑定。绑定时保存解析后的路径，之后改动别名不会移动已有绑定。
 
-上表的四条命令都支持 `--json`。`list` 返回 `total` 和 `sessions[]`，其余命令返回变更后的单条记录。每条记录包含 `session_id`、`title`、来源目录 `original_cwd`、有效目录 `cwd`、是否手工绑定 `bound`、是否可撤销 `can_undo` 和当前索引中是否有该会话 `available`。
+上表的命令都支持 `--json`。`list` 返回 `total` 和 `sessions[]`，其余命令返回变更后的单条记录。每条记录包含 `session_id`、`title`、来源目录 `original_cwd`、有效目录 `cwd`、手工标记 `bound`、是否通用 `general`、是否可撤销 `can_undo` 和当前索引中是否有该会话 `available`。通用对话的 `bound`、`general` 都为 `true`，有效目录为空字符串。
 
 绑定单独保存在 `<kb_root>/_system/workspaces.json`，不修改来源或数据库中的原始目录，强制重建也会保留。若会话已从索引移除，`list` 仍会显示离线绑定，`available` 为假。此时可用带客户端前缀的完整 ID 解绑或撤销。索引恢复同一会话后，保留的绑定会再次生效。
+
+**与旧版共用知识库时请注意**，只要现有标记或任一撤销记录包含通用对话，`workspaces.json` 就使用格式 2，旧版会拒绝读取。执行 `unbind` 后，通用标记可能仍保留在撤销记录里。所有当前标记与撤销记录都不含通用对话时，保存仍用格式 1。
+
+#### 核对项目目录迁移
+
+```bash
+engram workspace related --cwd /work/reader
+engram workspace related --cwd /work/reader --agent codex --json
+```
+
+`--cwd` 使用明确的项目目录或已配置的别名，可为多目录别名。命令只读，列出直接关联的目录，不根据同名推断，不更改项目范围。确认后可配置 `workspace_aliases` 合并查询范围，或用 `workspace bind` 纠正单条会话。与查询主题和实体的 `engram related` 分开使用。
+
+`--json` 返回 `total` 和 `candidates[]`。每条包括目录 `cwd`、连接这些目录的别名 `aliases`、来源目录与当前手工绑定分别位于两地的会话数 `rebindings`、有异目录副本的会话数 `source_copies`，以及该目录及子目录下当前有效会话数 `sessions`。`--agent` 只限定会话证据及计数，配置中的别名仍会显示。
 
 ### 批量核对
 
@@ -717,9 +735,11 @@ engram workspace apply review.json --confirm
 ```
 
 1. `review` 列出未归属会话的 ID、标题、结束时间、首条请求摘要和目录依据。可按客户端过滤。`--export` 新建可编辑的 JSON 文件，已有文件不会被覆盖。清单含本地项目路径和已脱敏的历史片段，不宜提交到代码库。
-2. 只读取 Codex 命令执行记录中明确提供的 `cwd`，不根据标题、对话或命令文本猜测目录。`observations` 是有效目录记录次数，`distinct` 是归一化后的不同目录数。唯一且具体的目录标为 `candidate`，多个目录为 `conflict`，通用目录或临时目录为 `generic`，无证据为 `none`，来源不可用或字段异常为 `unavailable`。只有候选项会预填目录。
-3. 核对 `sessions` 中每条记录的 `cwd`，可手填或改为明确的项目绝对路径。仅将同意的记录改为 `"approved": true`，请保留会话 ID、内容哈希及其余字段。每条初始均为 `false`。
-4. `apply` 默认只预览选中的项目。加上 `--confirm` 后再次校验，一次写入本地绑定文件。遇到重复 ID，或勾选的会话已改动、已归属、已离线、目录无效时整批不写入。请重新核对。可用 `workspace undo <session_id>` 逐条撤销。
+2. 目录证据来自 Codex 命令记录、Antigravity 会话声明及已完成的工具调用参数。不根据标题、对话或命令文本猜测。建库时，只有一致、具体的 Antigravity 会话目录声明可作为原始目录。工具的工作目录只供核对。
+3. 核对 `sessions` 中每条记录。归入项目时填写绝对路径 `cwd`，保持 `general=false`。标为通用对话时将 `cwd` 设为 JSON 的 `null`，同时将 `general` 设为 `true`。仅将同意的记录改为 `"approved": true`，其余字段保留。旧清单省略 `general` 时按 `false` 处理。
+4. `apply` 默认只预览勾选的变更。加上 `--confirm` 后再次校验，一次写入本地绑定文件。遇到重复 ID，或勾选的会话已改动、已归属、已离线、目录无效时整批不写入。请重新核对。可用 `workspace undo <session_id>` 逐条撤销。
+
+`observations` 是有效目录记录次数，`distinct` 是归一化后的不同目录数。唯一且具体的目录标为 `candidate`，多个目录为 `conflict`，通用目录或临时目录为 `generic`，无证据为 `none`，来源不可用或字段异常为 `unavailable`。只有候选项会预填目录。`generic` 不会自动将会话标为通用。
 
 `review --cwd` 可按项目根目录、名称片段或别名显示候选和冲突，能与 `--agent`、`--export` 一起使用。每条的 `directories` 列出筛选范围内的具体目录和次数，隐藏通用目录、临时目录及不可靠证据。顶层的 `observations` 和 `distinct` 仍统计该条会话的全部有效目录记录。跨目录冲突不会因筛选消失。导入旧清单仍有效，目录明细不参与写入决定。
 
@@ -729,6 +749,8 @@ engram workspace apply review.json --confirm
 engram search "登录态" --since 90d --limit 5 --offset 0 --json
 engram search "登录态" --since 90d --limit 5 --offset 5 --json
 engram search "WAL" --agent codex --cwd /work/reader --tag rust
+engram search "升级后保留原有文件" --cwd /work/reader --role prompt
+engram search "升级后保留原有文件" --cwd /work/reader --role assistant --json
 engram search "SQLite" --agent dsh --json
 engram show 'codex:example' --mode conclusions
 engram show 'codex:example' --mode timeline --query "登录态" --max-tokens 1200
@@ -739,8 +761,11 @@ engram related sqlite --limit 10 --json
 ```
 
 - `search` 默认跨项目和客户端检索。有关键词时，文本输出先预览 1 条，保留日期、会话 ID、可用的引用和原文片段。有其他候选时会提示下一页。显式传 `--limit` 可看详细列表，最多 100 条。`search --json` 和省略关键词时的最近会话列表仍默认返回 6 条。
-- `--offset` 从 0 开始计数。翻页时保持查询条件、过滤项和知识库版本一致。从 `engram recall` 的关键词结果续查时，改用 `engram search`，保留原项目 `--cwd` 和关键词，加 `--offset 1 --limit 4` 查看后四条。检索为空时不自动跨项目或改用任一词匹配。
-- 检索较长的中英文短语时，优先考虑提问采样、结论和回复末尾中连续出现的原话。中英文相连时，片段可能从标识符中间截断。即使其他候选已填满本页，也会在筛选范围内补查提问采样。采样未覆盖的内容仍可能遗漏。
+- `--offset` 从 0 开始计数。翻页时保持查询条件、过滤项和知识库版本一致。从 `engram recall` 的关键词结果续查时，改用 `engram search`，保留原项目 `--cwd`、关键词和已指定的 `--role`，加 `--offset 1 --limit 4` 查看后四条。检索为空时不自动跨项目或改用任一词匹配。
+- `--role prompt` 和 `--role assistant` 要求非空关键词。只返回能在所选角色的消息中定位到匹配的会话，不用另一方的消息补足条数。省略 `--role` 时，部分中文问法会影响排序。例如“我之前说过……”优先查用户原话及修正，“你上次怎么解决……”优先查助手答复，仍可能出现另一方的相关消息。
+- 搜索连续原话时，程序会从全文索引中选取有限的候选，利用长回复的分块位置回到单条消息核对原文。中英文相连的查询片段即使截断标识符，也会尝试补查提问采样。过短、过于常见的片段仍可能遗漏。
+- 若同一会话双方都提到匹配的原文，检索结果可提示这一点，`search --json` 对应 `hits[].also_in_other_role=true`。该提示不判断谁先提出，需结合 `reference` 和时间线核对。
+- 首页未命中时，`empty_hint` 可提示该项目没有已归属会话、筛选范围内没有会话或指定角色未匹配。若提示有未归属会话，可用 `workspace review` 查看。提示只说明归属情况，不会到其他项目查正文。用 `has_unindexed_changes` 核对索引是否有待更新的来源。翻到空页时先核对偏移量。
 - `search` 和 `context` 按有效目录过滤。`search --json` 的 `hits[].cwd` 是有效目录，手工绑定后还会返回 `original_cwd` 供核对。
 - 多个概念同时命中会提高排序。例如搜索“登录态 崩溃”可找到同时提到 `auth` 和 `crash` 的英文记录。`--no-synonyms` 可关闭同义词扩展。
 - 将示例 ID 换为 `search --json` 返回的 `hits[].canonical_id`。若结果有 `match_location`，如 `assistant #0 @ char 1780`，编号按角色从 0 开始，偏移按该消息的字符数计算。
@@ -896,11 +921,11 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 |---|---|
 | `engram_status` | 无参数。返回 `gate`、`has_unindexed_changes`、`health`、统计与客户端来源 |
 | `engram_refresh` | 默认增量刷新，`force=true` 强制重建。每批 JSON-RPC 请求最多刷新一次，含休眠时的自动刷新 |
-| `engram_recall` | 首选项目入口。必填 `cwd`，可选 `query`、`intent`、`max_tokens`、`force_gate`。省略问题时接续项目 |
+| `engram_recall` | 首选项目入口。必填 `cwd`，可选 `query`、`intent`、`role`、`max_tokens`、`force_gate`。省略问题时接续项目。带 `role` 时须提供 `query`，意图限 `auto` 或 `search` |
 | `engram_context` | 必填 `cwd`，建议传项目绝对路径。可选 `brief`、`query`、`limit`（默认 3，1–8）、`since`、`agent`、`max_tokens`、`force_gate` |
 | `engram_inbox` | 必填 `cwd`。可选 [`query`](#按关键词查找待办)、`all_terms`、`any_term`、`summary`、`compact`、`show_ids`、`item`、`view`（含 [`changes`](#查看待办变化)）、`catch_up`、`reason`、`state`、`deep`、`cursor`、`limit`（近期会话数，1–64，补查时也控制每批读取的会话数）、`since`、`agent`、`max_tokens`、`force_gate`。只读返回[项目待办](#盘点项目待办)文本。用 `compact=true` [逐页浏览精简清单](#逐页浏览精简清单)，用 `item` [展开单个事项](#展开单个事项)，用 `summary=true` 查看[摘要](#查看项目待办摘要)。三种模式互斥，摘要不传 `cursor` |
 | `engram_decisions` | 必填 `cwd` 和 `query`。可选 `overview`、`by_day`、`kind`、`kinds`、`status`、`deep`、`cursor`、`limit`（候选会话数，1–12）、`since`、`before`、`agent`、`max_tokens`、`force_gate`。传 `overview=true` [查看分类概览](#查看决策证据分类概览)，再加 `by_day=true` 可[按日统计](#按日查看决策证据)。传 `kind` 或 `kinds` [按类型回查](#按类型回查决策证据)，或传 `status=true` [按事项查看历史状态](#按事项查看历史状态)。均可配合 `deep=true` [深度追溯](#追溯项目决策)。仅时间线和概览接受 [截止日期](#限定决策证据的日期范围) `before`。仅时间线和状态视图用 `cursor` [续查](#逐页查看证据)。返回文本 |
-| `engram_search` | 必填 `query`。支持 `since`、`agent`、`cwd`、`tag`、`limit`（1–20，默认 1 条预览，多条用详细列表）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
+| `engram_search` | 必填 `query`。支持 `role`（`prompt` 或 `assistant`）、`since`、`agent`、`cwd`、`tag`、`limit`（1–20，默认 1 条预览，多条用详细列表）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
 | `engram_show` | 必填 `session_id`。支持 `mode`、`max_tokens`、`force_gate`。用 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
 | `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens` 和 `force_full` |
 | `engram_related` | 必填 `entity`。可传 `limit`（1–50）控制关联数 |
@@ -916,7 +941,8 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 | 字段 | 统计口径 |
 |---|---|
 | `sessions`、`prompt_only`、`timeline_unknown` | 可检索会话数，以及其中只有用户提问、顺序未知的会话数 |
-| `missing_cwd`、`unassigned`、`workspace_overrides` | 原始目录缺失数、仍未归属的会话数、当前索引中手工绑定的会话数。补绑后 `missing_cwd` 不变 |
+| `missing_cwd`、`unassigned` | 原始目录缺失数、仍未归属的会话数。手工指定目录或标为通用后，`missing_cwd` 不变，该会话不再计入 `unassigned` |
+| `workspace_overrides`、`general` | 当前索引中手工指定归属的会话总数，以及其中标为通用的会话数 |
 | `truncated_messages`、`unsupported_messages` | 截断和未支持的消息数 |
 | `excluded_sessions`、`empty_files`、`oversized_files` | 排除的会话数、没有会话记录的文件数、探测时超限的文件数 |
 

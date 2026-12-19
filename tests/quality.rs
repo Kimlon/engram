@@ -835,3 +835,182 @@ fn context_finds_the_answer_to_an_old_question_and_ignores_internal_phases() {
     let text = archive.context("/repo", "AtlasQueueLimit");
     assert!(text.contains("最多允许三百条"), "{text}");
 }
+
+#[test]
+fn a_mid_answer_quote_beats_scattered_words_and_keeps_the_message_coordinate() {
+    let cwd = "/projects/river";
+    let quote = "备份完成之后检查目录权限";
+    let before = "档案编号。".repeat(3159) + "🗺️。";
+    let reply = format!(
+        "{before}{quote}，不要遗漏隐藏文件。{}",
+        "独立记录。".repeat(3100)
+    );
+    let archive = Archive::build(|src| {
+        session(
+            src,
+            "long",
+            cwd,
+            &[("user", "说明一下恢复步骤"), ("assistant", &reply)],
+        );
+        for i in 0..12 {
+            session(
+                src,
+                &format!("noise-{i}"),
+                cwd,
+                &[
+                    ("user", "检查目录权限，完成备份之后通知。"),
+                    ("assistant", "备份完成之后单独通知，明天检查目录权限。"),
+                ],
+            );
+        }
+        session(src, "other", "/projects/river2", &[("user", quote)]);
+    });
+    let hits = archive.search(cwd, quote);
+    let hit = &hits[0];
+    assert_eq!(hit.id, "long");
+    assert_eq!(
+        hit.match_location,
+        Some(format!("assistant #0 @ char {}", before.chars().count()))
+    );
+    let at = hit.reference.as_deref().unwrap();
+    let preview = archive.mcp("engram_search", json!({"query":quote,"cwd":cwd}));
+    assert!(preview.contains(at) && preview.contains(quote), "{preview}");
+    let opened = archive.mcp(
+        "engram_show",
+        json!({"session_id":hit.canonical_id,"at":at}),
+    );
+    assert!(opened.contains(quote), "{opened}");
+    assert!(hits.iter().all(|h| h.id != "other"));
+}
+
+#[test]
+fn speaker_questions_prioritize_corrections_and_final_answers_over_echoes() {
+    let cwd = "/projects/book";
+    let quote = "待办数据离线缓存";
+    let pasted = format!(
+        "原记录摘抄，{quote}设为 70 天。{}更正，图标改为蓝色。",
+        "其他项目说明。".repeat(60)
+    );
+    let archive = Archive::build(|src| {
+        phased_session(
+            src,
+            "echo",
+            cwd,
+            [
+                ("user", None, "待办数据离线缓存设为 70 天。"),
+                (
+                    "assistant",
+                    Some("commentary"),
+                    "待办数据离线缓存准备修改。",
+                ),
+                ("user", None, "更正，待办数据离线缓存改为 10 天。"),
+                (
+                    "assistant",
+                    Some("final_answer"),
+                    "待办数据离线缓存已经调整为 10 天。",
+                ),
+                ("user", None, &pasted),
+            ],
+        )
+    });
+    for (q, reference) in [
+        (format!("你上次说{quote}"), "assistant #1"),
+        (format!("我之前对{quote}有什么要求？"), "prompt #1"),
+        (format!("{quote}我后来怎么纠正的？"), "prompt #1"),
+    ] {
+        let result = archive.mcp("engram_recall", json!({"query":q,"cwd":cwd}));
+        assert!(
+            result.contains(reference)
+                && result.contains("10 天")
+                && result.contains("用户和助手均提到"),
+            "{result}"
+        );
+    }
+    let json = archive.cli_json(&["search", quote, "--role", "prompt", "--cwd", cwd]);
+    assert_eq!(json["hits"][0]["also_in_other_role"], true);
+    assert!(json["hits"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("更正"));
+}
+
+#[test]
+fn an_empty_project_query_explains_scope_without_revealing_other_sessions() {
+    let cwd = "/projects/demo";
+    let archive = Archive::build(|src| {
+        session(src, "local", cwd, &[("user", "Check CedarPreview.")]);
+        session(
+            src,
+            "elsewhere",
+            "/projects/backup",
+            &[("user", "OutOfBoundsOnly private details")],
+        );
+        session(
+            src,
+            "missing",
+            "",
+            &[("user", "OutOfBoundsOnly private history")],
+        );
+    });
+    let missing = archive.mcp(
+        "engram_search",
+        json!({"query":"OutOfBoundsOnly","cwd":"/projects/new"}),
+    );
+    assert!(
+        missing.contains("workspace related") && missing.contains("workspace review"),
+        "{missing}"
+    );
+    let filtered = archive.mcp(
+        "engram_search",
+        json!({"query":"CedarPreview","cwd":cwd,"agent":"dsh","limit":2}),
+    );
+    assert!(filtered.contains("筛选范围"), "{filtered}");
+    let scoped = archive.cli_json(&["search", "OutOfBoundsOnly", "--cwd", cwd]);
+    let hint = scoped["empty_hint"].as_str().unwrap();
+    assert!(hint.contains("未归属") && !hint.contains("迁移"));
+    for text in [&missing[..], &filtered, hint] {
+        assert!(
+            !text.contains("codex:")
+                && !text.contains("private")
+                && !text.contains("/projects/backup"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn comparison_needs_the_symbol_and_options_in_the_same_answer() {
+    let cwd = "/projects/atlas";
+    let query = "RiverStorage 是保存本地还是远程同步";
+    let archive = Archive::build(|src| {
+        session(
+            src,
+            "distractor",
+            cwd,
+            &[
+                ("user", "RiverStorage 保存本地、远程同步。"),
+                ("assistant", "RiverStorage 已安装。"),
+                ("user", "另外一个项目呢？"),
+                ("assistant", "其他模块保存本地或远程同步。"),
+            ],
+        );
+        session(
+            src,
+            "answer",
+            cwd,
+            &[
+                ("user", "存储如何设置？"),
+                ("assistant", "RiverStorage 支持保存本地，也能远程同步。"),
+            ],
+        );
+    });
+    let hits = archive.search(cwd, query);
+    assert_eq!(hits[0].id, "answer");
+    assert!(hits[0].snippet.contains("也能远程同步"));
+    let preview = archive.mcp("engram_search", json!({"query":query,"cwd":cwd}));
+    assert!(preview.contains("codex:answer"));
+    let page = archive.cli_json(&[
+        "search", query, "--cwd", cwd, "--offset", "1", "--limit", "1",
+    ]);
+    assert_eq!(page["hits"][0]["id"], "distractor");
+}

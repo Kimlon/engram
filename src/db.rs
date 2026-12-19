@@ -780,15 +780,24 @@ impl Database {
         }
         let bindings = Bindings::load(self)?;
         if bindings.iter().next().is_some() {
+            let general: Vec<_> = bindings
+                .iter()
+                .filter_map(|(id, cwd)| cwd.is_empty().then_some(id))
+                .collect();
             let mut stmt = self.conn.prepare(
-                "SELECT agent, count(*), sum(trim(cwd) = '') FROM sessions
+                "SELECT agent, count(*), sum(trim(cwd) = ''),
+                        sum(canonical_id IN (SELECT value FROM json_each(?2))) FROM sessions
                  WHERE canonical_id IN (SELECT value FROM json_each(?1)) GROUP BY agent",
             )?;
-            let mut rows = stmt.query([bindings.active_ids_json()?])?;
+            let mut rows = stmt.query([
+                bindings.active_ids_json()?,
+                serde_json::to_string(&general)?,
+            ])?;
             while let Some(row) = rows.next()? {
                 let stat = health.entry(row.get::<_, String>(0)?).or_default();
                 stat.workspace_overrides = row.get(1)?;
                 stat.unassigned = stat.missing_cwd.saturating_sub(row.get(2)?);
+                stat.general = row.get(3)?;
             }
         }
         for file in skipped {

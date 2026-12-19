@@ -63,7 +63,7 @@ impl Evidence {
     }
 }
 
-fn generic(cwd: &str) -> bool {
+pub(crate) fn generic(cwd: &str) -> bool {
     let path = Path::new(cwd);
     let parts: Vec<_> = cwd.split('/').collect();
     // Histories may have come from another machine or operating system.
@@ -100,7 +100,7 @@ fn generic(cwd: &str) -> bool {
         || root(&std::env::temp_dir()).is_some_and(|tmp| path.starts_with(tmp))
 }
 
-fn directory(raw: &str) -> Option<String> {
+pub(crate) fn directory(raw: &str) -> Option<String> {
     // Unlike a bind request, evidence must already be absolute. Never expand
     // a source machine's ~ or relative paths against this process.
     if raw.starts_with('/')
@@ -206,7 +206,10 @@ pub(super) fn collect(
     let targets: Vec<_> = missing
         .iter()
         .filter(|r| {
-            r.available && !r.bound && r.cwd.trim().is_empty() && r.session_id.starts_with("codex:")
+            r.available
+                && !r.bound
+                && r.cwd.trim().is_empty()
+                && (r.session_id.starts_with("codex:") || r.session_id.starts_with("antigravity:"))
         })
         .map(|r| &r.session_id)
         .collect();
@@ -216,22 +219,44 @@ pub(super) fn collect(
     let mut sources = HashMap::<String, Vec<String>>::new();
     let mut evidence = HashMap::<String, Evidence>::new();
     let mut stmt = db.conn.prepare(
-        "SELECT canonical_id, native_id, source_path FROM source_records
-         WHERE agent='codex' AND canonical_id IN (SELECT value FROM json_each(?1))",
+        "SELECT canonical_id, native_id, source_path, agent FROM source_records
+         WHERE agent IN ('codex','antigravity') AND canonical_id IN (SELECT value FROM json_each(?1))",
     )?;
     let mut rows = stmt.query([serde_json::to_string(&targets)?])?;
     while let Some(row) = rows.next()? {
         let path: String = row.get(2)?;
-        if !history(Path::new(&path)) {
-            continue;
-        }
         let canonical: String = row.get(0)?;
         let native: String = row.get(1)?;
-        if native.is_empty() || canonical.strip_prefix("codex:") != Some(&native) {
+        let agent: String = row.get(3)?;
+        if native.is_empty() || canonical.split_once(':') != Some((agent.as_str(), native.as_str()))
+        {
             evidence.entry(canonical).or_default().unavailable = true;
             continue;
         }
-        sources.entry(path).or_default().push(native);
+        if agent == "antigravity" {
+            let item = evidence.entry(canonical).or_default();
+            let path = Path::new(&path);
+            let sid = path
+                .ancestors()
+                .nth(3)
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str());
+            if sid != Some(native.as_str()) {
+                item.unavailable = true;
+                continue;
+            }
+            match crate::adapters::antigravity_directories(path) {
+                Err(_) => item.unavailable = true,
+                Ok(paths) => {
+                    item.empty_source |= paths.is_empty();
+                    for cwd in paths {
+                        *item.paths.entry(cwd).or_default() += 1;
+                    }
+                }
+            }
+        } else if history(Path::new(&path)) {
+            sources.entry(path).or_default().push(native);
+        }
     }
     for (path, ids) in sources {
         let mut result = read_history(Path::new(&path), &ids);
@@ -338,6 +363,41 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_evidence_belongs_to_the_indexed_session_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp.path().join("kb")).unwrap();
+        let path = temp
+            .path()
+            .join("other/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","tool_calls":[{"name":"run_command","args":{"cwd":"/work/demo"}}]}"#).unwrap();
+        db.conn.execute(
+            "INSERT INTO source_records(source_path, canonical_id, native_id, agent, source_priority,
+                msgs, raw_chars, title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json)
+             VALUES (?1,'antigravity:a','a','antigravity',1,1,1,'','','',1,1,'[]','[]')",
+            [path.to_str().unwrap()],
+        ).unwrap();
+        let missing = [WorkspaceRecord {
+            session_id: "antigravity:a".into(),
+            title: String::new(),
+            original_cwd: String::new(),
+            cwd: String::new(),
+            bound: false,
+            general: false,
+            can_undo: false,
+            available: true,
+        }];
+        let hint = collect(&db, &missing)
+            .unwrap()
+            .remove("antigravity:a")
+            .unwrap()
+            .hint();
+        assert_eq!(hint.status, "unavailable");
+        assert!(hint.directories.is_empty());
+        assert!(hint.candidate.is_none());
+    }
+
+    #[test]
     fn offline_and_empty_sources_do_not_silently_agree() {
         let temp = tempfile::tempdir().unwrap();
         let db = Database::open(&temp.path().join("kb")).unwrap();
@@ -357,6 +417,7 @@ mod tests {
             original_cwd: String::new(),
             cwd: String::new(),
             bound: false,
+            general: false,
             can_undo: false,
             available: true,
         }];

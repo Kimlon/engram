@@ -10,12 +10,50 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 mod evidence;
+mod related;
 mod review;
 pub use evidence::ReviewDirectory;
+pub(crate) use evidence::{directory as evidence_directory, generic as generic_directory};
+pub use related::{related, RelatedDirectory};
 pub use review::{apply_review, review, Review, ReviewItem};
 
 const FILE: &str = "workspaces.json";
 const VERSION: u32 = 1;
+const GENERAL_VERSION: u32 = 2;
+
+// Version 1 stores absolute directories (or null for the source directory).
+// Reserve a non-path value only in version 2. An old client must stop rather
+// than silently putting a general conversation back in its original project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+enum Assignment {
+    General,
+    #[serde(untagged)]
+    Directory(String),
+}
+
+// The generic serde enum decoder also accepts {"general":null}. Only the
+// exact string marker is a deliberate opt-out from the original project.
+impl TryFrom<String> for Assignment {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        if value == "general" {
+            return Ok(Self::General);
+        }
+        ensure!(normalize(&value)? == value, "invalid directory in {FILE}");
+        Ok(Self::Directory(value))
+    }
+}
+
+impl Assignment {
+    fn effective_directory(&self) -> &str {
+        match self {
+            Self::Directory(path) => path,
+            Self::General => "",
+        }
+    }
+}
 
 // Both nullable fields are required. A missing field in a damaged file must
 // never be interpreted as an intentional return to the original directory.
@@ -23,9 +61,9 @@ const VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 struct Entry {
     #[serde(deserialize_with = "Option::deserialize")]
-    cwd: Option<String>,
+    cwd: Option<Assignment>,
     #[serde(deserialize_with = "Option::deserialize")]
-    previous: Option<String>,
+    previous: Option<Assignment>,
     can_undo: bool,
 }
 
@@ -63,6 +101,7 @@ fn unique_entries<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, En
 
 pub enum Change {
     Bind(String),
+    General,
     Unbind,
     Undo,
 }
@@ -74,6 +113,7 @@ pub struct WorkspaceRecord {
     pub original_cwd: String,
     pub cwd: String,
     pub bound: bool,
+    pub general: bool,
     pub can_undo: bool,
     pub available: bool,
 }
@@ -104,7 +144,10 @@ impl Bindings {
                 err.column()
             )
         })?;
-        ensure!(data.version == VERSION, "unsupported {FILE} version");
+        ensure!(
+            data.version == data.required_version(),
+            "unsupported {FILE} version"
+        );
         for (id, entry) in &data.bindings {
             ensure!(
                 valid_id(id)
@@ -112,21 +155,24 @@ impl Bindings {
                     && (entry.can_undo || entry.previous.is_none()),
                 "invalid binding or undo state in {FILE}"
             );
-            for path in entry.cwd.iter().chain(&entry.previous) {
-                ensure!(normalize(path)? == *path, "invalid directory in {FILE}");
-            }
         }
         Ok(data)
     }
 
+    /// Some("") is an explicit general conversation. It overrides any source
+    /// directory, but cannot match any project root or path segment.
     pub fn get(&self, id: &str) -> Option<&str> {
-        self.bindings.get(id)?.cwd.as_deref()
+        self.bindings
+            .get(id)?
+            .cwd
+            .as_ref()
+            .map(Assignment::effective_directory)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.bindings
-            .iter()
-            .filter_map(|(id, entry)| Some((id.as_str(), entry.cwd.as_deref()?)))
+        self.bindings.iter().filter_map(|(id, entry)| {
+            Some((id.as_str(), entry.cwd.as_ref()?.effective_directory()))
+        })
     }
 
     pub(crate) fn active_ids_json(&self) -> Result<String> {
@@ -135,8 +181,8 @@ impl Bindings {
         )?)
     }
 
-    fn assign(&mut self, id: &str, next: Option<String>, undo: bool) -> bool {
-        if self.get(id) == next.as_deref() {
+    fn assign(&mut self, id: &str, next: Option<Assignment>, undo: bool) -> bool {
+        if self.bindings.get(id).and_then(|entry| entry.cwd.as_ref()) == next.as_ref() {
             return false;
         }
         let old = self.bindings.remove(id).and_then(|e| e.cwd);
@@ -166,7 +212,18 @@ impl Bindings {
         Ok(())
     }
 
-    fn save(&self, db: &Database) -> Result<()> {
+    fn required_version(&self) -> u32 {
+        if self.bindings.values().any(|entry| {
+            entry.cwd == Some(Assignment::General) || entry.previous == Some(Assignment::General)
+        }) {
+            GENERAL_VERSION
+        } else {
+            VERSION
+        }
+    }
+
+    fn save(&mut self, db: &Database) -> Result<()> {
+        self.version = self.required_version();
         atomic_write_durable(
             &db.path.with_file_name(FILE),
             &serde_json::to_string_pretty(self)?,
@@ -181,13 +238,14 @@ impl Bindings {
         available: bool,
     ) -> WorkspaceRecord {
         let entry = self.bindings.get(&session_id);
-        let manual = entry.and_then(|e| e.cwd.as_deref());
+        let manual = self.get(&session_id);
         WorkspaceRecord {
             session_id,
             title,
             cwd: manual.unwrap_or(&original_cwd).to_owned(),
             original_cwd,
             bound: manual.is_some(),
+            general: manual == Some(""),
             can_undo: entry.is_some_and(|e| e.can_undo),
             available,
         }
@@ -279,7 +337,7 @@ pub fn change(
         }
         // An offline canonical ID can also be a prefix of another session.
         // Only its own previous binding may be changed in this case.
-        _ if known && !matches!(change, Change::Bind(_)) => {
+        _ if known && matches!(change, Change::Unbind | Change::Undo) => {
             (query.to_owned(), String::new(), String::new(), false)
         }
         _ => bail!("session not found or ambiguous; specify a complete session ID"),
@@ -287,7 +345,8 @@ pub fn change(
     ensure!(valid_id(&id), "invalid session ID");
     let undo = matches!(change, Change::Undo);
     let next = match change {
-        Change::Bind(input) => Some(directory(cfg, &input)?),
+        Change::Bind(input) => Some(Assignment::Directory(directory(cfg, &input)?)),
+        Change::General => Some(Assignment::General),
         Change::Unbind => None,
         Change::Undo => data
             .bindings
@@ -299,7 +358,7 @@ pub fn change(
     };
     let privacy = crate::privacy::Policy::load(root)?;
     ensure!(
-        !next.as_deref().is_some_and(|path| privacy.project(path)),
+        !matches!(&next, Some(Assignment::Directory(path)) if privacy.project(path)),
         "workspace excluded by privacy rules"
     );
     if data.assign(&id, next, undo) {

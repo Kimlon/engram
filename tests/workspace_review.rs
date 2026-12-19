@@ -249,6 +249,7 @@ fn batch_is_explicit_validated_atomic_and_individually_undoable() {
     // A v1.6.1 checklist did not contain the display-only directory breakdown.
     for item in sheet["sessions"].as_array_mut().unwrap() {
         item.as_object_mut().unwrap().remove("directories");
+        item.as_object_mut().unwrap().remove("general");
     }
     row(&mut sheet, "one")["approved"] = json!(true);
     row(&mut sheet, "none")["approved"] = json!(true);
@@ -276,6 +277,43 @@ fn batch_is_explicit_validated_atomic_and_individually_undoable() {
         a.run(&["workspace", "list"])["sessions"][0]["cwd"],
         "/work/manual"
     );
+}
+
+#[test]
+fn marking_a_batch_as_general_requires_approval_and_removing_prefilled_paths() {
+    let a = Archive::new();
+    let mut sheet = a.sheet();
+    for id in ["one", "none", "conflict"] {
+        let item = row(&mut sheet, id);
+        assert_eq!(item["general"], false);
+        item["general"] = json!(true);
+        item["approved"] = json!(id != "conflict");
+    }
+    a.write(&sheet);
+    a.reject();
+    assert_eq!(a.run(&["workspace", "list"])["total"], 0);
+    row(&mut sheet, "one")
+        .as_object_mut()
+        .unwrap()
+        .remove("cwd");
+    a.write(&sheet);
+    a.reject();
+    row(&mut sheet, "one")["cwd"] = Value::Null;
+    a.write(&sheet);
+    let plan = a.run(&["workspace", "apply", "sheet.json"]);
+    assert_eq!(plan["total"], 2);
+    assert_eq!(a.run(&["workspace", "list"])["total"], 0);
+    let result = a.run(&["workspace", "apply", "sheet.json", "--confirm"]);
+    assert_eq!(result["sessions"], plan["sessions"]);
+    assert!(result["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["general"] == true && r["cwd"] == "" && r["bound"] == true));
+    assert_eq!(a.sheet()["sessions"].as_array().unwrap().len(), 4);
+    a.reject();
+    assert_eq!(a.run(&["workspace", "undo", "codex:one"])["general"], false);
+    assert_eq!(a.sheet()["sessions"].as_array().unwrap().len(), 5);
 }
 
 #[test]

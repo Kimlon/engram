@@ -126,3 +126,50 @@ impl Scope {
         )
     }
 }
+
+/// Diagnose the selected scope without running the query in another project.
+/// Only aggregate assignment state is exposed, never a title or a path.
+pub(super) fn empty_hint(
+    db: &Database,
+    bindings: &Bindings,
+    filters: &super::SearchFilters<'_>,
+    opts: &super::SearchOptions,
+) -> Result<String> {
+    if opts.offset > 0 {
+        return Ok("本页没有更多结果。\n".into());
+    }
+    let mut hint = String::new();
+    let filtered =
+        filters.agent.is_some() || filters.range.since.is_some() || filters.tag.is_some();
+    let mut has_project = true;
+    if let Some(scope) = &filters.scope {
+        let mut args = Vec::new();
+        let clause = scope.clause(&mut args);
+        has_project = db.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM sessions s WHERE {clause})"),
+            rusqlite::params_from_iter(&args),
+            |r| r.get(0),
+        )?;
+        if !has_project {
+            hint.push_str("该目录下没有已归属会话，可用 workspace related 检查迁移线索。\n");
+        }
+    }
+    if has_project && filtered && super::recent_sessions(db, filters, 1, 0)?.is_empty() {
+        hint.push_str("当前筛选范围内没有会话，请核对日期、客户端或标签。\n");
+    } else if has_project && opts.role.is_some() {
+        hint.push_str("指定角色下没有匹配消息。\n");
+    }
+    if filters.scope.is_some() {
+        let missing: bool = db.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE cwd = ''
+             AND (?1 IS NULL OR lower(agent)=lower(?1))
+             AND canonical_id NOT IN (SELECT value FROM json_each(?2)))",
+            (filters.agent, bindings.active_ids_json()?),
+            |r| r.get(0),
+        )?;
+        if missing {
+            hint.push_str("库中另有未归属会话，可用 workspace review 核对。\n");
+        }
+    }
+    Ok(hint)
+}

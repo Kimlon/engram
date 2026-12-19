@@ -18,6 +18,7 @@ use std::path::Path;
 mod artifacts;
 mod memories;
 pub use memories::{suggest, Suggestion};
+mod quote;
 mod snippet;
 mod substring;
 mod unified;
@@ -30,6 +31,7 @@ use workspace::Workspace;
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub query: String,
+    pub role: Option<Role>,
     pub since: Option<String>,
     pub agent: Option<String>,
     pub cwd: Option<String>,
@@ -44,6 +46,7 @@ impl Default for SearchOptions {
     fn default() -> Self {
         Self {
             query: String::new(),
+            role: None,
             since: None,
             agent: None,
             cwd: None,
@@ -453,7 +456,7 @@ pub fn run_search(
     kb_root: &Path,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchHit>, Vec<String>, Vec<String>)> {
-    let page = search(cfg, kb_root, opts, SearchMode::Search)?;
+    let page = search_page(cfg, kb_root, opts)?;
     Ok((page.hits, page.primary, page.synonyms))
 }
 
@@ -511,11 +514,25 @@ enum SearchMode {
     Decisions(DecisionRange),
 }
 
-struct SearchPage {
-    hits: Vec<SearchHit>,
-    primary: Vec<String>,
-    synonyms: Vec<String>,
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub primary: Vec<String>,
+    pub synonyms: Vec<String>,
+    pub empty_hint: String,
     has_more: bool,
+}
+
+impl SearchPage {
+    pub fn report(&self, elapsed_ms: u128) -> String {
+        if !self.empty_hint.is_empty() {
+            return format!("未命中（{elapsed_ms} ms）。{}", self.empty_hint);
+        }
+        format_search_report(&self.hits, &self.primary, &self.synonyms, elapsed_ms)
+    }
+}
+
+pub fn search_page(cfg: &Config, root: &Path, opts: &SearchOptions) -> Result<SearchPage> {
+    search(cfg, root, opts, SearchMode::Search)
 }
 
 fn search(
@@ -545,6 +562,16 @@ fn search(
         tag: opts.tag.as_deref(),
     };
 
+    let empty_hint = |empty: bool| {
+        if keyword_search && empty {
+            workspace::empty_hint(&db, &bindings, &filters, opts)
+        } else {
+            Ok(String::new())
+        }
+    };
+    if opts.role.is_some() && (!keyword_search || opts.query.trim().is_empty()) {
+        bail!("role requires a keyword search");
+    }
     // Empty query -> direct filtered SQL pagination with LIMIT + OFFSET (never loads entire DB!)
     if opts.query.trim().is_empty() {
         let doc_ids = recent_sessions(&db, &filters, limit, offset_sql)?
@@ -577,6 +604,7 @@ fn search(
             })
             .collect();
         return Ok(SearchPage {
+            empty_hint: empty_hint(hits.is_empty())?,
             hits,
             primary: vec![],
             synonyms: vec![],
@@ -587,9 +615,13 @@ fn search(
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
     // Tie recency to the archive so the same two pages cannot drift between requests.
     let ref_ts = db.max_session_end_ts()?.max(1.0);
+    let speaker = (keyword_search && opts.role.is_none())
+        .then(|| snippet::speaker_query(&opts.query))
+        .flatten();
+    let preferred = opts.role.or_else(|| speaker.map(|(role, _)| role));
     let topic = match mode {
         SearchMode::Decisions(_) => decisions::subject(&opts.query),
-        _ => opts.query.as_str(),
+        _ => speaker.map_or(opts.query.as_str(), |(_, topic)| topic),
     };
     let expanded = tokenizer.expand_query(topic);
     let groups = tokenizer.concepts(&expanded, opts.use_synonyms);
@@ -603,9 +635,16 @@ fn search(
     // Score the same set before slicing pages, including offsets beyond the first 1000 matches.
     let mut cand_map = HashMap::new();
 
+    // Filter indexed terms in the requested column before scoring. Confirm
+    // them against the actual message before consuming a position on a page.
+    let scoped_fts = |query: String| match opts.role {
+        Some(Role::Prompt) => format!("prompts_tok: ({query})"),
+        Some(Role::Assistant) => format!("body_tok: ({query})"),
+        None => query,
+    };
     // Tier 3: Primary FTS5 BM25
     if let Some(fts_q) = build_fts_or_query(&primary_terms) {
-        for (doc_id, bm) in run_fts_candidates(&db, &fts_q, &filters)? {
+        for (doc_id, bm) in run_fts_candidates(&db, &scoped_fts(fts_q), &filters)? {
             cand_map.insert(
                 doc_id,
                 Candidate {
@@ -620,7 +659,7 @@ fn search(
     // Tier 2: Synonym expansion FTS5 BM25
     if !synonym_terms.is_empty() {
         if let Some(syn_q) = build_fts_or_query(&synonym_terms) {
-            for (doc_id, bm) in run_fts_candidates(&db, &syn_q, &filters)? {
+            for (doc_id, bm) in run_fts_candidates(&db, &scoped_fts(syn_q), &filters)? {
                 let positive_bm = bm.max(0.0);
                 cand_map
                     .entry(doc_id)
@@ -687,10 +726,10 @@ fn search(
     let no_fts = cand_map.is_empty();
     // Look ahead in the ranking without decoding another transcript.
     let need_fallback = cand_map.len() < offset.saturating_add(limit + usize::from(preview));
-    if need_fallback || mixed {
+    if need_fallback || mixed || opts.role.is_some() {
         let scan = if no_fts {
             Scan::WithSource
-        } else if need_fallback {
+        } else if need_fallback || opts.role.is_some() {
             Scan::Summary
         } else {
             Scan::Prompts
@@ -711,13 +750,15 @@ fn search(
 
     let doc_ids: Vec<i64> = cand_map.keys().copied().collect();
 
-    // Keep only scores in memory across the full set. Defer source reads,
-    // excerpt selection and output redaction until the page is known.
+    // Keep only scores in memory across the full set. Defer quote verification
+    // until we know whether the indexed samples already contain the phrase.
     struct Ranked {
         doc_id: i64,
         canonical_id: String,
         end: f64,
         literal: bool,
+        update: Option<i64>,
+        speaker_match: bool,
         symbols: usize,
         coverage: usize,
         tier: u8,
@@ -739,8 +780,15 @@ fn search(
                 .collect::<Vec<_>>()
                 .join("\n");
             let tags_low = s.tags.join(" ").to_lowercase();
-            let in_prompt = prompts_low.contains(phrase);
-            let in_conclusion = concl_low.contains(phrase);
+            let in_prompt = opts.role != Some(Role::Assistant) && prompts_low.contains(phrase);
+            let in_conclusion = if let Some(role) = opts.role {
+                s.conclusions.iter().any(|c| {
+                    c.origin.is_some_and(|o| o.role == role)
+                        && c.text.to_lowercase().contains(phrase)
+                })
+            } else {
+                concl_low.contains(phrase)
+            };
             let mut bonus = 1.0;
             if title_low.contains(phrase) {
                 bonus += 0.60;
@@ -765,25 +813,35 @@ fn search(
 
             // Never move a page-dependent substring fallback ahead of a
             // previously shown hit. Mixed prompt matches are always probed.
+            let in_tail = opts.role != Some(Role::Prompt)
+                && (literal || preferred.is_some())
+                && s.asst_tail
+                    .iter()
+                    .any(|a| a.to_lowercase().contains(phrase));
+            let stable = candidate.tier > 1 || no_fts || opts.role.is_some();
             let exact_phrase = if mixed && in_prompt {
                 true
-            } else if literal
-                && (candidate.tier > 1 || no_fts)
-                && candidate.symbols >= required_symbols
-            {
-                in_prompt
-                    || in_conclusion
-                    || s.asst_tail
-                        .iter()
-                        .any(|a| a.to_lowercase().contains(phrase))
+            } else if literal && stable && candidate.symbols >= required_symbols {
+                in_prompt || in_conclusion || in_tail
             } else {
                 false
             };
             scored.push(Ranked {
                 doc_id: s.doc_id,
-                canonical_id: s.canonical_id,
                 end: s.end,
                 literal: exact_phrase,
+                update: if stable && preferred == Some(Role::Prompt) {
+                    context::latest_update(&s, &groups, &raw_low)
+                } else {
+                    None
+                },
+                speaker_match: stable
+                    && match preferred {
+                        Some(Role::Prompt) => in_prompt,
+                        Some(Role::Assistant) => in_tail,
+                        None => false,
+                    },
+                canonical_id: s.canonical_id,
                 symbols: candidate.symbols,
                 coverage: focus_score(candidate, &groups, &title_low, &concl_low),
                 tier: candidate.tier,
@@ -794,9 +852,32 @@ fn search(
             });
         }
     }
+    // A complete quote in the indexed samples already gives the default
+    // search a reliable lead. With a speaker preference verify that role.
+    let verified =
+        if literal && !no_fts && (preferred.is_some() || !scored.iter().any(|r| r.literal)) {
+            let positions = quote::verify(
+                &db,
+                &filters,
+                &tokenizer,
+                &raw_low,
+                preferred.unwrap_or(Role::Assistant),
+            )?;
+            for candidate in &mut scored {
+                if candidate.tier > 1 && positions.contains_key(&candidate.doc_id) {
+                    candidate.literal = true;
+                    candidate.speaker_match = preferred.is_some();
+                }
+            }
+            positions
+        } else {
+            HashMap::new()
+        };
     scored.sort_unstable_by(|a, b| {
         b.literal
             .cmp(&a.literal)
+            .then_with(|| b.speaker_match.cmp(&a.speaker_match))
+            .then_with(|| b.update.cmp(&a.update))
             .then_with(|| b.symbols.cmp(&a.symbols))
             .then_with(|| b.coverage.cmp(&a.coverage))
             .then_with(|| b.tier.cmp(&a.tier))
@@ -805,6 +886,46 @@ fn search(
             .then_with(|| a.canonical_id.cmp(&b.canonical_id))
     });
 
+    let terms = collect_search_terms(&raw_low, &primary_terms, &synonym_terms);
+    if keyword_search
+        && preferred.is_none()
+        && (raw_low.contains("还是") || raw_low.contains(" or "))
+        && required_symbols > 0
+        && !scored.iter().any(|r| r.literal)
+    {
+        // Choice questions often repeat a symbol throughout a thread. Prefer
+        // the answer discussing the alternatives together over scattered hits.
+        let pool = scored
+            .iter()
+            .take(6)
+            .take_while(|r| r.tier > 1 && r.symbols >= required_symbols)
+            .map(|r| r.canonical_id.as_str())
+            .collect::<Vec<_>>();
+        if let Some(i) = quote::choice_answer(&db, &pool, &groups, &primary_terms)? {
+            scored[..=i].rotate_right(1);
+        }
+    }
+    if let Some(role) = opts.role {
+        // A header, tag, discarded copy or opposite speaker cannot fill a role
+        // slot. Stop after the requested page and one lookahead for preview.
+        let count = offset
+            .saturating_add(limit)
+            .saturating_add(usize::from(preview));
+        let mut accepted = Vec::new();
+        for rank in scored {
+            if verified.contains_key(&rank.doc_id)
+                || db
+                    .load_winning_source_record(&rank.canonical_id)?
+                    .is_some_and(|rec| !role_matches(&rec, &terms, 1, Some(role)).is_empty())
+            {
+                accepted.push(rank);
+                if accepted.len() == count {
+                    break;
+                }
+            }
+        }
+        scored = accepted;
+    }
     let pool = match mode {
         SearchMode::Context => 8,
         SearchMode::Decisions(_) => 24,
@@ -874,7 +995,6 @@ fn search(
         }
         page.truncate(limit);
     }
-    let terms = collect_search_terms(&raw_low, &primary_terms, &synonym_terms);
     let mut results = Vec::with_capacity(page.len());
     for rank in page {
         let Some(s) = sessions.remove(&rank.doc_id) else {
@@ -899,31 +1019,67 @@ fn search(
         }
         let source = db.load_winning_source_record(&s.canonical_id)?;
         let found = source.as_ref().and_then(|rec| {
+            if let Some(role) = preferred {
+                if let Some(hit) = role_matches(rec, &terms, 1, Some(role)).into_iter().next() {
+                    return Some(hit);
+                }
+                if opts.role.is_some() {
+                    return None;
+                }
+            }
             // A fragment mentioning "file" or "version" need not be asking
             // for an artifact. Return the message we actually ranked.
             if rank.literal {
                 if let Some(hit) = snippet::literal_prompt(rec, &raw_low) {
                     return Some(hit);
                 }
+                if let Some(pos) = verified.get(&s.doc_id) {
+                    return pos.resolve(rec, &raw_low);
+                }
+                if !raw_low.contains(char::is_whitespace) {
+                    if let Some(hit) = text_matches(rec, &terms[..1], 1).into_iter().next() {
+                        return Some(hit);
+                    }
+                }
             }
             let hit = source_matches(rec, &terms, 1).into_iter().next()?;
             Some(snippet::corrected_value(rec, &hit, &raw_low, &primary_terms).unwrap_or(hit))
         });
+        if opts.role.is_some() && found.is_none() {
+            continue;
+        }
         let (field, snippet) = if let Some(m) = &found {
-            (m.role.to_string(), m.snippet(&raw_low, &primary_terms))
+            // A literal preview only needs the surrounding words. Keep full
+            // answer windows for questions and explicit detailed lists.
+            let snippet = if preview
+                && rank.literal
+                && preferred.is_none()
+                && !raw_low.contains(char::is_whitespace)
+                && m.length <= 100
+                && m.value().to_lowercase() == raw_low
+            {
+                m.excerpt(160)
+            } else {
+                m.snippet(&raw_low, &primary_terms)
+            };
+            (m.role.to_string(), snippet)
         } else {
             extract_best_snippet(&s, &terms)
         };
         // Include terms present only in the archived body. Build this list only
         // for the returned page, keeping the candidate set small for common words.
-        let text = std::iter::once(&snippet)
-            .chain(std::iter::once(&s.title))
-            .chain(&s.prompts)
-            .chain(&s.tags)
-            .chain(s.conclusions.iter().map(|c| &c.text))
-            .map(|part| part.to_lowercase())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = if opts.role.is_some() {
+            snippet.to_lowercase()
+        } else {
+            std::iter::once(&snippet)
+                .chain(std::iter::once(&s.title))
+                .chain(&s.prompts)
+                .chain(&s.tags)
+                .chain(s.conclusions.iter().map(|c| &c.text))
+                .map(|part| part.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let matched_terms = primary_terms
             .iter()
             .filter(|term| text.contains(term.as_str()))
@@ -947,7 +1103,15 @@ fn search(
             field,
             snippet,
         );
+        if let Some(role) = opts.role {
+            hit.conclusions
+                .retain(|c| c.origin.is_some_and(|o| o.role == role));
+        }
         if let Some(m) = found {
+            hit.also_in_other_role = (literal || preferred.is_some())
+                && source
+                    .as_ref()
+                    .is_some_and(|rec| quote::repeated(rec, &m, &raw_low));
             let location = m.location();
             hit.reference = Some(reference::seal(&hit.canonical_id, &location, m.text));
             hit.match_location = Some(location);
@@ -956,6 +1120,7 @@ fn search(
     }
 
     Ok(SearchPage {
+        empty_hint: empty_hint(results.is_empty())?,
         hits: results,
         primary: primary_terms,
         synonyms: synonym_terms,
@@ -1074,6 +1239,15 @@ fn text_matches<'a>(
     terms: &[String],
     limit: usize,
 ) -> Vec<SourceMatch<'a>> {
+    role_matches(rec, terms, limit, None)
+}
+
+fn role_matches<'a>(
+    rec: &'a SourceRecordRow,
+    terms: &[String],
+    limit: usize,
+    selected: Option<Role>,
+) -> Vec<SourceMatch<'a>> {
     let mut found = Vec::new();
     let mut phases = vec![Phase::Unknown; rec.asst.len()];
     for turn in &rec.timeline {
@@ -1084,6 +1258,9 @@ fn text_matches<'a>(
         }
     }
     for (role, messages) in [("prompt", &rec.prompts), ("assistant", &rec.asst)] {
+        if selected.is_some_and(|r| r.label() != role) {
+            continue;
+        }
         for (index, text) in messages.iter().enumerate() {
             let folded = text.to_lowercase();
             let mut count = 0usize;
@@ -1121,10 +1298,19 @@ fn text_matches<'a>(
                     (
                         exact,
                         !progress,
+                        if selected == Some(Role::Prompt) {
+                            snippet::prompt_priority(&folded, byte)
+                        } else {
+                            (false, false)
+                        },
                         count + usize::from(final_answer),
                         length,
                         final_answer,
-                        if final_answer { index } else { 0 },
+                        if final_answer || selected.is_some() {
+                            index
+                        } else {
+                            0
+                        },
                     ),
                     SourceMatch {
                         role,
@@ -1254,6 +1440,7 @@ fn session_to_hit(
         wiki_pages: s.wiki_pages,
         conclusions: s.conclusions.into_iter().take(4).collect(),
         match_field,
+        also_in_other_role: false,
         snippet: Redactor::redact_inplace(&snippet),
         match_location: None,
         reference: None,
@@ -1317,6 +1504,7 @@ pub fn show_session_configured(
     let bindings = Bindings::load(&db)?;
     let manual = bindings.get(&s.canonical_id);
     if let Some(cwd) = manual {
+        let cwd = if cwd.is_empty() { "通用对话" } else { cwd };
         out.push_str(&format!("- **Workspace**: `{cwd}`（手动指定）\n"));
         let original = if s.cwd.is_empty() {
             "未记录"
@@ -1360,7 +1548,13 @@ pub fn show_session_configured(
             if let Some(rec) = db.load_winning_source_record(&s.canonical_id)? {
                 let body = context::timeline(cfg, &rec, &s, query, max_tokens);
                 let project = manual
-                    .map(|cwd| format!(" · 手动归属 `{cwd}`"))
+                    .map(|cwd| {
+                        if cwd.is_empty() {
+                            " · 通用对话（手动指定）".into()
+                        } else {
+                            format!(" · 手动归属 `{cwd}`")
+                        }
+                    })
                     .unwrap_or_default();
                 out = format!("{}{project}\n{body}", s.canonical_id);
             } else {
@@ -1605,7 +1799,9 @@ pub fn format_search_report(
             h.tokens,
             h.canonical_id
         ));
-        if !h.cwd.is_empty() {
+        if h.cwd.is_empty() && h.original_cwd.is_some() {
+            out.push_str("   通用对话（手动指定）\n");
+        } else if !h.cwd.is_empty() {
             let note = if h.original_cwd.is_some() {
                 "（手动指定）"
             } else {
@@ -1621,6 +1817,9 @@ pub fn format_search_report(
         }
         if let Some(loc) = h.reference.as_ref().or(h.match_location.as_ref()) {
             out.push_str(&format!("   location: {loc}\n"));
+        }
+        if h.also_in_other_role {
+            out.push_str("   用户和助手均提到该原文。\n");
         }
         if !h.snippet.is_empty() {
             out.push_str(&format!("   [{}] > {}\n", h.match_field, h.snippet));

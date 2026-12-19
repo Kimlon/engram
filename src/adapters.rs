@@ -16,7 +16,9 @@ use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
+mod antigravity;
 mod dsh;
+pub(crate) use antigravity::directories as antigravity_directories;
 pub(crate) use dsh::generation as dsh_generation;
 
 const MAX_DSH_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,7 +33,7 @@ const MAX_MSG_CHARS: usize = 262_144;
 pub fn parser_version(agent: &str) -> u32 {
     match agent {
         "codex" => 4,
-        "antigravity" => 3,
+        "antigravity" => 4,
         _ => 2,
     }
 }
@@ -615,13 +617,18 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut non_empty_lines = 0usize;
     let mut valid_json_lines = 0usize;
     let mut bad_json_lines = 0usize;
+    let mut workspace = antigravity::Workspace::default();
 
     for_each_lossy_line(path, |line| {
         if line.trim().is_empty() {
             return;
         }
         non_empty_lines += 1;
-        if !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
+        if !line.contains("\"USER_INPUT\"")
+            && !line.contains("\"PLANNER_RESPONSE\"")
+            && !line.contains("\"workspace\"")
+            && !line.contains("\"cwd\"")
+        {
             return;
         }
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
@@ -632,6 +639,12 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         let Some(rtype) = rec.get("type").and_then(|v| v.as_str()) else {
             return;
         };
+        if rec.get("cwd").is_some() || rec.get("workspace").is_some() {
+            workspace.observe(line);
+        }
+        if !matches!(rtype, "USER_INPUT" | "PLANNER_RESPONSE") {
+            return;
+        }
         let ts = parse_ts(rec.get("created_at"));
         update_range(&mut start, &mut end, ts);
 
@@ -682,7 +695,11 @@ fn parse_antigravity_outcome(path: &Path) -> Result<ParseOutcome> {
         "antigravity",
         sid,
         String::new(),
-        String::new(),
+        if bad_json_lines == 0 {
+            workspace.resolve()
+        } else {
+            String::new()
+        },
         prompts,
         asst,
         start,

@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 2.0.1
+version: 2.1.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
@@ -30,7 +30,7 @@ when_to_use: 回顾旧项目、查历史记录或调整会话归属时。
 
 - 用 `engram_recall` 的 `intent="memory"` 查有效约定。`engram_context` 传 `brief=true` 汇总跨会话证据。`engram_decisions` 追溯决定。
 - `engram_inbox` 查待办，`summary=true` 看摘要，`item` 传完整 ID 看详情。`query` 默认匹配连续短语。用户要求匹配全部词时用 `all_terms=true`。只有用户明确要求匹配任一词时才用 `any_term=true` 或 `--any-term`，与全部词匹配互斥。
-- `engram_search` 查关键词，默认返回 1 条。项目内搜索保留 `cwd`。仅在证据不足时续查，沿用原查询和筛选条件，复制返回的 `offset` 并设 `limit=4`。明确需要多条时可直接指定 `limit`。
+- `engram_search` 默认预览 1 条。查原话时，搜索和统一入口可用 `role=prompt` 限定用户，`role=assistant` 限定助手。双方重复时核对发言人。证据不足才按提示用 `offset` 和 `limit=4` 续查。
 - 用 `engram_show` 核对原文，同时传同一条证据的 `session_id` 和完整 `at`。引用失效时重新检索。
 - 获准跨项目检索后，可用 `engram_related` 查关联，用 `engram_read_topic` 按 `read_hint` 读主题。
 

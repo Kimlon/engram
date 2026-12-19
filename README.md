@@ -9,7 +9,7 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**[2.0.1](https://github.com/Kimlon/engram/releases/tag/v2.0.1)** 的关键词检索默认只展示一条证据，按需再查其他候选。跨项目搜索会优先考虑连续原话，并改善中英文混排片段的定位。从 2.0.0 升级无需重建索引。
+**[2.1.0](https://github.com/Kimlon/engram/releases/tag/v2.1.0)** 可以只查自己的提问或助手的答复，定位长回复中间的原话，核对项目迁移前的旧目录。从 2.0.x 升级后运行一次 `engram build` 即可增量刷新。[查看升级步骤](#从旧版升级)
 
 ```bash
 # 建库后，在项目根目录运行
@@ -46,6 +46,7 @@ engram search "SQLITE_BUSY" --cwd .
 | 换了客户端，继续当前项目 | `engram recall` | `engram_recall`，传项目根目录 `cwd` |
 | 追查某个方案为什么被替换 | `engram decisions "缓存策略"` | `engram_decisions` |
 | 检查哪些工作仍待验证 | `engram inbox --summary` | `engram_inbox`，传 `summary=true` |
+| 只查当前项目里助手的答复 | `engram search "SQLITE_BUSY" --cwd . --role assistant` | `engram_search`，传项目目录、查询词和 `role="assistant"` |
 | 只记得报错，不确定在哪个项目 | `engram search "SQLITE_BUSY"` | 确认需要跨项目后，调用 `engram_search` 并省略 `cwd` |
 | 确认一句话是谁说的 | `engram show <会话ID> --at '<引用>'` | `engram_show`，传同一条结果的 `session_id` 和 `at` |
 
@@ -122,7 +123,7 @@ engram search "SQLITE_BUSY" --cwd .
 以下示例适用于 macOS Apple Silicon。在下载目录中核对对应文件的 SHA-256，显示 `OK` 后再解压。其他平台请使用表中对应的文件名。Linux 可用 `sha256sum`，Windows 可用 PowerShell 的 `Get-FileHash` 核对压缩包，再将解压目录加入 `PATH`。
 
 ```bash
-archive=engram-v2.0.1-aarch64-apple-darwin.tar.gz
+archive=engram-v2.1.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -138,13 +139,16 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。以下命令检出与发布包相同的版本。
+需要 Rust 1.89 或更新版本。以下命令检出与发布包相同的源码，预期输出 `engram 2.1.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
-git clone --branch v2.0.1 https://github.com/Kimlon/engram.git
+git clone --branch v2.1.0 https://github.com/Kimlon/engram.git
 cd engram
 cargo build --release --locked
+./target/release/engram --version
+```
 
+```bash
 mkdir -p ~/.local/bin
 install -m 755 target/release/engram ~/.local/bin/engram
 ```
@@ -155,19 +159,21 @@ install -m 755 target/release/engram ~/.local/bin/engram
 
 ## 从旧版升级
 
-### 从 2.0.0 升级
+### 从 2.0.x 升级到 2.1.0
 
-2.0.1 沿用 SQLite 结构版本 5，无需迁移或全量重建。保留旧程序、配置和 Skill。用解压后的新程序执行 `./engram --version`，确认输出 `engram 2.0.1`。按[安装说明](#安装)替换程序，同步更新客户端的 `SKILL.md` 和 `references/`，再重启 MCP 服务。
+2.1.0 沿用 SQLite 结构版本 5，无需全量重建。保留旧程序、配置和 Skill，先用 `engram backup "$HOME/engram-backup-pre-2.1.0"` 备份到新目录。在解压目录中用新程序执行 `./engram upgrade-check`，确认 `ready` 为真且会话差异符合预期。按[安装说明](#安装)替换程序，同步更新客户端的 `SKILL.md` 和 `references/`。运行一次 `engram build`，让新规则重新解析已收录的 Antigravity 来源，然后重启 MCP 服务。
 
-**如果脚本依赖原来的返回条数**，在 MCP 的 `engram_search` 中显式传 `limit=6`，在 CLI 文本检索中加 `--limit 6`。解析结构化结果的脚本可继续使用 `engram search "关键词" --json`，默认仍返回最多 6 条。仅当索引有变化时才需要运行 `engram build` 做增量刷新。
+**回退前请检查手工归属。** 只要通用对话标记或它的撤销记录仍在，`_system/workspaces.json` 就使用格式 2，旧版会拒绝读取。需要回退时，建议用 `engram restore "$HOME/engram-backup-pre-2.1.0" --to "$HOME/engram-restored"` 将升级前的备份恢复到新目录，再让旧版通过 `--kb "$HOME/engram-restored"` 读取。
+
+从 2.0.0 升级且脚本依赖原返回条数时，在 MCP 的 `engram_search` 中显式传 `limit=6`，在 CLI 文本检索中加 `--limit 6`。`engram search "关键词" --json` 默认仍返回最多 6 条。
 
 ### 从 1.3.0 升级
 
-从结构版本 4 升至 5 时会从原始会话重建索引。请先接回存放会话的磁盘，保留旧程序、旧 Skill、配置及原始记录。在解压目录中用**新程序**备份和预演。自定义路径请给每条命令传入相同的 `--config` 和 `--kb`。备份目录须尚不存在，父目录须已存在。
+从结构版本 4 升至 5 时会从原始会话重建索引。请先接回存放会话的磁盘，保留旧程序、旧 Skill、配置及原始记录。在编译产物目录 `target/release` 或发布包解压目录中用**新程序**备份和预演。自定义路径请给每条命令传入相同的 `--config` 和 `--kb`。备份目录须尚不存在，父目录须已存在。
 
 ```bash
 ./engram probe --json
-./engram backup "$HOME/engram-backup-pre-2.0.1"
+./engram backup "$HOME/engram-backup-pre-migration"
 ./engram upgrade-check
 ```
 
@@ -181,7 +187,7 @@ install -m 755 target/release/engram ~/.local/bin/engram
 
 构建成功后再替换程序、更新 Skill 并重启 MCP 服务。若触发删除保护，先核对来源路径和挂载状态。只有确认要清理旧会话时才使用 `--allow-prune`。
 
-回退时用新程序执行 `./engram restore "$HOME/engram-backup-pre-2.0.1" --to "$HOME/engram-restored"`，恢复到新目录。还原会校验清单、哈希和 SQLite。然后配套使用旧程序及旧 Skill，指定 `--kb "$HOME/engram-restored"`。1.3.0 不支持新版的记忆和隐私规则。详见[版本记录](./references/changes.md)。
+回退时用新程序执行 `./engram restore "$HOME/engram-backup-pre-migration" --to "$HOME/engram-restored"`，恢复到新目录。还原会校验清单、哈希和 SQLite。然后配套使用旧程序及旧 Skill，指定 `--kb "$HOME/engram-restored"`。1.3.0 不支持新版的记忆和隐私规则。详见[版本记录](./references/changes.md)。
 
 ---
 
@@ -367,26 +373,31 @@ engram recall "升级后保留原有文件" --intent search --cwd /work/reader
 - “接着做 `/work/reader`。先列出我上次改过的要求和还没验证的事项，附上出处。”
 - “我记得说过‘升级后保留原有文件’。在这个项目里找到原话，连同当时的答复一起给我看。”
 
-客户端调用 `engram_recall` 时，`cwd` 必填，使用项目绝对路径或别名。省略 `query` 即可接续项目。要查第二个问题中的原话，可传 `{"cwd":"/work/reader","intent":"search","query":"升级后保留原有文件"}`。
+客户端调用 `engram_recall` 时，`cwd` 必填，使用项目绝对路径或别名。省略 `query` 即可接续项目。要查第二个问题中用户的原话，2.1.0 可传 `{"cwd":"/work/reader","query":"升级后保留原有文件","role":"prompt"}`。
 
 ### 查找原话与翻页
 
 记得原话中的几个字时，可以直接用 `search`。**省略 `--cwd` 会跨项目检索**，即使你正在项目根目录下运行命令。只查当前项目时加 `--cwd .`。
 
 ```bash
-# 先看一条预览
-engram search "升级后保留原有文件" --cwd /work/reader
+# 2.1.0 可以限定发言人。先看一条用户原话
+engram search "升级后保留原有文件" --cwd /work/reader --role prompt
 
-# 首条证据不足且提示还有结果时，跳过第 1 条，最多再读 4 条
-engram search "升级后保留原有文件" --cwd /work/reader --offset 1 --limit 4
+# 有更多结果时，保留发言人和项目，跳过第 1 条，最多再读 4 条
+engram search "升级后保留原有文件" --cwd /work/reader --role prompt --offset 1 --limit 4
+
+# 只查提到这段话的助手答复
+engram recall "升级后保留原有文件" --cwd /work/reader --role assistant
 
 # 忘了项目名，只记得来源和时间时，跨项目找
 engram search "升级后保留原有文件" --agent codex --since 90d
 ```
 
-从 `recall` 的关键词预览续查时，切换到 `search` 并保留项目和关键词。MCP 同理，改用 `engram_search`，传入 `{"cwd":"/work/reader","query":"升级后保留原有文件","offset":1,"limit":4}`。
+**明确指定发言人**时，`prompt` 只查用户消息，`assistant` 只查助手消息。两者都需要非空关键词。`recall` 的 `auto` 此时会选择 `search`，也可显式指定 `--intent search`。从预览续查时切换到 `search`，MCP 对应 `engram_search`，例如 `{"cwd":"/work/reader","query":"升级后保留原有文件","role":"prompt","offset":1,"limit":4}`。
 
-| 查询方式 | 2.0.1 默认返回 | 如何指定条数 |
+**省略发言人**时，像“你上次怎么解决 SQLITE_BUSY”这样的问法会优先找助手答复，也可能返回其他相关消息。查长回复里的连续原话时，程序会按需利用分块位置回到原消息核对。若提示用户和助手都提到同一段文字，用 `show --at` 核对发言人，再从同一会话的时间线查看前后文。
+
+| 查询方式 | 默认返回 | 如何指定条数 |
 | --- | --- | --- |
 | `engram recall` 和 `engram_recall` 选中 `search` 时 | 1 条预览。CLI 加 `--json` 仍返回 `intent` 和 `text` | 翻页用 `search` 或 `engram_search` |
 | `engram search "关键词"` | 1 条文本预览 | 指定 `--limit` 可看详细列表，范围为 1–100 |
@@ -395,6 +406,8 @@ engram search "升级后保留原有文件" --agent codex --since 90d
 | `engram search` 不带关键词 | 最近的会话，最多 6 条 | `--limit` 为 1–100 |
 
 `offset` 从 0 开始，表示跳过多少条结果。翻页时保留原查询和所有筛选条件。刷新索引或调整会话归属后，排序可能变化，请从第一页重查。
+
+首页未命中时，先看有无未索引变化，再按提示核对项目归属、日期、客户端、标签或发言人。`search --json` 中的 `empty_hint` 提供可用线索。库中有未归属会话，并不代表其中一定有目标消息。
 
 #### 精确回查原消息
 
@@ -522,7 +535,11 @@ engram context --cwd /work/reader
 
 绑定后，`search --json` 的 `cwd` 是当前查询使用的目录，`original_cwd` 保留来源记录的目录。目录填错时，用正确的路径再次执行 `bind`。
 
-运行 `engram workspace unbind 'codex:example'` 可恢复来源记录的目录。`engram workspace undo 'codex:example'` 可撤销这条会话最近一次绑定、改绑或解绑。每条会话只能撤销一步。
+如果项目搬过目录，用 `engram workspace related --cwd /work/reader` 查看哪些目录共享别名、存在手工改绑或收录了同一会话的副本。它只提供直接关联的线索，不会自行合并同名项目或扩大检索范围。
+
+对不属于任何项目的会话，执行 `engram workspace general 'codex:example'` 标为通用对话。它仍可跨项目检索，不再出现在项目结果、`list --missing` 和 `review` 中。使用前请留意[旧版兼容性](#从旧版升级)。
+
+运行 `engram workspace unbind 'codex:example'` 可清除手工标记，恢复来源记录的目录。`engram workspace undo 'codex:example'` 可撤销这条会话最近一次变更。每条会话只能撤销一步。
 
 `engram workspace list` 默认列出手工绑定。绑定单独保存在本机的 `<kb_root>/_system/workspaces.json`，不会修改原始对话或索引中的来源目录。`engram build --force` 也会保留绑定。路径、别名和离线会话的处理见[命令速查](./references/commands.md#手工指定会话所属项目)。
 
@@ -531,12 +548,14 @@ engram context --cwd /work/reader
 ```bash
 engram workspace review --cwd /work/reader
 engram workspace review --export review.json
-# 确认每条会话的 cwd，把同意的条目的 approved 改成 true
+# 逐条核对归属，确认无误后再把该条的 approved 改为 true
 engram workspace apply review.json
 engram workspace apply review.json --confirm
 ```
 
-只有最后一条命令会写入绑定。候选目录来自 Codex 的命令执行记录，可能与项目根目录不同。清单含本地路径和已脱敏的会话摘要，请妥善保管。详见[批量核对](./references/commands.md#批量核对)。
+只有最后一条命令会写入绑定。要在清单中标记通用对话，将该条的 `cwd` 设为 `null`，将 `general` 和 `approved` 都设为 `true`。清单含本地路径和已脱敏的会话摘要，请妥善保管。详见[批量核对](./references/commands.md#批量核对)。
+
+Antigravity 会话声明了唯一、明确的项目目录时，建库会读取该目录。Codex 命令和 Antigravity 工具的工作目录仅供人工核对。
 
 `review --cwd` 支持目录、路径片段和别名。它只筛选显示的证据，多个目录造成的冲突仍需人工判断。若希望只导出当前项目的相关条目，请在同一次 `review` 调用中同时指定 `--cwd` 和 `--export`。
 
@@ -548,11 +567,11 @@ engram workspace apply review.json --confirm
 |---|---|
 | `engram_status` | 查看 `gate.status`、`has_unindexed_changes`、归档质量 `health` 与客户端来源 |
 | `engram_refresh` | 增量刷新索引与多标签 Wiki。每批 JSON-RPC 请求最多刷新一次，含自动刷新 |
-| `engram_recall` | 省略 `query` 接续项目，传入问题自动选择查询，也可用 `intent` 指定 |
+| `engram_recall` | 省略 `query` 接续项目，传入问题自动选择查询，也可用 `intent` 指定。带 `role` 时按发言人检索 |
 | `engram_context` | 用 `brief=true` 汇总多条会话，可按 `query`、`since`、`agent` 筛选 |
 | `engram_inbox` | 只读查看待办、个人标记和检查点以来的变化（`view="changes"`）。`summary` 看摘要，`compact` 看精简清单，`item` 展开单项，三者互斥 |
 | `engram_decisions` | 用 `query` 指定主题，按需选 `overview` 看分类概览、`kind` 或 `kinds` 筛选类型、`status` 看历史状态 |
-| `engram_search` | 按 `query` 检索，省略 `cwd` 时跨项目。默认预览 1 条，用 `offset` 和 `limit` 续查 |
+| `engram_search` | 按 `query` 检索，可用 `role` 限定发言人，省略 `cwd` 时跨项目。默认预览 1 条，用 `offset` 和 `limit` 续查 |
 | `engram_show` | 传 `session_id` 和 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
 | `engram_read_topic` | 传 `topic` 读取主题页，按 `read_hint` 提示用 `filter_query` 筛选 |
 | `engram_related` | 传 `entity` 查看常与它一起出现的实体和主题 |
@@ -606,13 +625,13 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
 
 ### 工具与 Skill 的固定开销
 
-2.0.1 保留 2.0.0 的全部 10 个 MCP 工具，精简了参数说明和 Skill 的常驻指引。按 `o200k_base` 对同一版本的 `SKILL.md` 全文和 `tools/list` 返回的 `tools` 数组分别计数，数组使用 UTF-8 紧凑 JSON。
+三个版本都提供 10 个 MCP 工具。2.1.0 在原有检索入口增加了发言人筛选。按 `o200k_base` 对同一版本的 `SKILL.md` 全文和 `tools/list` 返回的 `tools` 数组分别计数，数组使用 UTF-8 紧凑 JSON。
 
-| 完整加载一次 | 2.0.0 | 2.0.1 | 减少 |
+| 完整加载一次 | 2.0.0 | 2.0.1 | 2.1.0 |
 | --- | ---: | ---: | ---: |
-| Skill 全文 | 1,964 | 1,090 | 44.5% |
-| MCP 工具定义 | 2,825 | 1,949 | 31.0% |
-| 合计 | 4,789 | 3,039 | **1,750 Token（36.5%）** |
+| Skill 全文 | 1,964 | 1,090 | 1,094 |
+| MCP 工具定义 | 2,825 | 1,949 | 1,973 |
+| 合计 | 4,789 | 3,039 | 3,067 |
 
 客户端可能延迟加载工具、只读部分 Skill 或复用缓存。表中数字只适用于完整加载一次的情况。每次检索的返回量取决于命中内容和展开次数。需要多条结果时，直接指定条数可以少一次往返。
 
@@ -667,9 +686,9 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 
 | 现有局限 | 现在怎么做 | 值得改进的地方 |
 | --- | --- | --- |
-| 长回复中间的证据可能没出现在首条预览里 | 有引用时用 `show --at` 打开原消息。线索不足时查下一页，或用 `show --mode timeline --query` 核对相邻对话 | 提高长回复中段的定位能力，分别评测用户提问和助手答复的命中率 |
-| 用户提问和助手回复可能重复同一句话 | 引用前核对角色、日期和后续修正。助手报告完成的事项仍需查验 | 让搜索结果更清楚地区分原始陈述与后续转述 |
-| 同名项目、目录迁移或缺少工作目录会影响筛选 | 用 `engram report --json` 查看 `health` 中的 `missing_cwd` 和 `unassigned`，再按需[调整会话归属](#手工指定会话所属项目) | 让空结果提示更容易区分缺少项目归属、过滤过严和索引未更新 |
+| 常见短语可能命中太多会话，只有部分候选会回查长回复 | 补充上下文关键词，或指定 `--role assistant` 和项目目录 | 分别评测原话、改述和长回复中段的命中率 |
+| 双方都说过同一句话，单条引用无法证明谁先提出 | 用 `show --at` 核对原消息、先后顺序及后续修正 | 在来源保留时序时，帮助区分最初陈述和后续转述 |
+| 目录迁移缺少直接证据时，旧会话可能仍在原目录 | 用 `workspace related` 查看线索，再按需[调整会话归属](#手工指定会话所属项目) | 为更多客户端提取可核实的项目目录 |
 
 ---
 
