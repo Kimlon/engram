@@ -7,7 +7,7 @@ use crate::db::{clip_str, Database, SourceRecordRow, StoredSession};
 use crate::extract::{budget_prefix, est_tokens};
 use crate::model::{GateState, Phase, Role, SearchHit, TopicPageMeta};
 use crate::redact::Redactor;
-use crate::tokenizer::{question_filler, QueryConcept, Tokenizer};
+use crate::tokenizer::{is_cjk, question_filler, QueryConcept, Tokenizer};
 use anyhow::{bail, Result};
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::types::Value as SqlValue;
@@ -21,9 +21,9 @@ pub use memories::{suggest, Suggestion};
 mod snippet;
 mod substring;
 mod unified;
-pub use unified::{Answer, Intent, Request};
+pub use unified::{search_preview, Answer, Intent, Request};
 mod workspace;
-use substring::run_substring_fallback_candidates;
+use substring::{run_substring_fallback_candidates, Scan};
 pub use workspace::workspace_matches;
 use workspace::Workspace;
 
@@ -453,7 +453,8 @@ pub fn run_search(
     kb_root: &Path,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchHit>, Vec<String>, Vec<String>)> {
-    search(cfg, kb_root, opts, SearchMode::Search)
+    let page = search(cfg, kb_root, opts, SearchMode::Search)?;
+    Ok((page.hits, page.primary, page.synonyms))
 }
 
 // The inbox needs only identity and effective workspace before opening
@@ -505,8 +506,16 @@ fn session_rows(
 
 enum SearchMode {
     Search,
+    Preview,
     Context,
     Decisions(DecisionRange),
+}
+
+struct SearchPage {
+    hits: Vec<SearchHit>,
+    primary: Vec<String>,
+    synonyms: Vec<String>,
+    has_more: bool,
 }
 
 fn search(
@@ -514,7 +523,7 @@ fn search(
     kb_root: &Path,
     opts: &SearchOptions,
     mode: SearchMode,
-) -> Result<(Vec<SearchHit>, Vec<String>, Vec<String>)> {
+) -> Result<SearchPage> {
     let range = match mode {
         SearchMode::Decisions(range) => range,
         _ => DecisionRange::parse(opts.since.as_deref(), None)?,
@@ -522,7 +531,9 @@ fn search(
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
     db.ensure_consistent_for_read(kb_root)?;
-    let limit = opts.limit.clamp(1, 100);
+    let preview = matches!(mode, SearchMode::Preview);
+    let keyword_search = matches!(mode, SearchMode::Search | SearchMode::Preview);
+    let limit = if preview { 1 } else { opts.limit.clamp(1, 100) };
     let offset = opts.offset;
     let offset_sql = i64::try_from(offset).map_err(|_| anyhow::anyhow!("offset is too large"))?;
     let bindings = Bindings::load(&db)?;
@@ -565,7 +576,12 @@ fn search(
                 )
             })
             .collect();
-        return Ok((hits, Vec::new(), Vec::new()));
+        return Ok(SearchPage {
+            hits,
+            primary: vec![],
+            synonyms: vec![],
+            has_more: false,
+        });
     }
 
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
@@ -647,21 +663,40 @@ fn search(
         }
     }
 
-    // A substring fallback can only appear after every FTS hit. Avoid scanning
-    // text if this page can be filled by the primary and synonym tiers.
+    // Only ordinary search is looking for quoted text. Context and decision
+    // ranking must still prefer answers and corrections over repeated questions.
+    // A mixed-language quote may cut both identifiers in half, leaving
+    // no whole FTS token. Check the short prompt samples even on full pages
+    // in that case. Never open every source record for this check.
+    let cjk = raw_low.chars().filter(|&c| is_cjk(c)).count();
+    let mixed = keyword_search
+        && cjk >= 2
+        && raw_low.bytes().any(|c| c.is_ascii_alphanumeric())
+        && raw_low
+            .chars()
+            .all(|c| is_cjk(c) || c.is_ascii_alphanumeric());
+    let literal = keyword_search
+        && !raw_low.contains(['?', '？'])
+        && (mixed || cjk >= 4 || raw_low.split_whitespace().nth(1).is_some());
+    let required_symbols = groups.iter().filter(|g| g.exact_symbol).count();
     let question_low = question.as_ref().map(|q| q.raw.to_lowercase());
     let phrase = question_low.as_deref().unwrap_or(&raw_low);
     let scoring_terms = question
         .as_ref()
         .map_or(&primary_terms, |q| &q.primary_terms);
-    if cand_map.len() < offset.saturating_add(limit) {
-        let mut fallback = run_substring_fallback_candidates(
-            &db,
-            &raw_low,
-            &primary_terms,
-            &filters,
-            cand_map.is_empty(),
-        )?;
+    let no_fts = cand_map.is_empty();
+    // Look ahead in the ranking without decoding another transcript.
+    let need_fallback = cand_map.len() < offset.saturating_add(limit + usize::from(preview));
+    if need_fallback || mixed {
+        let scan = if no_fts {
+            Scan::WithSource
+        } else if need_fallback {
+            Scan::Summary
+        } else {
+            Scan::Prompts
+        };
+        let mut fallback =
+            run_substring_fallback_candidates(&db, &raw_low, &primary_terms, &filters, scan)?;
         fallback.retain(|id| !excluded.contains(id) && !cand_map.contains_key(id));
         let outside =
             decisions::outside_window(&db, fallback.iter().copied(), range, &groups, &raw_low)?;
@@ -682,6 +717,7 @@ fn search(
         doc_id: i64,
         canonical_id: String,
         end: f64,
+        literal: bool,
         symbols: usize,
         coverage: usize,
         tier: u8,
@@ -703,10 +739,12 @@ fn search(
                 .collect::<Vec<_>>()
                 .join("\n");
             let tags_low = s.tags.join(" ").to_lowercase();
+            let in_prompt = prompts_low.contains(phrase);
+            let in_conclusion = concl_low.contains(phrase);
             let mut bonus = 1.0;
             if title_low.contains(phrase) {
                 bonus += 0.60;
-            } else if prompts_low.contains(phrase) || concl_low.contains(phrase) {
+            } else if in_prompt || in_conclusion {
                 bonus += 0.25;
             }
             if !scoring_terms.is_empty()
@@ -725,10 +763,27 @@ fn search(
             let age_days = ((ref_ts - s.end).max(0.0)) / 86400.0;
             let recency_boost = 1.0 + 0.35 * (-age_days / 90.0).exp();
 
+            // Never move a page-dependent substring fallback ahead of a
+            // previously shown hit. Mixed prompt matches are always probed.
+            let exact_phrase = if mixed && in_prompt {
+                true
+            } else if literal
+                && (candidate.tier > 1 || no_fts)
+                && candidate.symbols >= required_symbols
+            {
+                in_prompt
+                    || in_conclusion
+                    || s.asst_tail
+                        .iter()
+                        .any(|a| a.to_lowercase().contains(phrase))
+            } else {
+                false
+            };
             scored.push(Ranked {
                 doc_id: s.doc_id,
                 canonical_id: s.canonical_id,
                 end: s.end,
+                literal: exact_phrase,
                 symbols: candidate.symbols,
                 coverage: focus_score(candidate, &groups, &title_low, &concl_low),
                 tier: candidate.tier,
@@ -740,8 +795,9 @@ fn search(
         }
     }
     scored.sort_unstable_by(|a, b| {
-        b.symbols
-            .cmp(&a.symbols)
+        b.literal
+            .cmp(&a.literal)
+            .then_with(|| b.symbols.cmp(&a.symbols))
             .then_with(|| b.coverage.cmp(&a.coverage))
             .then_with(|| b.tier.cmp(&a.tier))
             .then_with(|| b.score.total_cmp(&a.score))
@@ -752,8 +808,9 @@ fn search(
     let pool = match mode {
         SearchMode::Context => 8,
         SearchMode::Decisions(_) => 24,
-        SearchMode::Search => limit,
+        SearchMode::Search | SearchMode::Preview => limit,
     };
+    let has_more = scored.len() > offset.saturating_add(pool);
     let mut page = scored
         .into_iter()
         .skip(offset)
@@ -825,7 +882,7 @@ fn search(
         };
         // Project reports read the winning source once, in their own evidence
         // pass. Do not scan a long transcript here for an unused snippet.
-        if !matches!(mode, SearchMode::Search) {
+        if !keyword_search {
             results.push(session_to_hit(
                 &bindings,
                 s,
@@ -842,6 +899,13 @@ fn search(
         }
         let source = db.load_winning_source_record(&s.canonical_id)?;
         let found = source.as_ref().and_then(|rec| {
+            // A fragment mentioning "file" or "version" need not be asking
+            // for an artifact. Return the message we actually ranked.
+            if rank.literal {
+                if let Some(hit) = snippet::literal_prompt(rec, &raw_low) {
+                    return Some(hit);
+                }
+            }
             let hit = source_matches(rec, &terms, 1).into_iter().next()?;
             Some(snippet::corrected_value(rec, &hit, &raw_low, &primary_terms).unwrap_or(hit))
         });
@@ -891,7 +955,12 @@ fn search(
         results.push(hit);
     }
 
-    Ok((results, primary_terms, synonym_terms))
+    Ok(SearchPage {
+        hits: results,
+        primary: primary_terms,
+        synonyms: synonym_terms,
+        has_more,
+    })
 }
 
 fn collect_search_terms(raw_low: &str, primary: &[String], synonyms: &[String]) -> Vec<String> {

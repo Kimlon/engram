@@ -4,12 +4,18 @@ use crate::tokenizer::question_filler;
 use aho_corasick::AhoCorasick;
 use anyhow::Result;
 
+pub(super) enum Scan {
+    Prompts,
+    Summary,
+    WithSource,
+}
+
 pub(super) fn run_substring_fallback_candidates(
     db: &Database,
     raw_low: &str,
     primary: &[String],
     filters: &SearchFilters,
-    scan_source_records: bool,
+    scan: Scan,
 ) -> Result<Vec<i64>> {
     let terms: Vec<_> = raw_low
         .split(|c: char| c.is_whitespace() || ",，、;；".contains(c))
@@ -27,20 +33,19 @@ pub(super) fn run_substring_fallback_candidates(
 
     // Keep metadata-only sessions. When there are no FTS hits, also inspect the
     // same winning transcript as full mode, never a discarded copy.
-    let (fields, join) = if scan_source_records {
-        (
-            ", sr.prompts_json, sr.asst_json",
-            " LEFT JOIN source_records sr ON sr.source_path = s.source_path
+    let mut sql = String::from("SELECT s.doc_id, s.prompts_json");
+    if !matches!(scan, Scan::Prompts) {
+        sql.push_str(", s.title, s.conclusions_json, s.artifacts_json, s.asst_tail_json");
+    }
+    if matches!(scan, Scan::WithSource) {
+        sql.push_str(
+            ", sr.prompts_json, sr.asst_json FROM sessions s
+             LEFT JOIN source_records sr ON sr.source_path = s.source_path
              AND sr.canonical_id = s.canonical_id",
-        )
+        );
     } else {
-        ("", "")
-    };
-    let mut sql = format!(
-        "SELECT s.doc_id, s.title, s.prompts_json, s.conclusions_json,
-                s.artifacts_json, s.asst_tail_json{fields}
-         FROM sessions s{join}"
-    );
+        sql.push_str(" FROM sessions s");
+    }
     let mut values = Vec::new();
     let clauses = build_filter_clauses(filters, &mut values);
     if !clauses.is_empty() {

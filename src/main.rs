@@ -216,9 +216,9 @@ enum Commands {
         /// Filter by exact topic or entity tag
         #[arg(long)]
         tag: Option<String>,
-        /// Maximum results (default 6, max 100)
-        #[arg(long, default_value_t = 6)]
-        limit: usize,
+        /// Maximum results (default 1 for keyword previews, 6 for JSON or recent sessions, max 100)
+        #[arg(long)]
+        limit: Option<usize>,
         /// Pagination offset
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -928,6 +928,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            let preview = !json && !query.trim().is_empty() && limit.is_none();
+            let limit = limit.unwrap_or(if preview { 1 } else { 6 });
             if limit == 0 {
                 bail!("--limit must be >= 1");
             }
@@ -940,22 +942,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             let clamped_limit = limit.clamp(1, 100);
             let clamped_tokens = max_tokens.min(16_000);
+            let opts = SearchOptions {
+                query,
+                since,
+                agent,
+                cwd,
+                tag,
+                limit: clamped_limit,
+                offset,
+                use_synonyms: !no_synonyms,
+                force_gate,
+            };
+            if preview {
+                write_stdout(&recall::search_preview(
+                    &cfg,
+                    &kb_root,
+                    &opts,
+                    clamped_tokens,
+                )?)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let t0 = Instant::now();
-            let (hits, primary, synonyms) = recall::run_search(
-                &cfg,
-                &kb_root,
-                &SearchOptions {
-                    query,
-                    since,
-                    agent,
-                    cwd,
-                    tag,
-                    limit: clamped_limit,
-                    offset,
-                    use_synonyms: !no_synonyms,
-                    force_gate,
-                },
-            )?;
+            let (hits, primary, synonyms) = recall::run_search(&cfg, &kb_root, &opts)?;
             let snapshot = recall::IndexSnapshot::read(&cfg, &kb_root)?;
             let elapsed = t0.elapsed().as_millis();
             if json {

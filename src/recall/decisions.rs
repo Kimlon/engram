@@ -1338,7 +1338,7 @@ fn trace(
         "before cannot be combined with status"
     );
     let _lock = KbReadLock::acquire(root)?;
-    let (hits, _, _) = super::search(cfg, root, opts, super::SearchMode::Decisions(range))?;
+    let hits = super::search(cfg, root, opts, super::SearchMode::Decisions(range))?.hits;
     let db = Database::open_readonly(root)?;
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
     let query = tokenizer.expand_query(subject(&opts.query));

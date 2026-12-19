@@ -8,6 +8,25 @@ use std::sync::LazyLock;
 
 const MAX: usize = 240;
 
+/// Prefer a quote within a longer request. A complete question by itself
+/// should still use the answer, artifact and correction selection below.
+pub(super) fn literal_prompt<'a>(rec: &'a SourceRecordRow, query: &str) -> Option<SourceMatch<'a>> {
+    rec.prompts.iter().enumerate().find_map(|(index, text)| {
+        let folded = text.to_lowercase();
+        let byte = folded.find(query)?;
+        if folded.trim_end_matches(['。', '？', '?', '.', ' ']) == query {
+            return None;
+        }
+        Some(SourceMatch {
+            role: "prompt",
+            index,
+            start: match_position(text, &folded, byte),
+            length: query.chars().count(),
+            text,
+        })
+    })
+}
+
 // Numeric changes are often reported in the next user turn, with only a
 // setting name and its new value. Never bridge an intervening task.
 pub(super) fn corrected_value<'a>(

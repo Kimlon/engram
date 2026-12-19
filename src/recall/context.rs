@@ -530,11 +530,11 @@ fn context_selection(
     );
     ensure!(budget > 0, "max_tokens must be positive");
     let lock = KbReadLock::acquire(root)?;
-    let (hits, primary, synonyms) = search(cfg, root, opts, super::SearchMode::Context)?;
+    let page = search(cfg, root, opts, super::SearchMode::Context)?;
     let query: String = opts.query.trim().chars().take(512).collect();
-    let terms = collect_search_terms(&query.to_lowercase(), &primary, &synonyms);
+    let terms = collect_search_terms(&query.to_lowercase(), &page.primary, &page.synonyms);
     let snapshot = IndexSnapshot::read(cfg, root)?;
-    Ok((lock, hits, terms, snapshot))
+    Ok((lock, page.hits, terms, snapshot))
 }
 
 pub fn project_context(

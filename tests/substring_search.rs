@@ -224,6 +224,42 @@ fn fallback_respects_bound_projects_time_agent_tag_and_pagination() {
 }
 
 #[test]
+fn mixed_quote_survives_split_identifiers_full_fts_pages_and_filters() {
+    let mut exact = session("quoted", "Brief");
+    exact.prompts.push("coding是我company的标记".into());
+    let mut outside = exact.clone();
+    outside.id = "outside".into();
+    outside.canonical_id = "codex:outside".into();
+    outside.cwd = "/another/repo".into();
+    let root = archive([
+        exact,
+        outside,
+        session("first", "ng co"),
+        session("second", "co"),
+        session("third", "ng"),
+    ]);
+    let page = |offset, limit| {
+        let opts = SearchOptions {
+            query: "ng是我co".into(),
+            cwd: Some("/work/atlas".into()),
+            offset,
+            limit,
+            ..Default::default()
+        };
+        run_search(&Config::default(), root.path(), &opts)
+            .unwrap()
+            .0
+    };
+    let all = page(0, 10);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].id, "quoted");
+    assert_eq!(all[0].tier, 1);
+    assert!(all[0].snippet.contains("ng是我co"));
+    let ids = |hits: Vec<SearchHit>| hits.into_iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(ids(all), [ids(page(0, 1)), ids(page(1, 3))].concat());
+}
+
+#[test]
 fn fts_hits_precede_summary_fragments_and_suppress_deep_body_scans() {
     let root = archive([
         session("exact", "fennec"),

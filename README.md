@@ -5,17 +5,25 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 
-> **用一个 Rust 二进制文件归档多个 AI 编程客户端的本地对话，通过 SQLite FTS5、CLI 和 MCP 搜索历史决策与代码片段。建库无需大模型或 API Key。**
->
-> *Zero-LLM local conversation archive, SQLite FTS5 BM25 recall engine, and native stdio MCP server for 15+ AI coding clients — compiled into a single self-contained Rust binary.*
+**Engram 把多个 AI 客户端的本地会话整理成一份可检索的项目档案。** 在项目目录运行 `engram recall`，就能回顾上次的决定、后续修正和待验证事项。知道报错或代码片段时，也可以直接查到原消息。建库使用 SQLite FTS5，无需模型或 API Key。
+
+*Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
+
+**[2.0.1](https://github.com/Kimlon/engram/releases/tag/v2.0.1)** 的关键词检索默认只展示一条证据，按需再查其他候选。跨项目搜索会优先考虑连续原话，并改善中英文混排片段的定位。从 2.0.0 升级无需重建索引。
+
+```bash
+# 建库后，在项目根目录运行
+engram recall
+engram recall "为什么选择 SQLite"
+engram search "SQLITE_BUSY" --cwd .
+```
 
 ---
 
 ## 目录
 
-- [它解决什么痛点？](#它解决什么痛点)
+- [如何选择入口](#如何选择入口)
 - [核心优势](#核心优势)
-- [方案对比](#方案对比)
 - [工作原理](#工作原理)
 - [安装](#安装)
 - [从旧版升级](#从旧版升级)
@@ -25,31 +33,35 @@
 - [手工指定会话所属项目](#手工指定会话所属项目)
 - [常用进阶配置与自定义](#常用进阶配置与自定义)
 - [性能与检索质量基准](#性能与检索质量基准)
+  - [工具与 Skill 的固定开销](#工具与-skill-的固定开销)
+- [还能改进什么](#还能改进什么)
 - [致谢与 License](#致谢与-license)
 
 ---
 
-## 它解决什么痛点？
+## 如何选择入口
 
-每天你在 **Antigravity（反重力）、ChatGPT / Codex、Claude Code、WorkBuddy / CodeBuddy、Cursor / VS Code Copilot、Gemini CLI、Cline、OpenCode** 之间切换：
+| 需求 | 在终端中运行 | 在 MCP 客户端中调用 |
+| --- | --- | --- |
+| 换了客户端，继续当前项目 | `engram recall` | `engram_recall`，传项目根目录 `cwd` |
+| 追查某个方案为什么被替换 | `engram decisions "缓存策略"` | `engram_decisions` |
+| 检查哪些工作仍待验证 | `engram inbox --summary` | `engram_inbox`，传 `summary=true` |
+| 只记得报错，不确定在哪个项目 | `engram search "SQLITE_BUSY"` | 确认需要跨项目后，调用 `engram_search` 并省略 `cwd` |
+| 确认一句话是谁说的 | `engram show <会话ID> --at '<引用>'` | `engram_show`，传同一条结果的 `session_id` 和 `at` |
 
-- 每次新开会话，AI 就彻底失忆；
-- 上周刚踩过的坑、敲定的架构决策、调通的命令参数，这周换个工具又得从头解释一遍；
-- 原始聊天记录动辄上百万 Token，直接丢给大模型总结不仅烧钱、慢，还面临**API 密钥与公司代码上传云端**的隐私风险。
-
-Engram 在本机清洗、脱敏并索引历史对话，默认把知识库存放在 `~/engram-kb`。切换客户端后，在项目根目录运行 `engram recall`，就能回看这个项目最近的决定和待验证事项。只记得报错或函数名时，用 `engram search` 跨项目查找原会话。
+默认知识库位于 `~/engram-kb`。**不带项目范围的 `search` 会搜索整个知识库**，限定当前项目请加 `--cwd .`。MCP 项目工具使用绝对目录或已配置的别名。项目内检索为空时不会自动扩大范围。
 
 ---
 
 ## 核心优势
 
-### 1. 建库 0 Token、0 GPU、100% 本地离线
+### 1. 本地建库无需调用模型
 - Engram 在本机完成解析、分词、结论抽取、主题聚类、实体建图和索引，无需调用模型。通过 MCP 返回的片段会进入调用客户端的上下文，请按客户端的数据处理方式选择归档范围。
 - 增量构建复用未变化的文件和主题词统计。无变化且无需修复时，构建可跳过中文分词器初始化。
 
-### 2. 单文件原生二进制，零环境依赖
+### 2. 单文件程序
 - 纯 Rust 编译，内嵌 **bundled SQLite FTS5** 与 **`jieba-rs`** 中文分词器。
-- 无需安装 Python、无需折腾 `venv` / `pip` / PEP 668 / 外部 SQLite 版本，下载一个二进制即可在 **macOS / Linux / Windows** 开箱即用。
+- 使用预编译程序无需安装 Rust、Python 或独立的 SQLite。各平台验证情况见[对应版本的发布说明](https://github.com/Kimlon/engram/releases)。
 
 ### 3. 代码与中英双语检索
 - 用 SQLite FTS5 和 BM25 对标题、标签、结论、提问、产物与正文分别加权，结合时间和指定工作目录排序。长回答的中段按块补入同一索引。同一会话的多处命中合并为一条结果，时间权重以库内最新会话为基准。
@@ -73,23 +85,7 @@ Engram 在本机清洗、脱敏并索引历史对话，默认把知识库存放�
 
 ---
 
-## 方案对比
-
-| 维度 | 云端记忆插件 / 向量 RAG | 轻量 Python 归档脚本 | **Engram (Rust)** |
-|---|---|---|---|
-| **建库费用** | 持续消耗 Embedding / LLM API | 0 Token | **0 Token（纯 CPU）** |
-| **隐私安全** | 取决于服务提供方 | 本地 | **本地建库、规则脱敏与归档检查** |
-| **部署依赖** | 云账号 / 向量数据库 / Docker | Python 3.9+ / pip / venv | **单个原生二进制，零外部依赖** |
-| **代码与双语检索** | 语义向量对精确符号/报错码较弱 | 内存子串扫描，常丢英文技术词 | **SQLite FTS5 BM25 + 驼峰拆分 + 中英同义词** |
-| **构建与查询** | 受网络与模型服务影响 | 常见做法为全量扫描 | **Rayon 并行增量、FTS5 分块检索** |
-| **Agent 集成方式** | 专有 SaaS API | 仅 CLI | **原生 Stdio MCP（10 个工具）+ Skill + CLI** |
-| **上下文控制** | 由检索策略决定 | 需自行实现 | **回本门禁、`read_hint` 与估算 Token 预算** |
-
----
-
 ## 工作原理
-
-理解 Engram 只需抓住**双向流向**：
 
 ```text
   [收：数据源，自动发现 15+ 客户端]
@@ -112,28 +108,40 @@ Engram 在本机清洗、脱敏并索引历史对话，默认把知识库存放�
 
 ## 安装
 
-### 方式 1：下载预编译二进制（推荐，免装 Rust）
+### 下载预编译程序
 
-前往 [GitHub Releases](https://github.com/Kimlon/engram/releases) 下载对应平台压缩包：
-- macOS Apple Silicon：`engram-*-aarch64-apple-darwin.tar.gz`
-- macOS Intel：`engram-*-x86_64-apple-darwin.tar.gz`
-- Linux x64：`engram-*-x86_64-unknown-linux-gnu.tar.gz`
-- Windows x64：`engram-*-x86_64-pc-windows-msvc.zip`
+在 [GitHub Releases](https://github.com/Kimlon/engram/releases) 查看平台验证情况，下载对应压缩包和同版本的 `SHA256SUMS.txt`。已有旧版时，先看[升级步骤](#从旧版升级)。
 
-解压后将 `engram` 安装到 `PATH`（macOS / Linux）：
+| 平台 | 压缩包文件名后缀 |
+| --- | --- |
+| macOS Apple Silicon | `aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin.tar.gz` |
+| Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
+| Windows x64 | `x86_64-pc-windows-msvc.zip` |
+
+以下示例适用于 macOS Apple Silicon。在下载目录中核对对应文件的 SHA-256，显示 `OK` 后再解压。其他平台请使用表中对应的文件名。Linux 可用 `sha256sum`，Windows 可用 PowerShell 的 `Get-FileHash` 核对压缩包，再将解压目录加入 `PATH`。
 
 ```bash
-mkdir -p ~/.local/bin
-install -m 755 ./engram ~/.local/bin/engram
-engram --version
+archive=engram-v2.0.1-aarch64-apple-darwin.tar.gz
+grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
-> **macOS Apple Silicon 提示**：日后升级覆盖 `~/.local/bin/engram` 时，推荐使用 `install -m 755`（或先 `rm` 再 `cp`）分配新 inode，避免 macOS 代码签名页缓存引发 `Killed: 9`。
+```bash
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./engram "$HOME/.local/bin/engram"
+"$HOME/.local/bin/engram" --version
+```
 
-### 方式 2：从源码编译（需要 Rust 1.89+）
+保留解压目录中的 `SKILL.md` 和 `references/`，接入 AI 客户端时可直接使用。
+
+### 从源码编译
+
+需要 Rust 1.89 或更新版本。以下命令检出与发布包相同的版本。
 
 ```bash
-git clone https://github.com/Kimlon/engram.git
+git clone --branch v2.0.1 https://github.com/Kimlon/engram.git
 cd engram
 cargo build --release --locked
 
@@ -147,33 +155,33 @@ install -m 755 target/release/engram ~/.local/bin/engram
 
 ## 从旧版升级
 
-2.0 沿用 SQLite、FTS5 和数据库结构版本 5。原有 CLI 与 9 个 MCP 工具保留，新增统一入口 `engram_recall`。1.3.0 未实现记忆和隐私规则。回退请配套使用升级前的程序、Skill 和知识库副本，避免在已设置排除规则的库上运行旧版构建。
+### 从 2.0.0 升级
 
-旧版升级会用原始会话重建索引。建议先在原库旁建一份独立备份，在隔离副本预演。命令均输出 JSON，目标目录必须尚不存在，父目录须已存在。
+2.0.1 沿用 SQLite 结构版本 5，无需迁移或全量重建。保留旧程序、配置和 Skill。用解压后的新程序执行 `./engram --version`，确认输出 `engram 2.0.1`。按[安装说明](#安装)替换程序，同步更新客户端的 `SKILL.md` 和 `references/`，再重启 MCP 服务。
 
-```bash
-engram backup ~/engram-backup
-engram upgrade-check
-engram restore ~/engram-backup --to ~/engram-restored
-```
+**如果脚本依赖原来的返回条数**，在 MCP 的 `engram_search` 中显式传 `limit=6`，在 CLI 文本检索中加 `--limit 6`。解析结构化结果的脚本可继续使用 `engram search "关键词" --json`，默认仍返回最多 6 条。仅当索引有变化时才需要运行 `engram build` 做增量刷新。
 
-核对 `ready`、新增和移除数量、解析与检查结果，确认差异符合预期后再更新原库。还原时会校验文件清单、哈希和 SQLite。需要回退时，用匹配旧库的程序加 `--kb ~/engram-restored` 读取恢复副本。备份包含归档和个人状态，请妥善保管。客户端原始会话和外置配置需另行备份。详见[版本记录](./references/changes.md)。
+### 从 1.3.0 升级
 
-先接回存放历史对话的磁盘，确认原始来源仍可用。替换二进制文件后，沿用原配置和知识库路径执行以下命令。
+从结构版本 4 升至 5 时会从原始会话重建索引。请先接回存放会话的磁盘，保留旧程序、旧 Skill、配置及原始记录。在解压目录中用**新程序**备份和预演。自定义路径请给每条命令传入相同的 `--config` 和 `--kb`。备份目录须尚不存在，父目录须已存在。
 
 ```bash
-engram --version
-engram probe --json
-engram build
-engram report --json
-engram lint --json
+./engram probe --json
+./engram backup "$HOME/engram-backup-pre-2.0.1"
+./engram upgrade-check
 ```
 
-首次 `build` 会按需迁移到 schema 5，重新读取原始来源，在临时目录建库。成功后备份旧库并切换。若迁移因解析失败、来源离线或删除保护中止，先核对错误、路径和挂载状态，修复后重试。只有确认要清理旧会话时才使用 `--allow-prune`。`--force` 用于全量重建，仍受删除保护。
+预演在副本中完成。核对 `ready`、新增和移除的会话数及解析结果。确认来源都在线、差异符合预期后再运行以下命令。
 
-检查报告的 `health`。`missing_cwd` 统计原始记录缺少目录的会话，`unassigned` 统计手工绑定后仍未归属的会话，`workspace_overrides` 统计当前生效的手工绑定。更多字段见[命令速查](./references/commands.md#归档质量)。
+```bash
+./engram build
+./engram report --json
+./engram lint --json
+```
 
-若使用 MCP，请同步更新客户端安装的 `SKILL.md` 与 `references/`，再重启对应 MCP 服务，让客户端加载新的参数定义。
+构建成功后再替换程序、更新 Skill 并重启 MCP 服务。若触发删除保护，先核对来源路径和挂载状态。只有确认要清理旧会话时才使用 `--allow-prune`。
+
+回退时用新程序执行 `./engram restore "$HOME/engram-backup-pre-2.0.1" --to "$HOME/engram-restored"`，恢复到新目录。还原会校验清单、哈希和 SQLite。然后配套使用旧程序及旧 Skill，指定 `--kb "$HOME/engram-restored"`。1.3.0 不支持新版的记忆和隐私规则。详见[版本记录](./references/changes.md)。
 
 ---
 
@@ -340,16 +348,72 @@ engram install dsh
 
 ### 一次查询接续项目或查找历史
 
+在项目根目录运行 `engram recall`，先看上次做到了哪一步、用户改过哪些要求、还有什么待验证。默认范围是当前目录及其子目录。从别处运行时，用 `--cwd /work/reader` 指定项目根目录，也可以用[已配置的别名](#常用进阶配置与自定义)。
+
 ```bash
 engram recall
 engram recall "还有什么没做"
 engram recall "为什么选择 SQLite"
-engram recall "SQLite WAL" --intent search --cwd . --json
+engram recall "项目约定"
+engram recall "升级后保留原有文件" --intent search --cwd /work/reader
 ```
 
-在 MCP 中使用 `engram_recall`，传入项目绝对路径或别名 `cwd`。默认 `intent=auto` 按中英文关键词选一种查询。也可以指定 `resume`（接续）、`decisions`（决策）、`inbox`（待办）、`search`（检索）或 `memory`（长期记忆），此时 `query` 只填主题。待办按连续短语检索。结果标出实际选择，未命中不跨项目、也不改变匹配模式。需要日期、分页和类型筛选时用对应专用工具。CLI 的 `--json` 含 `intent` 和 `text`，决策默认预算 2,000 Token，其他模式 1,200。CLI 和 MCP 分别上限 12,000 和 6,000。
+默认的 `auto` 按中英文提问选择一种查询，并在结果中标明。也可用 `--intent` 指定 `resume`（接续）、`inbox`（待办）、`decisions`（决策）、`memory`（长期记忆）或 `search`（检索），此时问题只填主题。未命中时不会自动扩大项目范围或放宽匹配条件。
 
-用 `engram context --brief` 接手项目。它从多条会话抽取用户修正、进展和未验证事项，保留原文引用。指定本机目录时还会单独列出可读取的项目版本、Git 提交与变更条目数。历史报告不能代替现场验证。
+### 在 AI 客户端里提问
+
+接入 MCP 和 Skill 后，可以直接交代项目范围和需要的证据。
+
+- “接着做 `/work/reader`。先列出我上次改过的要求和还没验证的事项，附上出处。”
+- “我记得说过‘升级后保留原有文件’。在这个项目里找到原话，连同当时的答复一起给我看。”
+
+客户端调用 `engram_recall` 时，`cwd` 必填，使用项目绝对路径或别名。省略 `query` 即可接续项目。要查第二个问题中的原话，可传 `{"cwd":"/work/reader","intent":"search","query":"升级后保留原有文件"}`。
+
+### 查找原话与翻页
+
+记得原话中的几个字时，可以直接用 `search`。**省略 `--cwd` 会跨项目检索**，即使你正在项目根目录下运行命令。只查当前项目时加 `--cwd .`。
+
+```bash
+# 先看一条预览
+engram search "升级后保留原有文件" --cwd /work/reader
+
+# 首条证据不足且提示还有结果时，跳过第 1 条，最多再读 4 条
+engram search "升级后保留原有文件" --cwd /work/reader --offset 1 --limit 4
+
+# 忘了项目名，只记得来源和时间时，跨项目找
+engram search "升级后保留原有文件" --agent codex --since 90d
+```
+
+从 `recall` 的关键词预览续查时，切换到 `search` 并保留项目和关键词。MCP 同理，改用 `engram_search`，传入 `{"cwd":"/work/reader","query":"升级后保留原有文件","offset":1,"limit":4}`。
+
+| 查询方式 | 2.0.1 默认返回 | 如何指定条数 |
+| --- | --- | --- |
+| `engram recall` 和 `engram_recall` 选中 `search` 时 | 1 条预览。CLI 加 `--json` 仍返回 `intent` 和 `text` | 翻页用 `search` 或 `engram_search` |
+| `engram search "关键词"` | 1 条文本预览 | 指定 `--limit` 可看详细列表，范围为 1–100 |
+| `engram_search` | 1 条预览，必填 `query` | `limit` 为 1–20，多条时显示详细列表。`offset` 为 0–500 |
+| `engram search "关键词" --json` | 仍在 `hits` 中返回最多 6 条，兼容已有脚本 | `--limit` 为 1–100 |
+| `engram search` 不带关键词 | 最近的会话，最多 6 条 | `--limit` 为 1–100 |
+
+`offset` 从 0 开始，表示跳过多少条结果。翻页时保留原查询和所有筛选条件。刷新索引或调整会话归属后，排序可能变化，请从第一页重查。
+
+#### 精确回查原消息
+
+预览中的省略号可能连接同一条消息的不同片段。引用原话前，从**同一条结果**复制完整会话 ID 和带校验码的引用，分别赋给 `session_id` 和 `reference`。
+
+```bash
+engram show "$session_id" --at "$reference"
+
+# 没有精确引用时，按关键词查看相邻消息
+engram show "$session_id" --mode timeline --query "升级后保留原有文件" --max-tokens 1200
+```
+
+| JSON 来源 | 会话 ID | 传给 `--at` 的引用 |
+| --- | --- | --- |
+| `search --json` | `hits[].canonical_id` | `hits[].reference`，能定位到正文时提供 |
+| `context --brief --json` | `items[].session_id` | `items[].reference` |
+| `decisions --json`、`inbox --json` | `events[].session_id` | `events[].reference`。直达待办关键词命中处用 `events[].query_match.reference` |
+
+MCP 用 `engram_show(session_id=hit.canonical_id, at=hit.reference)`。`--at` 自动使用 `timeline`，不能与 `--query` 同用。校验失败时请重新检索，单纯追加消息不影响原引用。旧字段 `match_location` 和 `location` 仍可用，回查时会提示未校验。详见[精确回查](./references/commands.md#精确回查)。
 
 ### 项目长期记忆
 
@@ -360,17 +424,23 @@ engram memory list
 engram recall --intent memory
 ```
 
-`suggest` 从项目最近 24 个会话各检查最近 16 条用户消息，最多列出 20 条候选，仅供确认，不自动写入。用 `add` 明确保存。可同时传 `--session "$id" --at "$reference"` 关联有校验码的项目内原话。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。同主题沿用同一键，按项目隔离。
+`suggest` 从项目最近 24 个会话各检查最近 16 条用户消息，最多列出 20 条候选，不自动写入。确认后用 `add` 保存，可加 `--session "$session_id" --at "$reference"` 关联项目内原话。同一项目的同一主题沿用同一个键，如上例的 `storage`。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。
 
-`memory` 各命令输出 JSON。写入限定单个根目录，可用 `--cwd` 指定，默认当前目录。用 `memory replace "$mid" storage "修订后的决定" --kind decision` 明确替代，`memory revoke "$mid"` 停用并保留历史，`memory forget "$mid" --apply` 从记忆库永久删除这一条，原始会话仍在。读写记录使用完整记忆 ID。所有个人修改都只通过 CLI 执行。
+`engram memory list` 输出 JSON，列出全部记录和来源。`engram recall --intent memory` 只显示有效记忆，可按键或正文中的连续文字筛选。用 `recall` 接续项目时，预算充足就会留出最多约三分之一的篇幅给相关记忆。
 
-`memory list` 用于核对全部记录和来源。统一查询的 `memory` 只显示有效记忆，主题按键或正文的连续子串匹配。接续预算充足时也会留出不超过约三分之一的篇幅给相关记忆。建议和历史原话不能自行成为规则。
+修改记忆只能通过 CLI，写入范围限定为单个根目录，默认当前目录，可用 `--cwd` 指定。将完整记忆 ID 赋给 `mid` 后，按需[修订、停用或删除记录](./references/commands.md#项目长期记忆)。
+
+| 操作 | 命令 |
+| --- | --- |
+| 修订并保留历史 | `engram memory replace "$mid" storage "修订后的决定" --kind decision` |
+| 停用并保留历史 | `engram memory revoke "$mid"` |
+| 永久删除这条记忆，保留原始会话 | `engram memory forget "$mid" --apply` |
 
 #### 核实长期记忆
 
 同一项目同一键有多个当前值时全部列为冲突。用 `engram memory confirm "$mid"` 选择其中一个或重新启用已撤销的记录，同键其他当前值转为已替代。已过期记忆须用 `replace` 明确修订。替代和确认保留历史，撤销不会让旧值自动复活。
 
-新增或修订可加 `--expires 2027-06-30`，有效至本地当天结束。还可以选择一个本地核实条件，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中，`--version-is 2.0.0` 核对项目清单版本。再次读取时重新检查。来源失效、目录离线、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。修订时重新指定所需的引用、到期日和条件，未指定的旧条件不会保留。
+新增或修订可加 `--expires 2027-06-30`，有效至本地当天结束。还可以选择一个本地核实条件，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中，`--version-is 2.0.1` 核对项目清单版本。再次读取时重新检查。来源失效、目录离线、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。修订时重新指定所需的引用、到期日和条件，未指定的旧条件不会保留。
 
 ### 控制归档范围与遗忘
 
@@ -389,28 +459,18 @@ engram privacy forget "$session_id"
 
 `affected_sessions` 是现有索引中将被移除的数量。解除范围规则用 `include`，能够从来源重建的会话数要看执行结果，已删除的个人记忆不会自动恢复。`forget` 需要完整会话 ID，在本库保留不可逆的匹配指纹以防重新导入，解除范围规则不会撤销遗忘。旧备份的隐私规则可能不同，恢复后需重新核对。不要用旧程序重建已设置隐私规则的库。
 
-### 在 AI 客户端里提问
-
-装好 MCP 和 Skill 后，可以直接在客户端里问之前做过的事。
-
-- *“查一下我们之前怎么解决 SQLite WAL 锁竞争的？”*
-- *“沿用上次在另一个工具里定好的鉴权方案继续写。”*
-- *“以前部署 Docker + Nginx 踩过什么坑？帮我避开。”*
-- *“我记得之前调过 `UserAuthMiddleware`，帮我找一下当时的结论和命令。”*
-
 ### 使用专项命令
 
-**接续当前项目**时，用 `context` 汇集相关客户端的会话。默认把 `.` 解析为当前绝对目录，匹配该目录及其子目录。若在项目子目录中运行，请显式指定项目根目录。省略关键词可看最近工作，查不到指定关键词时不会自动转去其他项目。
+用 `context` **按时间、客户端或主题接续项目**。加 `--brief` 汇总多条会话，保留原话引用。若能确定单个本机目录，`context --brief` 和 `recall` 接续项目时还会单独列出可读取的项目版本、Git 提交和变更条目数。历史中的验证报告仍需结合当前代码核实。
 
 ```bash
-engram context
+engram context --brief --cwd /work/reader --since 30d --agent codex --json
 engram context "登录态 崩溃" --cwd /work/reader --max-tokens 1200
-engram context --cwd /work/reader --limit 3 --since 30d --agent codex --json
 ```
 
-先看用户修正、决定、待验证事项和产物。默认最多选 3 个会话，`--limit` 可设为 1–8。文本预算默认 1,200 Token，CLI 上限为 12,000，MCP 上限为 6,000。
+`context` 默认最多选 3 个会话，`--limit` 可设为 1–8。带关键词时先从同一范围内检查最多 8 条候选，优先保留与主题相关的用户修正，再按条数截取。
 
-带问题的项目接续在同一筛选范围内检查最多 8 条候选，再按请求条数截取。明确涉及查询主题的用户修正优先。同名标识符在另一个项目中的记录不会越过目录筛选。普通搜索保留自身的相关性顺序。
+`context` 和 `recall` 的默认文本预算为 1,200 Token，`recall` 追溯决策时为 2,000。CLI 用 `--max-tokens` 调整，最高 12,000。MCP 用 `max_tokens`，最高 6,000。
 
 **盘点待办与追溯决策**
 
@@ -424,51 +484,29 @@ engram context --cwd /work/reader --limit 3 --since 30d --agent codex --json
 | [按日期看证据分布](./references/commands.md#按日查看决策证据) | `engram decisions "开机启动" --overview --by-day` |
 | [只查待核实与验证记录](./references/commands.md#按类型回查决策证据) | `engram decisions "开机启动" --kind pending --kind verification` |
 | [查看历史状态](./references/commands.md#按事项查看历史状态) | `engram decisions "开机启动" --status` |
-| [精确回查原话](./references/commands.md#精确回查) | `engram show "$session_id" --at "$reference"` |
 
-**任一关键词匹配始终需要手动开启。** 待办默认匹配连续短语。确实需要匹配任一词时使用 `engram inbox --query "构建 编译" --any-term`，MCP 对应 `engram_inbox` 的 `any_term=true`。空结果不会自动放宽条件，翻页和展开详情要保留手动开关。`--all-terms` 与 `--any-term` 互斥。
+待办默认匹配连续短语。`--all-terms` 要求所有词出现在同一条陈述中，顺序不限。**匹配任一关键词只能手动开启，空结果不会自动放宽条件。** 例如 `engram inbox --query "构建 编译" --any-term`，MCP 对应 `engram_inbox` 的 `any_term=true`。翻页和展开详情时保留原开关。`--all-terms` 与 `--any-term` 互斥。
 
-摘要和空结果受候选范围、来源质量及预算影响。分页要保留原查询和筛选条件，复制最新游标。查看和翻页不会写入个人标记或推进检查点。管理操作见[个人标记](./references/commands.md#管理个人标记)和[检查点](./references/commands.md#保存与撤销检查点)。
+待办与决策用 `--cursor` [逐页查看证据](./references/commands.md#逐页查看证据)，保留原查询和筛选条件，复制最新游标。查看和翻页不会写入[个人标记](./references/commands.md#管理个人标记)或推进[检查点](./references/commands.md#保存与撤销检查点)。待办为空时可[检查筛选条件和扫描范围](./references/commands.md#检查待办搜索的空结果)。
 
-**跨项目找历史记录**时，用 `search` 按关键词、时间或来源筛选。带上 `--cwd` 可缩小到指定项目。
+**展开会话、浏览主题和维护索引**
+
+`show --mode timeline` 按来源顺序展示相邻消息。带 `--query` 且预算至少为 400 Token 时，会尝试补入同轮答复和相关结论、修正。若来源标明回复阶段，可区分进度和最终答复。顺序未知时不要根据角色推断先后。`full` 按角色分组展示已归档的脱敏正文。
 
 ```bash
-engram search "登录态" --since 90d --limit 6
-engram search "WAL" --agent codex --cwd /work/reader
-engram search "SQLite" --agent dsh --json
 engram search "内存泄漏" --tag rust
-
-# 相同查询分两页检索，每页 5 条
-engram search "UserAuthMiddleware" --limit 5 --offset 0 --json
-engram search "UserAuthMiddleware" --limit 5 --offset 5 --json
-
-# 将示例 ID 换成上一步 hits 中的 canonical_id
-engram show 'codex:example' --mode conclusions
-engram show 'codex:example' --mode timeline --query "UserAuthMiddleware" --max-tokens 1200
-engram show 'codex:example' --mode full --query "UserAuthMiddleware" --max-tokens 1200
-
-# 浏览多标签主题页 & 实体关联图谱
+engram show "$session_id" --mode conclusions
+engram show "$session_id" --mode full --query "内存泄漏" --max-tokens 1200
 engram topics
 engram read-topic rust --filter "FTS5"
 engram related sqlite --limit 10
 
-# 增量刷新、统计概览、审核报告与安全体检
 engram build                    # 增量更新
 engram build --force            # 强制全量重建
 engram stats                    # 查看各客户端会话数、压缩比与门禁状态
 engram report --json            # 按客户端检查归档质量
 engram lint                     # 扫描疑似凭据并检查结构一致性
 ```
-
-分页时保持查询、过滤条件和知识库版本一致。刷新索引或调整会话归属后，排序可能改变，请从第一页重新查询。
-
-检索摘要可能用省略号连接同一条消息中的不同片段。需要引用连续原文时，请回查对应消息。
-
-**精确回查原消息**时，从 `search --json` 的同一条命中取 `canonical_id` 和 `reference`，或从 `inbox --json`、`decisions --json` 的同一条事件取 `session_id` 和 `reference`。要直达待办关键词命中处，用该事件的 `query_match.reference`。文本结果中带校验码的位置可直接复制。MCP 调用示例为 `engram_show(session_id=event.session_id, at=event.reference)`。
-
-`--at` 自动使用 `timeline`，不能与 `--query` 同用。校验覆盖会话 ID、位置和该条完整的已归档脱敏消息。单纯追加新消息不影响旧引用。保留原格式的 `match_location` 和 `location` 仍可使用，展示时会提示未校验。详见[精确回查](./references/commands.md#精确回查)。
-
-`show --mode timeline` 按来源顺序查看相邻消息。带 `--query` 且预算至少为 400 Token 时，还会尝试补入同一轮的答复、匹配话题的结论与修正。省略部分用省略号标出。若来源记录了助手回复阶段，可区分进度和最终答复。顺序未知时不要根据角色推断先后。`show --mode full` 仍按角色分组展示已归档的脱敏正文，也支持 `--query`。
 
 单条消息最多归档 262,144 个字符，超长时保留首尾并标记截断。`--unlimited` 只解除 CLI 输出预算，无法恢复入库前已裁掉的内容。普通 JSONL 文件上限为 256 MiB，每行上限为 4 MiB。DSH 日志和冷归档使用[各自的大小限制](./references/clients.md#deepseek-harnessdsh)。
 
@@ -504,32 +542,24 @@ engram workspace apply review.json --confirm
 
 ### MCP 工具一览（`engram mcp`）
 
+项目接续、待办和决策查询都要传 `cwd`。建议用项目绝对路径或别名，避免误用 MCP 服务的启动目录。各工具的可选参数见 [MCP 工具速查](./references/commands.md#mcp-工具engram-mcp)。
+
 | 工具名 | 用途 |
 |---|---|
 | `engram_status` | 查看 `gate.status`、`has_unindexed_changes`、归档质量 `health` 与客户端来源 |
-| `engram_refresh` | 纯 CPU 增量刷新索引与多标签 Wiki（每批最多刷新一次，含自动刷新） |
-| `engram_recall` | 首选项目入口。必填 `cwd`，可选 `query`、`intent`、`max_tokens`、`force_gate`。省略问题时接续项目 |
-| `engram_context` | 接续指定项目。必填 `cwd`，可选 `brief`、`query`、`limit`、`since`、`agent`、`max_tokens`、`force_gate` |
-| `engram_inbox` | 只读查看项目待办、个人标记和上次保存以来的变化（`view="changes"`）。必填 `cwd`，可选 `query`、`all_terms`、`any_term`、`summary`、`compact`、`show_ids`、`item`、`view`、`catch_up`、`reason`、`state`、`deep`、`cursor`、`limit`、`since`、`agent`、`max_tokens`、`force_gate`。用 `compact=true` 逐页浏览精简清单，用 `item` 展开单项。`summary`、`compact` 和 `item` 三种模式互斥，摘要不传 `cursor` |
-| `engram_decisions` | 按主题追溯项目决策。必填 `cwd` 和 `query`，可选 `overview`、`by_day`、`kind`、`kinds`、`status`、`deep`、`cursor`、`limit`、`since`、`before`、`agent`、`max_tokens`、`force_gate`。`by_day=true` 需要 `overview=true`。`overview=true`、`kind`、`kinds`、`status=true` 互斥。概览不接受 `cursor`，状态视图不接受 `before` |
-| `engram_search` | FTS5 BM25 + 双语同义词 + 时间衰减检索（支持分页与多维过滤） |
+| `engram_refresh` | 增量刷新索引与多标签 Wiki。每批 JSON-RPC 请求最多刷新一次，含自动刷新 |
+| `engram_recall` | 省略 `query` 接续项目，传入问题自动选择查询，也可用 `intent` 指定 |
+| `engram_context` | 用 `brief=true` 汇总多条会话，可按 `query`、`since`、`agent` 筛选 |
+| `engram_inbox` | 只读查看待办、个人标记和检查点以来的变化（`view="changes"`）。`summary` 看摘要，`compact` 看精简清单，`item` 展开单项，三者互斥 |
+| `engram_decisions` | 用 `query` 指定主题，按需选 `overview` 看分类概览、`kind` 或 `kinds` 筛选类型、`status` 看历史状态 |
+| `engram_search` | 按 `query` 检索，省略 `cwd` 时跨项目。默认预览 1 条，用 `offset` 和 `limit` 续查 |
 | `engram_show` | 传 `session_id` 和 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
-| `engram_read_topic` | 遵循 `read_hint`（`page`/`either`/`grep`）策略安全读取主题页 |
-| `engram_related` | 遍历实体/主题共现图谱，发现关联技术栈与历史会话 |
-
-例如，调用 `engram_context` 时把示例路径换成项目绝对路径，避免误用 MCP 服务的启动目录。
-
-```json
-{
-  "cwd": "/work/reader",
-  "query": "登录态 崩溃",
-  "max_tokens": 1200
-}
-```
+| `engram_read_topic` | 传 `topic` 读取主题页，按 `read_hint` 提示用 `filter_query` 筛选 |
+| `engram_related` | 传 `entity` 查看常与它一起出现的实体和主题 |
 
 CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就能读到新目录，无需刷新或重启。MCP 没有修改绑定的工具。
 
-`engram_status` 只查询状态。若 `has_unindexed_changes` 为真，已启用的库可用 `engram_refresh` 更新。休眠中的库会在下一次项目接续、待办盘点、决策追溯、检索、展开会话、读取主题或查询关联时尝试刷新并重算门禁。若仍在休眠，工具会说明原因。
+`engram_status` 只查询状态。若 `has_unindexed_changes` 为真，已启用的库可用 `engram_refresh` 更新。休眠中的库会在下次查询内容时尝试刷新并重算门禁，若仍在休眠，工具会说明原因。
 
 ---
 
@@ -574,6 +604,20 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
 
 ## 性能与检索质量基准
 
+### 工具与 Skill 的固定开销
+
+2.0.1 保留 2.0.0 的全部 10 个 MCP 工具，精简了参数说明和 Skill 的常驻指引。按 `o200k_base` 对同一版本的 `SKILL.md` 全文和 `tools/list` 返回的 `tools` 数组分别计数，数组使用 UTF-8 紧凑 JSON。
+
+| 完整加载一次 | 2.0.0 | 2.0.1 | 减少 |
+| --- | ---: | ---: | ---: |
+| Skill 全文 | 1,964 | 1,090 | 44.5% |
+| MCP 工具定义 | 2,825 | 1,949 | 31.0% |
+| 合计 | 4,789 | 3,039 | **1,750 Token（36.5%）** |
+
+客户端可能延迟加载工具、只读部分 Skill 或复用缓存。表中数字只适用于完整加载一次的情况。每次检索的返回量取决于命中内容和展开次数。需要多条结果时，直接指定条数可以少一次往返。
+
+### 用合成数据检查性能
+
 以下命令使用合成数据在本机运行，无需读取个人对话。
 
 ```bash
@@ -616,6 +660,16 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 两种评测都只读门禁为 `active` 的当前索引，不自动唤醒、刷新或保存查询。报告按非敏感题号列出结果。比较版本时保持题库、配置、项目绑定和索引不变。MCP 耗时统计进程内工具调用，不含客户端和进程间通信。
 
 在源码目录运行 `cargo test --locked --test quality`，可单独检查中英双概念查询的首条命中、用户修正、进度后的决策追溯、相邻消息、长回复尾部和项目隔离。
+
+---
+
+## 还能改进什么
+
+| 现有局限 | 现在怎么做 | 值得改进的地方 |
+| --- | --- | --- |
+| 长回复中间的证据可能没出现在首条预览里 | 有引用时用 `show --at` 打开原消息。线索不足时查下一页，或用 `show --mode timeline --query` 核对相邻对话 | 提高长回复中段的定位能力，分别评测用户提问和助手答复的命中率 |
+| 用户提问和助手回复可能重复同一句话 | 引用前核对角色、日期和后续修正。助手报告完成的事项仍需查验 | 让搜索结果更清楚地区分原始陈述与后续转述 |
+| 同名项目、目录迁移或缺少工作目录会影响筛选 | 用 `engram report --json` 查看 `health` 中的 `missing_cwd` 和 `unassigned`，再按需[调整会话归属](#手工指定会话所属项目) | 让空结果提示更容易区分缺少项目归属、过滤过严和索引未更新 |
 
 ---
 

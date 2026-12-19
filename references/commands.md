@@ -738,7 +738,9 @@ engram read-topic rust --filter "WAL SQLite"
 engram related sqlite --limit 10 --json
 ```
 
-- `search` 默认跨项目和客户端检索，返回 6 条，最多 100 条。省略关键词可列出最近会话。`--offset` 从 0 开始计数，翻页时保持查询条件、过滤项和知识库版本一致。
+- `search` 默认跨项目和客户端检索。有关键词时，文本输出先预览 1 条，保留日期、会话 ID、可用的引用和原文片段。有其他候选时会提示下一页。显式传 `--limit` 可看详细列表，最多 100 条。`search --json` 和省略关键词时的最近会话列表仍默认返回 6 条。
+- `--offset` 从 0 开始计数。翻页时保持查询条件、过滤项和知识库版本一致。从 `engram recall` 的关键词结果续查时，改用 `engram search`，保留原项目 `--cwd` 和关键词，加 `--offset 1 --limit 4` 查看后四条。检索为空时不自动跨项目或改用任一词匹配。
+- 检索较长的中英文短语时，优先考虑提问采样、结论和回复末尾中连续出现的原话。中英文相连时，片段可能从标识符中间截断。即使其他候选已填满本页，也会在筛选范围内补查提问采样。采样未覆盖的内容仍可能遗漏。
 - `search` 和 `context` 按有效目录过滤。`search --json` 的 `hits[].cwd` 是有效目录，手工绑定后还会返回 `original_cwd` 供核对。
 - 多个概念同时命中会提高排序。例如搜索“登录态 崩溃”可找到同时提到 `auth` 和 `crash` 的英文记录。`--no-synonyms` 可关闭同义词扩展。
 - 将示例 ID 换为 `search --json` 返回的 `hits[].canonical_id`。若结果有 `match_location`，如 `assistant #0 @ char 1780`，编号按角色从 0 开始，偏移按该消息的字符数计算。
@@ -898,12 +900,12 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 | `engram_context` | 必填 `cwd`，建议传项目绝对路径。可选 `brief`、`query`、`limit`（默认 3，1–8）、`since`、`agent`、`max_tokens`、`force_gate` |
 | `engram_inbox` | 必填 `cwd`。可选 [`query`](#按关键词查找待办)、`all_terms`、`any_term`、`summary`、`compact`、`show_ids`、`item`、`view`（含 [`changes`](#查看待办变化)）、`catch_up`、`reason`、`state`、`deep`、`cursor`、`limit`（近期会话数，1–64，补查时也控制每批读取的会话数）、`since`、`agent`、`max_tokens`、`force_gate`。只读返回[项目待办](#盘点项目待办)文本。用 `compact=true` [逐页浏览精简清单](#逐页浏览精简清单)，用 `item` [展开单个事项](#展开单个事项)，用 `summary=true` 查看[摘要](#查看项目待办摘要)。三种模式互斥，摘要不传 `cursor` |
 | `engram_decisions` | 必填 `cwd` 和 `query`。可选 `overview`、`by_day`、`kind`、`kinds`、`status`、`deep`、`cursor`、`limit`（候选会话数，1–12）、`since`、`before`、`agent`、`max_tokens`、`force_gate`。传 `overview=true` [查看分类概览](#查看决策证据分类概览)，再加 `by_day=true` 可[按日统计](#按日查看决策证据)。传 `kind` 或 `kinds` [按类型回查](#按类型回查决策证据)，或传 `status=true` [按事项查看历史状态](#按事项查看历史状态)。均可配合 `deep=true` [深度追溯](#追溯项目决策)。仅时间线和概览接受 [截止日期](#限定决策证据的日期范围) `before`。仅时间线和状态视图用 `cursor` [续查](#逐页查看证据)。返回文本 |
-| `engram_search` | 必填 `query`。支持 `since`、`agent`、`cwd`、`tag`、`limit`（1–20）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
+| `engram_search` | 必填 `query`。支持 `since`、`agent`、`cwd`、`tag`、`limit`（1–20，默认 1 条预览，多条用详细列表）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
 | `engram_show` | 必填 `session_id`。支持 `mode`、`max_tokens`、`force_gate`。用 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
 | `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens` 和 `force_full` |
 | `engram_related` | 必填 `entity`。可传 `limit`（1–50）控制关联数 |
 
-接续项目时用 `engram_context(cwd="/work/reader", query="登录态 崩溃")`。若只知道来源客户端，可用 `engram_search(query="SQLite", agent="dsh")` 检索 DeepSeek Harness 会话，再把命中的会话 ID 传给 `engram_show(session_id="dsh:example", mode="timeline", query="SQLite", max_tokens=1200)`。
+接续项目时用 `engram_context(cwd="/work/reader", query="登录态 崩溃")`。若只知道来源客户端，可用 `engram_search(query="SQLite", agent="dsh")` 检索 DeepSeek Harness 会话。需要更多结果且有下一页提示时，用 `engram_search(query="SQLite", agent="dsh", offset=1, limit=4)` 续查。需要上下文时，把命中的会话 ID 传给 `engram_show(session_id="dsh:example", mode="timeline", query="SQLite", max_tokens=1200)`。
 
 同一知识库中，`engram_search`、`engram_context`、`engram_inbox` 和 `engram_decisions` 按有效目录检索，`engram_show` 的摘要显示有效目录，`engram_status` 返回归属统计。CLI 变更绑定后，下次调用即可读取，无需刷新索引或重启服务。MCP 不提供修改绑定的工具。
 

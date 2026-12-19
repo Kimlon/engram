@@ -386,7 +386,8 @@ fn running_mcp_and_cli_see_the_same_binding_changes_without_a_refresh() {
                 assert_eq!(text.contains(TARGET), effective == TARGET, "{text}");
             }
             for cwd in [ORIGINAL, TARGET] {
-                let search = call("engram_search", json!({"query":TOPIC,"cwd":cwd}));
+                // Some binding states put both sessions in one workspace.
+                let search = call("engram_search", json!({"query":TOPIC,"cwd":cwd,"limit":2}));
                 let context = call("engram_context", json!({"cwd":cwd}));
                 for text in [
                     search,

@@ -457,10 +457,18 @@ fn handle_rpc_inner(
 
 fn tool_definitions() -> Value {
     let kinds = recall::DecisionKind::ALL;
+    let project = json!({"type":"string","minLength":1,"description":"Absolute path or alias"});
+    let since = json!({"type":"string","description":"e.g. 30d or YYYY-MM-DD"});
+    let gate = json!({
+        "type":"boolean","default":false,"description":"Bypass dormancy only on explicit user request"
+    });
+    let cursor = json!({
+        "type":"string","minLength":1,"description":"Copy exactly. Only max_tokens may change."
+    });
     json!([
         {
             "name": "engram_status",
-            "description": "Check Engram economic gate status (active/dormant), corpus statistics, and discovered AI client sources. Zero LLM cost.",
+            "description": "Check gate, index health and sources.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -469,42 +477,42 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_refresh",
-            "description": "Incrementally refresh the local SQLite FTS5 archive and multi-label wiki on CPU (0 tokens, skips unchanged files, serialized per KB).",
+            "description": "Incrementally update local index and wiki.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "force": { "type": "boolean", "description": "Rebuild all files from scratch" }
+                    "force": { "type": "boolean", "description": "Rebuild everything" }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name":"engram_recall",
-            "description":"Start here for one project. Omit query to resume, ask a question, or choose an intent and pass only the topic. Resume checks local Git and manifest metadata. Use dedicated tools for paging or advanced filters.",
+            "description":"Start here for one project. Ask a question, give intent and topic, or omit query to resume.",
             "annotations":{"readOnlyHint":true},
             "inputSchema":{"type":"object","properties":{
-                "cwd":{"type":"string","minLength":1,"description":"Absolute project directory or configured alias"},
+                "cwd":project,
                 "query":{"type":"string","maxLength":512},
                 "intent":{"type":"string","enum":["auto","resume","decisions","inbox","search","memory"],"default":"auto"},
-                "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Defaults to 2000 for decisions and 1200 otherwise"},
-                "force_gate":{"type":"boolean","description":"Only by explicit user request"}
+                "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Default 1200, decisions 2000"},
+                "force_gate":gate
             },"required":["cwd"],"additionalProperties":false}
         },
         {
             "name": "engram_search",
-            "description": "Search past conversations across 15+ AI clients using SQLite FTS5 BM25, code-aware tokenization, bilingual synonym expansion, and SQL-level filtering.",
+            "description": "Search past conversations. Omit cwd for cross-project search. Reuse query and filters with the suggested offset for more.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Required non-empty search keywords, technical identifier, or phrase" },
-                    "since": { "type": "string", "description": "Optional time window e.g. '30d', '2w', '6m', '2026-01-01'" },
-                    "agent": { "type": "string", "description": "Filter by client e.g. antigravity, claude, codex, dsh (DeepSeek Harness), copilot, cursor" },
-                    "cwd": { "type": "string", "description": "Filter by effective workspace path, directory segment or alias, including manual assignments" },
-                    "tag": { "type": "string", "description": "Filter by exact topic or entity tag" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Max hits to return (default 6, max 20)" },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Pagination offset (default 0)" },
-                    "use_synonyms": { "type": "boolean", "description": "Enable bilingual tech synonym expansion (default true)" },
-                    "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user (default false)" }
+                    "query": { "type": "string", "minLength": 1 },
+                    "since": since,
+                    "agent": { "type": "string", "description": "Client name" },
+                    "cwd": { "type": "string", "description": "Workspace path, segment or alias" },
+                    "tag": { "type": "string", "description": "Exact topic or entity" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 500, "default": 0 },
+                    "use_synonyms": { "type": "boolean", "default": true },
+                    "force_gate": gate
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -512,90 +520,90 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_context",
-            "description": "Resume a project with historical user corrections, decisions, pending checks and source references. Use an absolute workspace path or a configured alias. Manual assignments apply immediately. Omit query for recent sessions.",
+            "description": "Resume from recent or matching project sessions with sources.",
             "inputSchema": {
                 "type":"object",
                 "properties": {
-                    "cwd":{"type":"string","minLength":1},
+                    "cwd":project,
                     "query":{"type":"string"},
-                    "since":{"type":"string"},
+                    "since":since,
                     "agent":{"type":"string"},
-                    "brief":{"type":"boolean","default":false,"description":"Group cross-session evidence and check local project manifest and Git status."},
+                    "brief":{"type":"boolean","default":false,"description":"Group evidence and check local Git and manifests"},
                     "limit":{"type":"integer","minimum":1,"maximum":8,"default":3},
                     "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"default":1200},
-                    "force_gate":{"type":"boolean","description":"Only when explicitly requested by the user"}
+                    "force_gate":gate
                 },
                 "required":["cwd"], "additionalProperties":false
             }
         },
         {
             "name": "engram_decisions",
-            "description": "Trace a topic across one project's requests, decisions, corrections, commits, verification and open issues in chronological order. Use a workspace path or configured alias. Verify historical evidence before relying on it.",
+            "description": "Trace project history. Verify claims. Choose at most one of status, overview, kind or kinds.",
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type":"object",
                 "properties": {
-                    "cwd":{"type":"string","minLength":1,"description":"Project root or configured alias"},
-                    "query":{"type":"string","minLength":1,"description":"Topic, keywords or technical identifier"},
-                    "since":{"type":"string","description":"Optional time window e.g. '30d', '2w', '6m', '2026-01-01'"},
-                    "before":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"Limit the timeline or overview to evidence before local midnight at the start of YYYY-MM-DD. Excludes that day. Can be combined with since. Incompatible with status=true."},
-                    "agent":{"type":"string","description":"Filter by client agent name"},
-                    "deep":{"type":"boolean","default":false,"description":"Default to 12 sessions and 6000 tokens. Explicit limits take precedence."},
-                    "status":{"type":"boolean","default":false,"description":"Group historical evidence by item and show its last reported status. Verify against the current project."},
-                    "overview":{"type":"boolean","default":false,"description":"Count all seven timeline categories without quotes. Incompatible with status=true, kind, kinds or cursor. To read evidence, omit overview and by_day and pass kind or kinds with the same query and scope."},
-                    "by_day":{"type":"boolean","default":false,"description":"Set to true only with overview=true. Count evidence from candidate sessions by local date, newest first. Date filters reselect sessions and can change the counts."},
-                    "kind":{"type":"string","enum":kinds,"description":"Single timeline category. Cannot be combined with kinds, overview=true or status=true."},
-                    "kinds":{"type":"array","minItems":1,"items":{"type":"string","enum":kinds},"description":"Include any selected timeline category once per event. Order and duplicates do not matter. Keep the same set for continuation. Cannot be combined with kind, overview=true or status=true."},
-                    "cursor":{"type":"string","minLength":1,"description":"Continue from the previous page with the same query, filters and view. Copy the continuation cursor exactly."},
-                    "limit":{"type":"integer","minimum":1,"maximum":12,"description":"Number of candidate sessions (default 6, or 12 with deep)"},
-                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Estimated text budget (default 2000, or 6000 with deep)"},
-                    "force_gate":{"type":"boolean","description":"Only when explicitly requested by the user"}
+                    "cwd":project,
+                    "query":{"type":"string","minLength":1},
+                    "since":since,
+                    "before":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"Before local midnight. Excludes status."},
+                    "agent":{"type":"string"},
+                    "deep":{"type":"boolean","default":false,"description":"Raises defaults from 6 sessions/2000 tokens to 12/6000"},
+                    "status":{"type":"boolean","default":false,"description":"Last reported status per item"},
+                    "overview":{"type":"boolean","default":false,"description":"Counts by kind. No cursor."},
+                    "by_day":{"type":"boolean","default":false,"description":"Group by local date. Requires overview."},
+                    "kind":{"type":"string","enum":kinds},
+                    "kinds":{"type":"array","minItems":1,"items":{"type":"string","enum":kinds},"description":"Match any selected kind"},
+                    "cursor":cursor,
+                    "limit":{"type":"integer","minimum":1,"maximum":12},
+                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000},
+                    "force_gate":gate
                 },
                 "required":["cwd","query"], "additionalProperties":false
             }
         },
         {
             "name": "engram_inbox",
-            "description": "Review project follow-ups and personal marks, optionally matching a literal phrase (default), all terms, or explicitly any term in one historical statement. This tool is read-only. Verify reported status against the current project.",
+            "description": "Review project follow-ups and marks. Verify status. Choose at most one of compact, summary or item.",
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type":"object",
                 "properties": {
-                    "cwd":{"type":"string","minLength":1,"description":"Project root or configured alias"},
-                    "since":{"type":"string","description":"Optional time window e.g. '30d', '2w', '6m', '2026-01-01'"},
-                    "agent":{"type":"string","description":"Filter by client agent name"},
-                    "state":{"type":"string","enum":["pending","changed","reported_done","uncertain","verified","decided"],"description":"Filter by historical status, separately from personal marks."},
-                    "query":{"type":"string","minLength":1,"maxLength":128,"description":"Case-insensitive single-line literal phrase in any statement for an item. The entire history still determines status. Keep query when opening an item or continuing."},
-                    "all_terms":{"type":"boolean","default":false,"description":"Requires query when true. Find all whitespace-separated literal terms in the same statement, ignoring case and order. Incompatible with any_term. Keep this flag when continuing or opening an item."},
-                    "any_term":{"type":"boolean","default":false,"description":"Use only when the user explicitly requests any-term matching. Never enable as a fallback. Requires query and is incompatible with all_terms. Match any whitespace-separated literal case-insensitively. Keep this flag for detail and continuation."},
-                    "view":{"type":"string","enum":["active","marked","review","all","changes"],"description":"Defaults to all with item or query, changes with catch_up or reason, otherwise active. Active hides current marks. Marked shows items with personal marks. Review shows items with new evidence or expired snoozes. All includes verified and decided items. Changes shows follow-ups since the last CLI checkpoint without advancing it."},
-                    "item":{"type":"string","pattern":"^i1-[0-9a-f]{24}-[0-9a-f]{24}$","description":"Read the chronological evidence for this exact item ID. Use the same project and scan scope. Includes marked and closed items by default. Use cursor to continue, never summary."},
-                    "compact":{"type":"boolean","default":false,"description":"Page through every matching item with a short preview, evidence count and full ID. Keep compact for subsequent pages. Incompatible with summary or item."},
-                    "show_ids":{"type":"boolean","default":false,"description":"Show item IDs for reading a single history. Compact lists, summaries and item histories already show them."},
-                    "summary":{"type":"boolean","default":false,"description":"Show counts, priority follow-ups and representative quotes for the entire filtered result. Omit summary for the full list. Incompatible with cursor."},
-                    "catch_up":{"type":"boolean","default":false,"description":"Include changed sessions beyond the recent window, grouping before pagination. Requires session fingerprints from a CLI checkpoint. Implies changes."},
-                    "reason":{"type":"string","enum":["new_item","new_pending","user_update","updated","due"],"description":"Only include changes of this kind. Requires a checkpoint and implies changes."},
-                    "deep":{"type":"boolean","default":false,"description":"Default to 64 sessions and 6000 tokens. Explicit limits take precedence."},
-                    "cursor":{"type":"string","minLength":1,"description":"Continue with the same project, query, all_terms, any_term, item, compact mode, view, state, catch_up, reason, filters and session limit. Copy the continuation cursor exactly."},
-                    "limit":{"type":"integer","minimum":1,"maximum":64,"description":"Recent session window (default 24, or 64 with deep). Also controls the database batch size with catch_up."},
-                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Estimated text budget (default 2000, or 6000 with deep)"},
-                    "force_gate":{"type":"boolean","description":"Only when explicitly requested by the user"}
+                    "cwd":project,
+                    "since":since,
+                    "agent":{"type":"string"},
+                    "state":{"type":"string","enum":["pending","changed","reported_done","uncertain","verified","decided"]},
+                    "query":{"type":"string","minLength":1,"maxLength":128,"description":"Single-line literal phrase, case insensitive. Term modes split on whitespace within one statement."},
+                    "all_terms":{"type":"boolean","default":false,"description":"All terms in any order. Requires query."},
+                    "any_term":{"type":"boolean","default":false,"description":"Only on explicit user request, never as fallback. Requires query, excludes all_terms."},
+                    "view":{"type":"string","enum":["active","marked","review","all","changes"],"description":"Default active, all with item or query. catch_up or reason imply changes and require a CLI checkpoint."},
+                    "item":{"type":"string","pattern":"^i1-[0-9a-f]{24}-[0-9a-f]{24}$","description":"Open history by ID. Keep scope, query and term mode. Drop list cursor."},
+                    "compact":{"type":"boolean","default":false,"description":"Page through previews with IDs"},
+                    "show_ids":{"type":"boolean","default":false},
+                    "summary":{"type":"boolean","default":false,"description":"Counts and priorities. No cursor."},
+                    "catch_up":{"type":"boolean","default":false,"description":"Include older changed sessions using checkpoint fingerprints"},
+                    "reason":{"type":"string","enum":["new_item","new_pending","user_update","updated","due"]},
+                    "deep":{"type":"boolean","default":false,"description":"Raises defaults from 24 sessions/2000 tokens to 64/6000"},
+                    "cursor":cursor,
+                    "limit":{"type":"integer","minimum":1,"maximum":64,"description":"Recent sessions or catch_up batch size"},
+                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000},
+                    "force_gate":gate
                 },
                 "required":["cwd"], "additionalProperties":false
             }
         },
         {
             "name": "engram_show",
-            "description": "Inspect a specific historical session with an estimated token budget (up to 6000) and rule-based redaction.",
+            "description": "Inspect a redacted session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string", "description": "Full session ID, canonical ID, or unique prefix" },
-                    "mode": { "type": "string", "enum": ["summary", "conclusions", "full", "timeline"], "description": "Defaults to timeline with at, summary otherwise" },
-                    "query": { "type": "string", "description": "Optional keywords to highlight and locate matching turns first in full or timeline mode" },
-                    "at": { "type": "string", "minLength": 1, "description": "Open a timeline reference such as 'assistant #2 @ char 40' or 'prompt #0 @ char 0', optionally with its ~checksum. Omit query and use only timeline mode." },
-                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 6000, "description": "Estimated token budget (default 1500, capped at 6000)" },
-                    "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user" }
+                    "session_id": { "type": "string", "description": "Session ID, canonical ID or unique prefix" },
+                    "mode": { "type": "string", "enum": ["summary", "conclusions", "full", "timeline"], "description": "Default summary, timeline with at" },
+                    "query": { "type": "string", "description": "Prioritize matches in full or timeline mode" },
+                    "at": { "type": "string", "minLength": 1, "description": "Copy reference verbatim. Timeline only, omit query." },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 6000, "default": 1500 },
+                    "force_gate": gate
                 },
                 "required": ["session_id"],
                 "additionalProperties": false
@@ -603,15 +611,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_read_topic",
-            "description": "Read a multi-label wiki topic page while honoring its measured read_hint (page/either/grep) and estimated token budget.",
+            "description": "Read a wiki page by topic name or slug.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string", "description": "Required non-empty topic name or slug" },
-                    "filter_query": { "type": "string", "description": "Optional filter keywords for either/grep pages" },
-                    "force_full": { "type": "boolean", "description": "Force full page read ONLY when explicitly requested by the user" },
-                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Estimated token budget (default 3000, capped at 5000)" },
-                    "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user" }
+                    "topic": { "type": "string", "minLength": 1 },
+                    "filter_query": { "type": "string", "description": "Keywords for either/grep pages" },
+                    "force_full": { "type": "boolean", "description": "Full page only on explicit user request" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 3000 },
+                    "force_gate": gate
                 },
                 "required": ["topic"],
                 "additionalProperties": false
@@ -619,13 +627,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "engram_related",
-            "description": "Traverse the local entity/topic co-occurrence graph to discover related technologies, topics, and shared sessions.",
+            "description": "Find related topics, entities and shared sessions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "entity": { "type": "string", "description": "Required non-empty entity or topic name" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max edges to return (default 10, max 50)" },
-                    "force_gate": { "type": "boolean", "description": "Bypass dormant gate check ONLY when explicitly requested by the user" }
+                    "entity": { "type": "string", "minLength": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "force_gate": gate
                 },
                 "required": ["entity"],
                 "additionalProperties": false
@@ -1018,7 +1026,7 @@ fn dispatch_tool(
             let agent = opt_str(args, "agent")?;
             let cwd = opt_str(args, "cwd")?;
             let tag = opt_str(args, "tag")?;
-            let limit = opt_u64_positive(args, "limit", 6)?.clamp(1, 20) as usize;
+            let limit = opt_u64_positive(args, "limit", 1)?.clamp(1, 20) as usize;
             let offset = opt_u64_nonneg(args, "offset", 0)?;
             if offset > 500 {
                 return Err(RpcError::new(
@@ -1051,6 +1059,14 @@ fn dispatch_tool(
                 use_synonyms,
                 force_gate,
             };
+            if limit == 1 {
+                return Ok(
+                    match recall::search_preview(cfg, kb_root, &opts, MAX_SEARCH_REPORT_TOKENS) {
+                        Ok(report) => text_ok(report),
+                        Err(e) => text_err(format!("search failed: {e}")),
+                    },
+                );
+            }
             let t0 = Instant::now();
             match recall::run_search(cfg, kb_root, &opts) {
                 Ok((hits, primary, synonyms)) => {

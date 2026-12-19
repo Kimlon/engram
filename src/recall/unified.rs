@@ -2,11 +2,11 @@
 //! the project or relaxes a phrase after an empty result.
 use super::{
     decision_page, enforce_token_budget, filtered_inbox_page, inbox_defaults, project_brief,
-    run_search, InboxFilter, InboxQuery, IndexSnapshot, SearchOptions,
+    search, InboxFilter, InboxQuery, IndexSnapshot, SearchMode, SearchOptions,
 };
 use crate::builder::{format_ymd, KbReadLock};
 use crate::config::Config;
-use crate::extract::{budget_prefix, est_tokens};
+use crate::extract::est_tokens;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::path::Path;
@@ -193,7 +193,7 @@ impl Request {
             Intent::Decisions => ("历史决策 · decisions\n", 6),
             Intent::Inbox => ("项目待办 · inbox --summary\n", inbox_defaults(false).0),
             Intent::Memory => ("长期记忆 · memory list\n", 0),
-            Intent::Search => ("历史检索 · search\n", 5),
+            Intent::Search => ("", 1),
             Intent::Auto => unreachable!(),
         };
         let opts = SearchOptions {
@@ -245,43 +245,7 @@ impl Request {
                     };
                     filtered_inbox_page(cfg, root, &opts, budget, filter, None)?.render(budget)
                 }
-                Intent::Search => {
-                    let mut body = IndexSnapshot::read(cfg, root)?.notice();
-                    let (hits, _, _) = run_search(cfg, root, &opts)?;
-                    if hits.is_empty() {
-                        body.push_str("当前项目未命中。\n")
-                    }
-                    for h in hits {
-                        let reference = h.reference.as_deref().unwrap_or("无精确引用");
-                        let label = format!(
-                            "{} · {} · {}\n",
-                            format_ymd(h.end),
-                            h.canonical_id,
-                            reference
-                        );
-                        let snippet = if h.snippet.is_empty() {
-                            &h.title
-                        } else {
-                            &h.snippet
-                        };
-                        let remaining =
-                            budget.saturating_sub(est_tokens(&body) + est_tokens(&label) + 3);
-                        if remaining < 8 {
-                            if est_tokens(&body) + 8 <= budget {
-                                body.push_str("其余略。\n")
-                            }
-                            break;
-                        }
-                        let quote = budget_prefix(snippet, remaining.min(220));
-                        body.push_str(&label);
-                        body.push_str(quote);
-                        if quote.len() < snippet.len() {
-                            body.push('…')
-                        }
-                        body.push('\n');
-                    }
-                    body
-                }
+                Intent::Search => search_preview(cfg, root, &opts, budget)?,
             }
         };
         Ok(Answer {
@@ -289,4 +253,58 @@ impl Request {
             text: enforce_token_budget(&format!("{header}{body}"), self.budget),
         })
     }
+}
+
+/// One evidence item, with continuation only when another hit exists.
+/// Keep the same scope and ordering as an explicit multi-hit search.
+pub fn search_preview(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    budget: usize,
+) -> Result<String> {
+    let mut text = String::from("历史检索 · search\n");
+    text.push_str(&IndexSnapshot::read(cfg, root)?.notice());
+    let page = search(cfg, root, opts, SearchMode::Preview)?;
+    let Some(hit) = page.hits.first() else {
+        text.push_str(if opts.offset > 0 {
+            "本页未命中。\n"
+        } else if opts.cwd.is_some() {
+            "当前项目未命中。\n"
+        } else {
+            "未命中。\n"
+        });
+        return Ok(enforce_token_budget(&text, budget));
+    };
+    if !hit.cwd.is_empty() && (opts.cwd.is_none() || hit.original_cwd.is_some()) {
+        let note = if hit.original_cwd.is_some() {
+            "（手动指定）"
+        } else {
+            ""
+        };
+        text.push_str(&format!("cwd: {}{note}\n", hit.cwd));
+    }
+    if page.has_more {
+        let next = opts.offset + 1;
+        if next <= 500 {
+            text.push_str(&format!("更多：同条件 engram_search offset={next}, limit=4（CLI --offset {next} --limit 4）\n"));
+        } else {
+            text.push_str(&format!(
+                "更多：同条件 engram search --offset {next} --limit 4\n"
+            ));
+        }
+    }
+    let reference = hit.reference.as_deref().unwrap_or("无精确引用");
+    let quote = if hit.snippet.is_empty() {
+        &hit.title
+    } else {
+        &hit.snippet
+    };
+    text.push_str(&format!(
+        "{} · {} · {}\n{quote}\n",
+        format_ymd(hit.end),
+        hit.canonical_id,
+        reference
+    ));
+    Ok(enforce_token_budget(&text, budget))
 }

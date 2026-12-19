@@ -217,14 +217,146 @@ fn bilingual_queries_rank_both_concepts_ahead_of_six_partial_matches() {
                 "{query}"
             );
         }
-        // Leave limit unset. Count known fixture IDs to avoid coupling to report formatting.
-        let report = archive.mcp("engram_search", json!({"cwd":cwd, "query":cn}));
+        let preview = archive.mcp("engram_search", json!({"cwd":cwd, "query":cn}));
+        assert!(
+            preview.contains(&target) && preview.contains("offset=1"),
+            "{preview}"
+        );
+        assert!(!preview.contains("-noise-"), "{preview}");
+        // Explicit limits still return the full list, in the original order.
+        let report = archive.mcp("engram_search", json!({"cwd":cwd, "query":cn, "limit":6}));
         assert!(report.contains(&target), "{report}");
         let others = (0..6)
             .filter(|i| report.contains(&format!("codex:{name}-noise-{i}")))
             .count();
         assert_eq!(others, 5, "{report}");
     }
+}
+
+#[test]
+fn keyword_previews_continue_in_scope_without_duplicating_or_skipping_hits() {
+    let cwd = "/work/notes";
+    let query = "LarchPreview";
+    let archive = Archive::build(|src| {
+        for i in 0..7 {
+            session(
+                src,
+                &format!("note-{i}"),
+                cwd,
+                &[
+                    ("user", "Review LarchPreview"),
+                    ("assistant", "LarchPreview is ready."),
+                ],
+            );
+        }
+        session(
+            src,
+            "elsewhere",
+            "/work/other",
+            &[("user", "Review LarchPreview")],
+        );
+    });
+    let list = archive.cli_json(&["search", query, "--cwd", cwd]);
+    let hits = list["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 6);
+    let id = |i: usize| hits[i]["canonical_id"].as_str().unwrap();
+    let reference = hits[0]["reference"].as_str().unwrap();
+    for text in [
+        archive.cli(&["search", query, "--cwd", cwd]),
+        archive.mcp("engram_search", json!({"cwd":cwd,"query":query})),
+        archive.mcp(
+            "engram_recall",
+            json!({"cwd":cwd,"query":query,"intent":"search"}),
+        ),
+    ] {
+        assert!(text.contains(id(0)) && text.contains(reference), "{text}");
+        assert!(
+            text.contains("offset=1") && text.contains("--offset 1"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(id(1)) && !text.contains("codex:elsewhere"),
+            "{text}"
+        );
+    }
+    for text in [
+        archive.cli(&[
+            "search", query, "--cwd", cwd, "--offset", "1", "--limit", "4",
+        ]),
+        archive.mcp(
+            "engram_search",
+            json!({"cwd":cwd,"query":query,"offset":1,"limit":4}),
+        ),
+    ] {
+        assert!(
+            !text.contains(id(0)) && !text.contains(id(5)) && !text.contains("codex:elsewhere"),
+            "{text}"
+        );
+        let positions: Vec<_> = (1..5).map(|i| text.find(id(i)).unwrap()).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{text}");
+    }
+    for off in [6, 7] {
+        let last = archive.mcp(
+            "engram_search",
+            json!({"cwd":cwd,"query":query,"offset":off}),
+        );
+        assert!(
+            !last.contains("offset=") && !last.contains("codex:elsewhere"),
+            "{last}"
+        );
+        assert_eq!(last.contains("未命中"), off == 7, "{last}");
+    }
+}
+
+#[test]
+fn cross_project_literal_beats_distributed_matches_and_quotes_the_right_turn() {
+    let query = "升级后保留原有文件";
+    let original = "请在升级后保留原有文件和目录权限。";
+    let archive = Archive::build(|src| {
+        session(
+            src,
+            "original",
+            "/work/studio",
+            &[
+                ("user", original),
+                ("assistant", "目录是 src/bin/main.rs，版本 v2.7.4。"),
+            ],
+        );
+        for i in 0..8 {
+            session(
+                src,
+                &format!("partial-{i}"),
+                "/work/other",
+                &[
+                    ("user", "升级文件，保留原有权限。"),
+                    ("assistant", "升级后，请保留文件，检查原有权限。"),
+                ],
+            );
+        }
+    });
+    let hits = archive.cli_json(&["search", query]);
+    let hit = &hits["hits"][0];
+    assert_eq!(hit["canonical_id"], "codex:original");
+    assert_eq!(hit["match_field"], "prompt");
+    assert_eq!(hit["snippet"], original);
+    let reference = hit["reference"].as_str().unwrap();
+    let preview = archive.mcp("engram_search", json!({"query":query}));
+    assert!(
+        preview.contains(original)
+            && preview.contains(reference)
+            && preview.contains("/work/studio"),
+        "{preview}"
+    );
+    let verified = archive.mcp(
+        "engram_show",
+        json!({"session_id":"codex:original","at":reference}),
+    );
+    assert!(verified.contains(original), "{verified}");
+    let scoped = archive.mcp("engram_search", json!({"cwd":"/work/other","query":query}));
+    assert!(
+        !scoped.contains("codex:original") && !scoped.contains(original),
+        "{scoped}"
+    );
 }
 
 #[test]
