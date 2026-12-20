@@ -4,7 +4,7 @@ use super::context::{marker, message};
 use super::enforce_token_budget;
 use crate::builder::KbReadLock;
 use crate::db::{Database, SourceRecordRow};
-use crate::extract::{budget_prefix, est_tokens};
+use crate::extract::{budget_prefix, est_tokens, sentence_spans};
 use crate::model::{Phase, Role, Turn};
 use crate::redact::Redactor;
 use anyhow::{anyhow, ensure, Result};
@@ -70,6 +70,18 @@ struct Target<'a> {
 impl Reference {
     pub(crate) fn valid_for(&self, rec: &SourceRecordRow) -> bool {
         self.check.is_some() && self.resolve(rec).is_ok()
+    }
+
+    /// Only a verified user quote at the start of a sentence can suppress
+    /// another suggestion. Never infer a quote from an adjacent message.
+    pub(super) fn prompt_sentence<'a>(&self, rec: &'a SourceRecordRow) -> Option<&'a str> {
+        if self.role != Role::Prompt || self.check.is_none() {
+            return None;
+        }
+        let target = self.resolve(rec).ok()?;
+        sentence_spans(target.text)
+            .into_iter()
+            .find_map(|(pos, text)| (pos == target.byte).then_some(text))
     }
 
     pub(super) fn verifies(&self, rec: &SourceRecordRow, origin: Turn, quote: &str) -> bool {

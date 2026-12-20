@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 2.1.0
+version: 2.3.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
@@ -42,8 +42,10 @@ when_to_use: 回顾旧项目、查历史记录或调整会话归属时。
 
 禁止让模型读取原始 JSONL/SQLite 日志。不要改写自动生成的 `wiki/` 页面。
 
-- `engram memory suggest` 的候选须用户确认。变更记忆、绑定、个人标记或检查点前说明范围和影响，用户明确授权后才用 CLI 操作。只在用户要求时用 `engram feedback` 记录反馈。
+- `engram memory suggest` 按复现情况排列候选，先核对 `evidence` 中的用户原话。`--rules` 只读对照 `AGENTS.md` 或用 `--target` 指定的 `SKILL.md`，不自动唤醒休眠库。记忆候选和修订建议均须用户确认，禁止自动应用。
+- 保存记忆可用 `--decay-type` 说明可能失效的原因，不明时用 `unknown`，不猜期限。优先用代码或可执行检查防止错误复发。用户确认后才用 `engram memory enforce` 绑定目标并折叠规则。用 `engram memory list` 查完整记录，目标有变化时重新核对。指纹未变不能证明测试通过。
+- 变更记忆、绑定、个人标记或检查点前说明范围和影响，用户明确授权后才用 CLI 操作。只在用户要求时用 `engram feedback` 记录反馈。
 - 隐私变更先用 `engram privacy` 预览，明确授权后才加 `--apply`。遗忘不删除原始日志或外部备份。
-- 升级前用 `engram backup <新目录>`、`engram upgrade-check` 核对差异。只恢复到新目录，禁止自动启用 `--allow-prune`。
+- 升级前用 `engram backup <新目录>`、`engram upgrade-check` 核对差异。启用非默认衰减类型或绑定约束前，先更新共用此库的客户端，旧程序会拒读格式 2 的记忆文件。只恢复到新目录，禁止自动启用 `--allow-prune`。
 
 按需查 `references/commands.md`（命令与参数）、`references/clients.md`（客户端与来源）。

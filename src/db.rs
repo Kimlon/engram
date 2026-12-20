@@ -232,6 +232,26 @@ impl Database {
         Self::open_readonly_at_path(&db_path)
     }
 
+    /// A normal read-only SQLite connection can create -wal and -shm.
+    /// Only the shared archive lock and a quiet database allow an immutable
+    /// read. A live journal may contain newer committed data.
+    pub(crate) fn open_snapshot(kb_root: &Path, lock: &crate::builder::KbReadLock) -> Result<Self> {
+        let path = kb_root.join("_system/engram.db");
+        if lock.is_held()
+            && path.to_str().is_some()
+            && path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && !path.with_extension("db-wal").try_exists()?
+            && !path.with_extension("db-shm").try_exists()?
+            && !path.with_extension("db-journal").try_exists()?
+        {
+            return Ok(Self {
+                conn: open_immutable_uri(&path)?,
+                path,
+            });
+        }
+        Self::open_readonly_at_path(&path)
+    }
+
     pub fn open_readonly_at_path(db_path: &Path) -> Result<Self> {
         if !db_path.exists() {
             bail!(

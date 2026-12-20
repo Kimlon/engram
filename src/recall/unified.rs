@@ -1,8 +1,8 @@
 //! One project-scoped request. The selected route is visible and never widens
 //! the project or relaxes a phrase after an empty result.
 use super::{
-    decision_page, enforce_token_budget, filtered_inbox_page, inbox_defaults, project_brief,
-    search, InboxFilter, InboxQuery, IndexSnapshot, SearchMode, SearchOptions,
+    context::brief_with_memories, decision_page, enforce_token_budget, filtered_inbox_page,
+    inbox_defaults, search, InboxFilter, InboxQuery, IndexSnapshot, SearchMode, SearchOptions,
 };
 use crate::builder::{format_ymd, KbReadLock};
 use crate::config::Config;
@@ -233,29 +233,24 @@ impl Request {
         } else {
             match self.intent {
                 Intent::Auto => unreachable!(),
-                Intent::Memory => super::memories::confirmed(
-                    cfg,
-                    root,
-                    opts.cwd.as_deref().unwrap(),
-                    &opts.query,
-                    budget,
-                    false,
-                )?,
-                Intent::Resume => {
-                    let memory = if budget >= 360 {
-                        super::memories::confirmed(
-                            cfg,
-                            root,
-                            opts.cwd.as_deref().unwrap(),
-                            &opts.query,
-                            budget / 3,
-                            true,
-                        )?
+                Intent::Memory | Intent::Resume => {
+                    let cwd = opts.cwd.as_deref().unwrap();
+                    let records = crate::memory::list(cfg, root, cwd)?;
+                    if self.intent == Intent::Memory {
+                        super::memories::confirmed(&records, cwd, &opts.query, budget, false)
                     } else {
-                        String::new()
-                    };
-                    let left = budget.saturating_sub(est_tokens(&memory));
-                    memory + &project_brief(cfg, root, &opts, left)?.render(left)
+                        let memory = if budget >= 360 {
+                            super::memories::confirmed(&records, cwd, &opts.query, budget / 3, true)
+                        } else {
+                            String::new()
+                        };
+                        let left = budget.saturating_sub(est_tokens(&memory));
+                        // Use the same inspection even when the budget skips
+                        // the memory section. A brief can quote the same rule.
+                        memory
+                            + &brief_with_memories(cfg, root, &opts, left, Some(&records))?
+                                .render(left)
+                    }
                 }
                 Intent::Decisions => {
                     decision_page(cfg, root, &opts, budget, false, None)?.render(budget)

@@ -7,8 +7,14 @@ use crate::config::Config;
 use crate::db::{Database, SourceRecordRow};
 use crate::extract::{budget_prefix, est_tokens, sentence_spans};
 use crate::inspect::{self, Snapshot};
+use crate::memory::Record;
 use crate::model::{Phase, Role, Turn};
-use crate::recall::{decisions::relevant, reference::seal, Workspace};
+use crate::recall::{
+    decisions::relevant,
+    memories::{normalize, FoldedQuotes},
+    reference::seal,
+    Workspace,
+};
 use crate::redact::Redactor;
 use anyhow::Result;
 use chrono::{Local, TimeZone};
@@ -19,12 +25,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// A short, direct user statement can suggest a durable memory. These are
-/// leads for manual review only. Never apply a candidate as an instruction.
-pub fn candidate_kind(text: &str) -> Option<&'static str> {
+// Apply the same exclusions to repeated corrections and durable statements.
+pub(in crate::recall) fn direct_statement(text: &str) -> bool {
     static SKIP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)[?？\r\n]|^[>"'“「『]|(?:吗|么|呢)[。！]?$|是否|要不要|能不能|可不可以|这次|这轮|本次|临时|暂时|举例|示例|例如|比如|假设|如果|不用记|不要记|不必记|无需记|忘掉|忘记|(?:^|\b)(?:example|if|this time|for now|temporarily|forget)\b"#).unwrap()
     });
+    (4..=360).contains(&text.chars().take(361).count())
+        && !text.contains('`')
+        && !SKIP.is_match(text)
+}
+
+/// A short, direct user statement can suggest a durable memory. These are
+/// leads for manual review only. Never apply a candidate as an instruction.
+pub fn candidate_kind(text: &str) -> Option<&'static str> {
     static DURABLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)以后|今后|往后|始终|长期|一直|默认|每次|每当|一律|保持手动|继续(?:保持|使用|保留|沿用)|务必|必须|禁止|不得|不允许|只允许|请记住|记住这|项目约定|我(?:的)?(?:更)?(?:偏好|喜欢|习惯|不喜欢)|\b(?:always|never|from now on|by default|each time|every time|i prefer|keep using|remember that|must)\b").unwrap()
     });
@@ -36,14 +49,12 @@ pub fn candidate_kind(text: &str) -> Option<&'static str> {
             r"(?i)踩坑|教训|曾经|曾导致|会导致|会丢失|防止|避免|\b(?:pitfall|avoid|causes?)\b",
             r"(?i)偏好|喜欢|习惯|回复|回答|请用中文|请用英文|\b(?:i prefer|reply|respond)\b",
             r"(?i)每次|每当|流程|先.{1,32}再|(?:提交|修改|改完|构建|测试|完成)(?:后|前)|\b(?:each time|every time|after|before|workflow)\b",
+            r"(?i)始终|一律|务必|必须|禁止|不得|不允许|只允许|\b(?:never|must|always)\b",
             r"(?i)决定|采用|使用|选用|保留|沿用|改用|选型|\b(?:use|using|adopt|decided|retain)\b",
         ]).unwrap()
     });
     let text = text.trim();
-    if !(4..=360).contains(&text.chars().take(361).count())
-        || text.contains('`')
-        || SKIP.is_match(text)
-    {
+    if !direct_statement(text) {
         return None;
     }
     if BACKGROUND.is_match(text) {
@@ -56,7 +67,7 @@ pub fn candidate_kind(text: &str) -> Option<&'static str> {
         Some(0) => "pitfall",
         Some(1) => "preference",
         Some(2) => "workflow",
-        Some(3) => "decision",
+        Some(4) => "decision",
         _ => "rule",
     })
 }
@@ -214,6 +225,7 @@ fn anchor(
     rec: &SourceRecordRow,
     mut evidence: Evidence,
     matches: &impl Fn(&str) -> bool,
+    hidden: &HashSet<&str>,
 ) -> Option<BriefItem> {
     let mut quote = evidence.text.as_str();
     if evidence.kind == "match" {
@@ -237,6 +249,30 @@ fn anchor(
     if turn.phase == Phase::Commentary || text.starts_with("[external_agent_tool_") {
         return None;
     }
+    let mut byte = text.find(quote)?;
+    if turn.role == Role::Prompt && !hidden.is_empty() {
+        // A request or search excerpt may overlap the same sentence as a
+        // user note. Keep unrelated instructions verbatim with their own
+        // offset, never join text from opposite sides of a folded sentence.
+        let folded = |s: &str| hidden.contains(normalize(s).as_str());
+        if folded(text) || folded(quote) {
+            return None;
+        }
+        let end = byte + quote.len();
+        let start = byte;
+        let spans = sentence_spans(text);
+        let overlap = |(pos, s): &(usize, &str)| *pos < end && start < pos + s.len();
+        if spans
+            .iter()
+            .filter(|span| overlap(span))
+            .any(|(_, s)| folded(s))
+        {
+            (byte, quote) = spans
+                .into_iter()
+                .filter(|(pos, s)| *pos >= start && pos + s.len() <= end)
+                .find(|(_, s)| !folded(s) && matches(s))?;
+        }
+    }
     // A reply or artifact can belong to the matching exchange without
     // repeating its subject. Do not inherit across user messages.
     if !matches(quote) {
@@ -251,7 +287,6 @@ fn anchor(
             }
         }
     }
-    let byte = text.find(quote)?;
     let offset = text[..byte].chars().count();
     let location = format!("{} #{} @ char {offset}", turn.label(), turn.index);
     let date = turn
@@ -277,6 +312,16 @@ pub fn project_brief(
     opts: &SearchOptions,
     budget: usize,
 ) -> Result<ProjectBrief> {
+    brief_with_memories(cfg, root, opts, budget, None)
+}
+
+pub(in crate::recall) fn brief_with_memories(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    budget: usize,
+    records: Option<&[Record]>,
+) -> Result<ProjectBrief> {
     let (lock, hits, terms, snapshot) = context_selection(cfg, root, opts, budget)?;
     let groups = if terms.is_empty() {
         Vec::new()
@@ -285,7 +330,11 @@ pub fn project_brief(
         tokenizer.concepts(&tokenizer.expand_query(&opts.query), opts.use_synonyms)
     };
     let matches = |text: &str| terms.first().is_none_or(|raw| relevant(&groups, raw, text));
-    let db = Database::open_readonly(root)?;
+    let db = Database::open_snapshot(root, &lock)?;
+    let folded = match records {
+        Some(records) => FoldedQuotes::from_records(&db, records)?,
+        None => FoldedQuotes::load(cfg, root, &db, opts.cwd.as_deref().unwrap())?,
+    };
     let mut quotes = Vec::new();
     for hit in &hits {
         let Some(session) = db.get_session_by_id_or_prefix(&hit.canonical_id)? else {
@@ -294,11 +343,14 @@ pub fn project_brief(
         let Some(rec) = db.load_winning_source_record(&hit.canonical_id)? else {
             continue;
         };
+        let hidden = folded.in_project(cfg, &hit.cwd);
         quotes.extend(
             candidates(&session, &rec, &terms)
                 .into_iter()
-                .chain(user_notes(&rec, &matches))
-                .filter_map(|e| anchor(&rec, e, &matches)),
+                .chain(user_notes(&rec, &|s| {
+                    matches(s) && (hidden.is_empty() || !hidden.contains(normalize(s).as_str()))
+                }))
+                .filter_map(|e| anchor(&rec, e, &matches, &hidden)),
         );
     }
     drop(db);

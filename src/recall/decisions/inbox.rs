@@ -659,7 +659,7 @@ fn scan(
 // Both kinds of personal writes resolve the scope under the build lock.
 fn write_guard(root: &Path, force: bool) -> Result<KbLockGuard> {
     let guard = KbLockGuard::acquire(root)?;
-    match check_gate_locked(root, force) {
+    match check_gate_locked(root, force, None) {
         GateCheck::Allowed => Ok(guard),
         GateCheck::Corrupt(reason)
         | GateCheck::Uninitialized(reason)

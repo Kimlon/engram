@@ -154,6 +154,66 @@ fn confirmed_memory_and_privacy_survive_restore_and_forced_rebuild() {
 }
 
 #[test]
+fn restored_enforcement_uses_the_live_target_and_is_purged_with_its_source() {
+    let a = Archive::new();
+    let path = a.0.path().join("reader/check.rs");
+    fs::write(&path, "fn manual_only() {}").unwrap();
+    let edit = |args: &[&str]| {
+        a.json(
+            "primary",
+            &[&["memory", "--cwd", "reader"][..], args].concat(),
+        )
+    };
+    let suggestions = edit(&["suggest"]);
+    let at = suggestions[0]["reference"].as_str().unwrap();
+    let saved = edit(&[
+        "add",
+        "manual",
+        RULE,
+        "--kind",
+        "rule",
+        "--decay-type",
+        "decision",
+        "--session",
+        KEEP,
+        "--at",
+        at,
+    ]);
+    let linked = edit(&[
+        "enforce",
+        saved["id"].as_str().unwrap(),
+        "--kind",
+        "test",
+        "--target",
+        "check.rs",
+        "--symbol",
+        "manual_only",
+    ]);
+    let snapshot = a.snapshot();
+    a.restore(&snapshot);
+    let restored = a.0.path().join("restored/_system/memory.json");
+    let bytes = fs::read(&restored).unwrap();
+    let check = a.json("restored", &["upgrade-check"]);
+    assert_eq!(check["ready"], true, "{check}");
+    assert_eq!(check["migration_required"], false);
+    a.cli("restored", &["build", "--force", "--quiet"]);
+    let list = ["memory", "list", "--cwd", "reader"];
+    assert_eq!(a.json("restored", &list), json!([linked]));
+    let recall = ["recall", "--intent", "memory", "--cwd", "reader"];
+    assert!(!a.cli("restored", &recall).contains(RULE));
+    fs::remove_file(path).unwrap();
+    assert!(a.cli("restored", &recall).contains(RULE));
+    assert_eq!(fs::read(&restored).unwrap(), bytes);
+    a.cli("restored", &["privacy", "forget", KEEP, "--apply"]);
+    assert_eq!(a.json("restored", &list), json!([]));
+    assert!(!fs::read_to_string(&restored).unwrap().contains("check.rs"));
+    assert_eq!(
+        fs::read(a.0.path().join("primary/_system/memory.json")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn feedback_counts_only_explicit_reports_and_restores_independently() {
     let a = Archive::new();
     let feedback = ["feedback"];

@@ -9,7 +9,7 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**[2.1.0](https://github.com/Kimlon/engram/releases/tag/v2.1.0)** 可以只查自己的提问或助手的答复，定位长回复中间的原话，核对项目迁移前的旧目录。从 2.0.x 升级后运行一次 `engram build` 即可增量刷新。[查看升级步骤](#从旧版升级)
+**[Engram 2.3.0](https://github.com/Kimlon/engram/releases/tag/v2.3.0)** 优先列出跨会话重复出现的[记忆候选](#项目长期记忆)，并提供项目规则和 Skill 的只读修订建议。你可以记录记忆可能失效的原因，折叠已由代码或测试落实的规则。目标文件有变化时，Engram 会重新显示仍然有效的规则，提醒你复核。[下载预编译程序](#下载预编译程序) · [查看升级步骤](#从旧版升级)
 
 ```bash
 # 建库后，在项目根目录运行
@@ -45,6 +45,7 @@ engram search "SQLITE_BUSY" --cwd .
 | --- | --- | --- |
 | 换了客户端，继续当前项目 | `engram recall` | `engram_recall`，传项目根目录 `cwd` |
 | 追查某个方案为什么被替换 | `engram decisions "缓存策略"` | `engram_decisions` |
+| 核对反复纠正的问题是否已写进项目规则 | `engram memory suggest --rules --since 30d` | 仅 CLI |
 | 检查哪些工作仍待验证 | `engram inbox --summary` | `engram_inbox`，传 `summary=true` |
 | 只查当前项目里助手的答复 | `engram search "SQLITE_BUSY" --cwd . --role assistant` | `engram_search`，传项目目录、查询词和 `role="assistant"` |
 | 只记得报错，不确定在哪个项目 | `engram search "SQLITE_BUSY"` | 确认需要跨项目后，调用 `engram_search` 并省略 `cwd` |
@@ -113,17 +114,17 @@ engram search "SQLITE_BUSY" --cwd .
 
 在 [GitHub Releases](https://github.com/Kimlon/engram/releases) 查看平台验证情况，下载对应压缩包和同版本的 `SHA256SUMS.txt`。已有旧版时，先看[升级步骤](#从旧版升级)。
 
-| 平台 | 压缩包文件名后缀 |
+| 平台 | 压缩包文件名后缀或下载说明 |
 | --- | --- |
 | macOS Apple Silicon | `aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `x86_64-apple-darwin.tar.gz` |
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `x86_64-pc-windows-msvc.zip` |
+| Windows x64 | [请先查看该版本的发布说明](https://github.com/Kimlon/engram/releases/tag/v2.3.0) |
 
-以下示例适用于 macOS Apple Silicon。在下载目录中核对对应文件的 SHA-256，显示 `OK` 后再解压。其他平台请使用表中对应的文件名。Linux 可用 `sha256sum`，Windows 可用 PowerShell 的 `Get-FileHash` 核对压缩包，再将解压目录加入 `PATH`。
+以下以 [2.3.0](https://github.com/Kimlon/engram/releases/tag/v2.3.0) 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.1.0-aarch64-apple-darwin.tar.gz
+archive=engram-v2.3.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -139,11 +140,9 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。以下命令检出与发布包相同的源码，预期输出 `engram 2.1.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在本地 2.3.0 源码根目录运行以下命令，预期输出 `engram 2.3.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
-git clone --branch v2.1.0 https://github.com/Kimlon/engram.git
-cd engram
 cargo build --release --locked
 ./target/release/engram --version
 ```
@@ -158,6 +157,16 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.1.0 升级到 2.3.0
+
+2.3.0 沿用 SQLite 结构版本 5，可直接读取旧记忆。2.2.0 是未单独发布的开发版，其中的记忆候选排序和只读规则审查功能已并入 2.3.0。以下步骤也适用于 2.2.0。
+
+1. 保留旧程序、配置和 Skill，用旧程序执行 `engram backup "$HOME/engram-backup-pre-2.3.0"`，备份到新目录。
+2. 在 2.3.0 解压目录中执行 `./engram upgrade-check`。从源码编译时，在仓库根目录执行 `./target/release/engram upgrade-check`。确认 `ready` 为真且会话差异符合预期。
+3. 更新共用此库的 CLI、各客户端的 `SKILL.md` 和 `references/`，重启 MCP 服务。若脚本读取 `memory suggest` 的输出，请核对[新增字段和排序变化](./references/commands.md#核对记忆候选和复现次数)。
+
+**旧程序会拒读格式 2 的记忆文件。** 读取不会改写 `_system/memory.json`。只有保存了非 `unknown` 的衰减类型或绑定了落实规则的文件时，才会写入格式 2，历史记录也计入。需要回退时，将升级前的备份恢复到新目录，供旧程序使用。
 
 ### 从 2.0.x 升级到 2.1.0
 
@@ -424,6 +433,7 @@ engram show "$session_id" --mode timeline --query "升级后保留原有文件" 
 | --- | --- | --- |
 | `search --json` | `hits[].canonical_id` | `hits[].reference`，能定位到正文时提供 |
 | `context --brief --json` | `items[].session_id` | `items[].reference` |
+| `memory suggest` 的每条证据 | `[].evidence[].session_id` | `[].evidence[].reference` |
 | `decisions --json`、`inbox --json` | `events[].session_id` | `events[].reference`。直达待办关键词命中处用 `events[].query_match.reference` |
 
 MCP 用 `engram_show(session_id=hit.canonical_id, at=hit.reference)`。`--at` 自动使用 `timeline`，不能与 `--query` 同用。校验失败时请重新检索，单纯追加消息不影响原引用。旧字段 `match_location` 和 `location` 仍可用，回查时会提示未校验。详见[精确回查](./references/commands.md#精确回查)。
@@ -432,12 +442,23 @@ MCP 用 `engram_show(session_id=hit.canonical_id, at=hit.reference)`。`--at` �
 
 ```bash
 engram memory suggest --cwd .
+engram memory suggest --rules --since 30d
+engram memory suggest --rules --target .agents/skills/example/SKILL.md
+```
+
+`suggest` 从项目最近 24 个会话各检查最近 16 条用户消息，归并相同短句后按优先级列出最多 20 条。近 30 天内至少有 3 条用户消息提及同一短句，且分属至少 2 个会话时，标为 `recommended`。你也可以核对只说过一次的明确约定。
+
+`--rules` 只看跨会话重复的规则、流程、踩坑经验和用户纠正。默认对照项目根目录的 `AGENTS.md`，可用 `--target` 选择项目内的规则或 Skill 文件。先[核对原话和建议差异](./references/commands.md#只读审查项目规则和-skill)，再决定是否修改。Engram 不会改写这些文件。
+
+确认要保留的记忆后，用 `add` 保存。
+
+```bash
 engram memory add storage "本项目继续使用 SQLite" --kind decision
 engram memory list
 engram recall --intent memory
 ```
 
-`suggest` 从项目最近 24 个会话各检查最近 16 条用户消息，最多列出 20 条候选，不自动写入。确认后用 `add` 保存，可加 `--session "$session_id" --at "$reference"` 关联项目内原话。同一项目的同一主题沿用同一个键，如上例的 `storage`。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。
+`add` 可加 `--session "$session_id" --at "$reference"` 关联项目内原话。同一项目的同一主题沿用同一个键，如上例的 `storage`。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。
 
 `engram memory list` 输出 JSON，列出全部记录和来源。`engram recall --intent memory` 只显示有效记忆，可按键或正文中的连续文字筛选。用 `recall` 接续项目时，预算充足就会留出最多约三分之一的篇幅给相关记忆。
 
@@ -453,7 +474,21 @@ engram recall --intent memory
 
 同一项目同一键有多个当前值时全部列为冲突。用 `engram memory confirm "$mid"` 选择其中一个或重新启用已撤销的记录，同键其他当前值转为已替代。已过期记忆须用 `replace` 明确修订。替代和确认保留历史，撤销不会让旧值自动复活。
 
-新增或修订可加 `--expires 2027-06-30`，有效至本地当天结束。还可以选择一个本地核实条件，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中，`--version-is 2.0.1` 核对项目清单版本。再次读取时重新检查。来源失效、目录离线、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。修订时重新指定所需的引用、到期日和条件，未指定的旧条件不会保留。
+新增或修订可用 [`--decay-type`](./references/commands.md#核实长期记忆) 说明记忆为什么可能失效。例如 `--decay-type dependency --version-is 2.0.1` 表示判断依赖项目版本，并要求清单版本等于 2.0.1。原因不明时默认 `unknown`，Engram 不会推算到期日。
+
+`--expires 2027-06-30` 表示有效至本地当天结束。还可选一个核实条件，除 `--version-is` 外，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中。再次读取时重新核实。来源失效、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。修订时重新指定所需的来源、衰减类型、期限和条件。
+
+#### 折叠已落实的规则
+
+遇到反复出现的问题，优先改进代码或 API，其次用测试、lint 或 CI 检查，最后再考虑补充文字规则。确认某条有效的 `rule` 或 `pitfall` 已有检查覆盖后，可[绑定对应文件](./references/commands.md#折叠已落实的规则)。以下以 Engram 仓库中的测试为例，`mid` 为该记忆的完整 ID。
+
+```bash
+engram memory enforce "$mid" --kind test --target tests/memory.rs --symbol expiration_and_file_checks_are_derived_at_read_time
+engram memory list
+engram lint --json
+```
+
+文件指纹未变时，`recall` 的 `memory` 和 `resume` 会折叠正文。文件变化、丢失或无法读取时，仍有效的规则恢复展示并提示复核。Engram 不执行测试，也不改项目文件。人工核对后可再次 `enforce` 更新指纹，或用 `engram memory unenforce "$mid"` 解除绑定。
 
 ### 控制归档范围与遗忘
 
@@ -518,7 +553,7 @@ engram build                    # 增量更新
 engram build --force            # 强制全量重建
 engram stats                    # 查看各客户端会话数、压缩比与门禁状态
 engram report --json            # 按客户端检查归档质量
-engram lint                     # 扫描疑似凭据并检查结构一致性
+engram lint                     # 扫描疑似凭据、检查结构并列出需复核的记忆
 ```
 
 单条消息最多归档 262,144 个字符，超长时保留首尾并标记截断。`--unlimited` 只解除 CLI 输出预算，无法恢复入库前已裁掉的内容。普通 JSONL 文件上限为 256 MiB，每行上限为 4 MiB。DSH 日志和冷归档使用[各自的大小限制](./references/clients.md#deepseek-harnessdsh)。

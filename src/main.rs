@@ -2010,7 +2010,18 @@ fn cli_gate_guard(
     json: bool,
     empty_lists: &[&str],
 ) -> Result<ControlFlow<ExitCode, KbReadLock>> {
-    let (check, lock) = gate_for_read(cfg, kb_root, force_gate, &mut 0)?;
+    cli_gate_result(
+        gate_for_read(cfg, kb_root, force_gate, &mut 0)?,
+        json,
+        empty_lists,
+    )
+}
+
+fn cli_gate_result(
+    (check, lock): (GateCheck, KbReadLock),
+    json: bool,
+    empty_lists: &[&str],
+) -> Result<ControlFlow<ExitCode, KbReadLock>> {
     let (status, reason, code) = match check {
         GateCheck::Allowed => return Ok(ControlFlow::Continue(lock)),
         GateCheck::Dormant(reason) => ("dormant", reason, 3),

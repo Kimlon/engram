@@ -3,7 +3,9 @@ use engram::bindings::{self, Change};
 use engram::builder::{run_build, BuildOptions};
 use engram::config::Config;
 use engram::inspect::Check;
-use engram::memory::{self, Action, Draft, Kind, Record, Source, Status};
+use engram::memory::{
+    self, Action, DecayType, Draft, EnforcementKind, Kind, Record, Source, Status,
+};
 use engram::recall::{run_search, SearchOptions};
 use serde_json::{json, Value};
 use std::fs;
@@ -116,6 +118,7 @@ fn draft(text: &str) -> Draft {
         source: None,
         expires: None,
         check: None,
+        decay_type: Default::default(),
     }
 }
 
@@ -331,4 +334,81 @@ fn sensitive_or_corrupt_data_is_not_written_back() {
     assert!(memory::list(&a.cfg, &a.kb, "reading").is_err());
     a.reject("reading", Action::Forget(item.id));
     assert!(a.file().is_dir());
+}
+
+#[test]
+fn lifecycle_format_tracks_stored_metadata_and_rejects_forged_inspections() {
+    let a = Archive::new();
+    let read = || serde_json::from_slice::<Value>(&fs::read(a.file()).unwrap()).unwrap();
+    let rule = a.edit(Action::Add(Draft {
+        kind: Kind::Rule,
+        ..draft("需要校验")
+    }));
+    let legacy = read();
+    assert_eq!(legacy["version"], 1);
+    for field in ["decay_type", "enforcement"] {
+        assert!(legacy["entries"][0].get(field).is_none());
+    }
+    fs::write(a.project.join("check.rs"), "fn checked() {}").unwrap();
+    let link = || Action::Enforce {
+        id: rule.id.clone(),
+        kind: EnforcementKind::Test,
+        target: "check.rs".into(),
+        symbol: Some("checked".into()),
+    };
+    a.edit(link());
+    let linked = read();
+    assert_eq!(linked["version"], 2);
+    assert_eq!(linked["entries"][0]["status"], "active");
+    for field in ["disposition", "enforcement_state"] {
+        assert!(linked["entries"][0].get(field).is_none());
+    }
+    for (field, bad) in [
+        ("kind", json!("preference")),
+        ("decay_type", json!("fiction")),
+        ("status", json!("enforced")),
+        ("disposition", json!("enforced")),
+        ("enforcement_state", json!("unchanged")),
+    ] {
+        let mut damaged = linked.clone();
+        damaged["entries"][0][field] = bad;
+        fs::write(a.file(), damaged.to_string()).unwrap();
+        assert!(memory::list(&a.cfg, &a.kb, "reading").is_err(), "{field}");
+        a.reject("reading", Action::Revoke(rule.id.clone()));
+    }
+    for field in ["target", "symbol", "kind", "sha256"] {
+        let mut damaged = linked.clone();
+        damaged["entries"][0]["enforcement"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            memory::validate(damaged.to_string().as_bytes()).is_err(),
+            "{field}"
+        );
+    }
+    let mut downgraded = linked.clone();
+    downgraded["version"] = json!(1);
+    assert!(memory::validate(downgraded.to_string().as_bytes()).is_err());
+    fs::write(a.file(), linked.to_string()).unwrap();
+    a.edit(Action::Unenforce(rule.id.clone()));
+    assert_eq!(read()["version"], 1);
+    a.edit(link());
+    let replacement = a.edit(Action::Replace(rule.id.clone(), draft("改用新方案")));
+    assert!(replacement.enforcement.is_none());
+    let history = read();
+    assert_eq!(history["version"], 2);
+    assert_eq!(history["entries"][0]["status"], "superseded");
+    assert_eq!(
+        history["entries"][0]["enforcement"],
+        linked["entries"][0]["enforcement"]
+    );
+    a.edit(Action::Forget(rule.id));
+    assert_eq!(read()["version"], 1);
+    a.edit(Action::Add(Draft {
+        key: "runtime".into(),
+        decay_type: DecayType::Reality,
+        ..draft("运行环境")
+    }));
+    assert_eq!(read()["version"], 2);
 }

@@ -15,7 +15,7 @@ engram install dsh --dry-run                 # 预览 DeepSeek Harness 的 Skill
 engram build --json                          # 增量更新并查看统计与警告
 engram stats --json                          # 统计与门禁详情
 engram report --json                         # 按客户端查看归档质量和读取建议
-engram lint --json                           # 扫描疑似凭据并检查结构
+engram lint --json                           # 扫描疑似凭据、检查结构并列出需复核的记忆
 engram mcp                                   # 启动 stdio MCP 服务
 engram bench --sessions 250                  # 合成数据性能与检索质量评测
 engram eval ~/engram-eval.json --json        # 在当前索引上回放个人检索题库
@@ -26,6 +26,8 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 - `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
 - `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
 - 从 2.0.x 升到 2.1.0 沿用 SQLite 结构版本 5。运行普通的 `engram build` 即可补解析旧版收录的 Antigravity 记录。首次标记[通用对话](#手工指定会话所属项目)前，请保留升级前的备份。
+- 从 2.1.0 升到 2.3.0 可以沿用已有索引和记忆，SQLite 结构版本仍为 5。脚本读取 `memory suggest` 时请留意新增字段和排序变化。使用 2.2.0 开发版的用户也可直接升级。
+- 读取旧记忆不会改写文件。只要当前或历史记录中有非 `unknown` 的衰减类型或已绑定的约束，`_system/memory.json` 就使用格式 2，旧版会拒读。启用前先备份，更新共用此库的 CLI 和各客户端的 `SKILL.md` 和 `references/`，并重启 MCP 服务。
 - `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
 
 `build --json` 的 `files_appended` 统计通过追加校验的 Codex 日志，计入 `files_parsed`。`jsonl_bytes_reused` 统计跳过重复解码的原始字节数。为了校验文件和脱敏，这部分字节仍需读取。
@@ -62,17 +64,99 @@ engram memory list
 engram recall --intent memory
 ```
 
-`suggest` 从项目最近 24 个会话各检查最近 16 条用户消息，最多列出 20 条候选，仅供确认，不自动写入。用 `add` 明确保存。可同时传 `--session "$id" --at "$reference"` 关联有校验码的项目内原话。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。同主题沿用同一键，按项目隔离。
+`suggest` 仅列出候选。核对用户原话并获得确认后，用 `add` 保存。可同时传 `--session "$session_id" --at "$reference"` 关联有校验码的项目内原话。类别支持 `preference`、`rule`、`decision`、`pitfall`、`workflow`、`background`。同主题沿用同一键，按项目隔离。
 
 `memory` 各命令输出 JSON。写入限定单个根目录，可用 `--cwd` 指定，默认当前目录。用 `memory replace "$mid" storage "修订后的决定" --kind decision` 明确替代，`memory revoke "$mid"` 停用并保留历史，`memory forget "$mid" --apply` 从记忆库永久删除这一条，原始会话仍在。读写记录使用完整记忆 ID。所有个人修改都只通过 CLI 执行。
 
 `memory list` 用于核对全部记录和来源。统一查询的 `memory` 只显示有效记忆，主题按键或正文的连续子串匹配。接续预算充足时也会留出不超过约三分之一的篇幅给相关记忆。建议和历史原话不能自行成为规则。
 
+#### 核对记忆候选和复现次数
+
+```bash
+engram memory suggest --cwd . --since 30d
+# 从同一条 evidence 取出 session_id 和 reference 后回查
+engram show "$session_id" --at "$reference"
+```
+
+`memory suggest` 成功时输出 JSON 数组，仅 CLI 提供。每次检查项目最近 24 个会话中各自最近 16 条用户消息，每条消息最多取 64 个不同的候选短句，聚合排序后返回前 20 条。统计只覆盖本次扫描，同一条消息反复提及同一句只计一次。助手答复、引用行和包含围栏代码块的消息不参与统计。
+
+普通模式跳过已保存的正文。即使保存时改写了原话，只要关联的引用仍能在项目内核对到原句开头，也会跳过该短句的其他副本。只说过一次的明确约定可以入选，缺少长期措辞的纠正至少要出现在两个会话才会入选。
+
+| 字段 | 含义 |
+| --- | --- |
+| `kind`、`text`、`session_id`、`reference` | 候选类别、代表原话和对应的回查位置，沿用原字段。代表原话取自第一条证据，优先选时间最近的消息 |
+| `pattern_key` | 聚合短句的稳定标识。归并空白、句末标点等差异，保留否定词、版本号、路径和参数。改写的同义句可能分开显示 |
+| `recurrence_count`、`session_count` | 提及该短句的用户消息数、不同会话数。一个任务可能跨多个会话 |
+| `first_seen`、`last_seen` | 已知时间中最早和最晚的本地日期，格式为 `YYYY-MM-DD`。都没有时间时为 `null` |
+| `evidence[]` | 每次提及的 `text`、`session_id`、`reference` 和 `ts`（Unix 秒或 `null`）。回查时从同一条证据取 ID 和引用 |
+
+普通模式按以下 `level` 排序，同级依次优先展示会话更多、复现更多、原话更新的候选。等级只反映复现情况，仍须核对后续更正和适用范围。
+
+1. `recommended` 在最近 30 天至少出现于 3 条用户消息，且这些消息分属至少 2 个会话。
+2. `repeated` 出现在至少 2 个会话，未达到上面的条件。
+3. `single` 只出现在 1 个会话，包括在该会话中反复提及的情况。
+
+`--since` 按用户消息的时间筛选，支持 `30d`、`2w` 或本地日期等。缺失、无效或晚于当前时间的时间戳视为未知。这些消息只在省略 `--since` 时计入总数，不能用于满足最近 30 天的条件。计数和日期由归档消息计算。检索、复核和 `memory confirm` 均不会增加复现次数或刷新 `last_seen`。显式确认仍会更新记忆的 `updated_at`。
+
+#### 只读审查项目规则和 Skill
+
+```bash
+engram memory suggest --rules --cwd .
+engram memory suggest --rules --since 30d --target .agents/skills/example/SKILL.md
+```
+
+`--rules` 只列出至少跨 2 个会话的规则、流程、踩坑经验和用户纠正。已保存为有效规则的原话也可参与核对，跳过[已落实且仍折叠的规则](#折叠已落实的规则)。项目必须是单个根目录。默认对照根目录的 `AGENTS.md`，工具不会从历史消息中选择目标。
+
+`--target` 只能与 `--rules` 一起使用。填写项目内的相对路径，用 `/` 分隔，文件名须为 `AGENTS.md` 或 `SKILL.md`。路径不能包含 `..` 或经过符号链接。只读取不超过 256 KiB 的 UTF-8 普通文件。
+
+每条候选增加 `rule.target`、`rule.status` 和 `rule.diff`。比对时跳过围栏代码块，可忽略无序列表标记。整行匹配时状态为 `matched`，未找到直接匹配为 `not_found`，无法核对为 `unavailable`。优先列出 `not_found`，再按复现情况排序。
+
+只有未直接匹配且能明确追加位置时才提供零上下文的 unified diff。每份差异都基于当前文件，单独展示一条原话的追加位置，不含原文件正文。若末行没有换行符、代码围栏未闭合或无法确认插入位置，`diff` 为 `null`。目录存在但文件缺失时，可建议新建 `AGENTS.md`，不会建议新建仅有一条规则的 `SKILL.md`。
+
+未匹配也可能是同义改写。先核对原话，检查已有代码、测试或 CI 是否覆盖该要求，再请用户确认是否修改规则。`--rules` 不写文件，没有 `--apply`，也不会自动唤醒休眠库。`--force-gate` 的适用条件见[预算与门禁](#预算与门禁)。
+
 #### 核实长期记忆
 
 同一项目同一键有多个当前值时全部列为冲突。用 `engram memory confirm "$mid"` 选择其中一个或重新启用已撤销的记录，同键其他当前值转为已替代。已过期记忆须用 `replace` 明确修订。替代和确认保留历史，撤销不会让旧值自动复活。
 
-新增或修订可加 `--expires 2027-06-30`，有效至本地当天结束。还可以选择一个本地核实条件，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中，`--version-is 2.0.0` 核对项目清单版本。再次读取时重新检查。来源失效、目录离线、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。修订时重新指定所需的引用、到期日和条件，未指定的旧条件不会保留。
+`memory add` 和 `memory replace` 可用 `--decay-type` 说明记忆可能因何失效。JSON 字段 `decay_type` 只说明原因，不改变排序或状态，也不推算到期日。
+
+| 取值 | 何时复核 |
+| --- | --- |
+| `reality` | 环境、目录或实际情况改变 |
+| `decision` | 新决策可能取代旧约定 |
+| `dependency` | 工具、模型或 API 版本改变 |
+| `relevance` | 原陈述仍然成立，但可能已无用 |
+| `unknown` | 原因不明。省略参数或读取旧记忆时默认使用 |
+
+```bash
+engram memory add export "此版本导出时需要指定编码" --kind pitfall --decay-type dependency --version-is 2.0.0
+```
+
+可加 `--expires 2027-06-30`，有效至本地当天结束。还可以选择一个本地核实条件，`--file src/lib.rs` 要求项目内文件存在，`--commit 479612d` 要求该提交在当前 HEAD 的历史中，`--version-is 2.0.0` 核对项目清单版本。再次读取时重新检查。来源失效、条件不符或无法核实时显示 `pending`，不会作为有效记忆返回。`replace` 保留旧记录，新记录需重新指定引用、衰减类型、到期日和核实条件，并单独绑定所需的约束。
+
+#### 折叠已落实的规则
+
+反复出错时优先改进代码或 API，其次增加测试、lint 或 CI 检查，最后再考虑补充文字规则。人工确认约束已生效后，才用 `memory enforce` 绑定项目文件。仅限当前有效的 `rule` 或 `pitfall`，一次指定一个项目根目录。
+
+以下以 Engram 的文件核实测试为例。用 `memory list` 找到对应记忆，将完整 ID 赋给 `mid`，再绑定实际覆盖这条规则的目标。
+
+```bash
+engram memory enforce "$mid" --kind test --target tests/memory.rs --symbol expiration_and_file_checks_are_derived_at_read_time
+engram memory list
+engram recall --intent memory
+engram lint --json
+```
+
+- `--kind` 选 `code`、`test`、`lint` 或 `ci`。`--target` 填写用 `/` 分隔的项目相对路径，最多 512 字节，不可含 `..` 路径段或经过符号链接。目标须为非空的 UTF-8 普通文件，最大 256 KiB。
+- `--symbol` 可选。指定时，文件中须有同名标识符，按字面区分大小写。标识符长 1 至 128 字节，可用字母、数字和下划线，中间还可用 `-`、`.`、`:`、`/`。Engram 只核对文件内容，不运行项目脚本，也无法据此判断测试是否通过。
+- 绑定保留 ID、正文和来源。`memory list` 仍可读完整记录。`status=active` 表示记忆有效，`disposition=enforced` 表示人工标记已落实。`enforcement` 保存 `kind`、`target`、可选的 `symbol` 和整个文件的 `sha256` 指纹，不保存文件正文。
+
+仅当记忆有效且 `enforcement_state=unchanged` 时，CLI 和 MCP 的 `memory`、`resume` 查询折叠正文。`context --brief` 也会跳过匹配的用户原话，`show`、`search` 和 `decisions` 仍可回查历史。`--brief` 和 `memory suggest --rules` 按会话当前归属的目录判断，子目录中的约束不会折叠父目录或其他项目里的同一句话。
+
+文件任何部分改变（`changed`）、文件丢失（`missing`）或无法核对（`unavailable`）时，仍有效的规则恢复展示并提示复核。冲突、过期、待核实、已撤销或已替代的记录仍不会作为有效记忆返回。`memory confirm` 不更新文件指纹。核对后可再次执行 `enforce` 重新绑定，或用 `engram memory unenforce "$mid"` 解除绑定。
+
+`engram lint --json` 在 `issues` 中以 `severity=review` 提醒复核已过期的记忆、既无期限也无核实条件的 `dependency` 记忆，以及已变化、丢失或无法核对的目标。提示含记忆 ID 和衰减类型，不含正文，不影响退出码。检索和 `lint` 不会改写记忆或增加复现次数。
 
 ### 一次查询接续项目或查找历史
 
@@ -785,6 +869,7 @@ engram related sqlite --limit 10 --json
 | 来源 | 会话 ID | 传给 `--at` 的值 |
 |---|---|---|
 | `search --json` | `hits[].canonical_id` | `hits[].reference`，仅在能定位到正文时提供 |
+| `memory suggest` 的每条证据 | `[].evidence[].session_id` | `[].evidence[].reference` |
 | `inbox --json`、`decisions --json` | `events[].session_id` | `events[].reference` |
 | `inbox --query "开机启动" --json` 的命中处 | `events[].session_id` | `events[].query_match.reference` |
 

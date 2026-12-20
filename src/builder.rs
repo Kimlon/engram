@@ -106,6 +106,10 @@ impl KbLockGuard {
 }
 
 impl KbReadLock {
+    pub(crate) fn is_held(&self) -> bool {
+        self._file.is_some()
+    }
+
     pub fn acquire(kb_root: &Path) -> Result<Self> {
         let lock_path = kb_root.join("_system").join("build.lock");
         // On read-only media or before any build has created build.lock, proceed unlocked gracefully.
@@ -3312,7 +3316,7 @@ fn extract_frontmatter_keys(text: &str) -> Option<HashSet<String>> {
 /// Comprehensive Lint: acquires shared KB lock; audits raw/, wiki/, index.md, _system/graph.json,
 /// _system/last_build.json, staging/intent leftovers, DB <-> file reconciliation, AND SQLite tables.
 pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
-    let _read_lock = KbReadLock::acquire(kb_root)?;
+    let read_lock = KbReadLock::acquire(kb_root)?;
 
     let mut files_checked = 0usize;
     let mut db_rows_checked = 0usize;
@@ -3541,7 +3545,11 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                                 crate::privacy::Policy::parse(text.as_bytes()).map(|_| ()),
                             )
                         } else if rel == MEMORY {
-                            ("长期记忆", crate::memory::validate(text.as_bytes()))
+                            (
+                                "长期记忆",
+                                crate::memory::review(text.as_bytes())
+                                    .map(|review| issues.extend(review)),
+                            )
                         } else if rel == INBOX {
                             ("个人标记", crate::recall::validate_marks(text.as_bytes()))
                         } else {
@@ -3623,7 +3631,7 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
         });
     }
     if db_path.exists() {
-        let db = Database::open_readonly(kb_root)?;
+        let db = Database::open_snapshot(kb_root, &read_lock)?;
         if crate::privacy::Policy::load(kb_root)
             .and_then(|p| p.verify(&db))
             .is_err()

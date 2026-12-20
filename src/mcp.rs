@@ -490,7 +490,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name":"engram_recall",
-            "description":"Start here for one project. Omit query to resume. Role requires a query and auto or search intent.",
+            "description":"Start here for one project. Omit query to resume. Memory and resume fold rules linked to unchanged files. This does not verify test results. Role requires a query and auto or search intent.",
             "annotations":{"readOnlyHint":true},
             "inputSchema":{"type":"object","properties":{
                 "cwd":project,
@@ -532,7 +532,7 @@ fn tool_definitions() -> Value {
                     "query":{"type":"string"},
                     "since":since,
                     "agent":{"type":"string"},
-                    "brief":{"type":"boolean","default":false,"description":"Group evidence and check local Git and manifests"},
+                    "brief":{"type":"boolean","default":false,"description":"Group evidence, omit matching enforced rules and check local Git and manifests"},
                     "limit":{"type":"integer","minimum":1,"maximum":8,"default":3},
                     "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"default":1200},
                     "force_gate":gate

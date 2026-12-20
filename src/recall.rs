@@ -17,7 +17,9 @@ use std::path::Path;
 
 mod artifacts;
 mod memories;
-pub use memories::{suggest, Suggestion};
+pub use memories::{
+    suggest, suggest_in, RuleReview, Suggestion, SuggestionEvidence, SuggestionLevel,
+};
 mod quote;
 mod snippet;
 mod substring;
@@ -68,13 +70,19 @@ pub enum GateCheck {
 }
 
 pub fn check_gate(kb_root: &Path, force_gate: bool) -> GateCheck {
-    match KbReadLock::acquire(kb_root) {
-        Ok(_lock) => check_gate_locked(kb_root, force_gate),
+    match gate_for_snapshot(kb_root, force_gate) {
+        Ok((gate, _lock)) => gate,
         Err(e) => GateCheck::Corrupt(e.to_string()),
     }
 }
 
-fn check_gate_locked(kb_root: &Path, force_gate: bool) -> GateCheck {
+/// Check and pin the published snapshot without discovering or indexing new sources.
+pub fn gate_for_snapshot(kb_root: &Path, force_gate: bool) -> Result<(GateCheck, KbReadLock)> {
+    let lock = KbReadLock::acquire(kb_root)?;
+    Ok((check_gate_locked(kb_root, force_gate, Some(&lock)), lock))
+}
+
+fn check_gate_locked(kb_root: &Path, force_gate: bool, reader: Option<&KbReadLock>) -> GateCheck {
     let db_path = kb_root.join("_system").join("engram.db");
     let gate_path = kb_root.join("_system").join("gate.json");
     let text = match fs::read_to_string(&gate_path) {
@@ -102,9 +110,11 @@ fn check_gate_locked(kb_root: &Path, force_gate: bool) -> GateCheck {
     if !db_path.is_file() {
         return GateCheck::Corrupt("主数据库缺失，请先执行 engram build 修复。".into());
     }
-    if let Err(e) =
-        Database::open_readonly(kb_root).and_then(|db| db.ensure_consistent_for_read(kb_root))
-    {
+    let database = match reader {
+        Some(lock) => Database::open_snapshot(kb_root, lock),
+        None => Database::open_readonly(kb_root), // Caller holds the exclusive writer lock.
+    };
+    if let Err(e) = database.and_then(|db| db.ensure_consistent_for_read(kb_root)) {
         return GateCheck::Corrupt(e.to_string());
     }
     if gate.status == "dormant" && !force_gate {
@@ -121,8 +131,7 @@ pub fn gate_for_read(
     force_gate: bool,
     refresh_count: &mut usize,
 ) -> Result<(GateCheck, KbReadLock)> {
-    let lock = KbReadLock::acquire(kb_root)?;
-    let initial = check_gate_locked(kb_root, force_gate);
+    let (initial, lock) = gate_for_snapshot(kb_root, force_gate)?;
     if !matches!(initial, GateCheck::Dormant(_)) || *refresh_count != 0 {
         return Ok((initial, lock));
     }
@@ -146,8 +155,7 @@ pub fn gate_for_read(
             summary.files_failed
         );
     }
-    let lock = KbReadLock::acquire(kb_root)?;
-    Ok((check_gate_locked(kb_root, force_gate), lock))
+    gate_for_snapshot(kb_root, force_gate)
 }
 
 pub fn check_gate_with_auto_wake(

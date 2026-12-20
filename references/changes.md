@@ -63,3 +63,8 @@
 - **2.1.0** 关键词检索按长回复的分块位置核对原文，支持在 `search` 和 `recall` 中用 `--role prompt` 或 `--role assistant` 限定发言人，MCP 使用 `role`。同一段原话出现在双方消息中时可提示核对来源。空结果增加归属和筛选提示。待办的任一词匹配仍须手动开启。
   - `workspace related` 只读查看目录迁移线索。`workspace general` 或批量核对清单可将会话标为通用。存在通用标记或相应撤销记录时，`workspaces.json` 使用格式 2，旧版会拒绝读取。
   - 沿用 SQLite 结构版本 5。普通 `engram build` 可补解析 Antigravity 会话声明的项目目录，工具工作目录仅作为 `workspace review` 的候选依据。
+- **2.2.0 开发版（随 2.3.0 发布）** `engram memory suggest` 按用户原话聚合候选，优先列出跨会话重复的内容。用 `--since` 按消息时间筛选，用 `evidence` 回查每次提及。检索和确认不会增加复现次数或刷新最后出现日期。
+  - `--rules` 只读对照项目的 `AGENTS.md` 或指定的 `SKILL.md`，在能确定追加位置时提供差异供人工审查。沿用 2.1.0 的索引和记忆格式，MCP 工具不变。
+- **2.3.0** `memory add` 和 `memory replace` 支持 `--decay-type` 标明可能失效的原因。`engram lint` 提醒复核过期记忆、未设期限和核实条件的依赖判断及无法确认的约束目标。复核提示不改变退出码。
+  - `memory enforce` 可将有效的规则或踩坑经验关联到代码、测试、lint 或 CI 文件。记忆查询和项目接续折叠已落实的内容，目标变化或无法核对时恢复展示仍有效的规则。用 `memory unenforce` 解除绑定。
+  - 沿用 SQLite 结构版本 5。读取旧记忆不会改写文件。只要当前或历史记录中有非默认衰减类型或约束绑定，`_system/memory.json` 就使用格式 2，旧版会拒读。

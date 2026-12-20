@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 mod brief;
+pub(super) use brief::{brief_with_memories, direct_statement};
 pub use brief::{candidate_kind, project_brief, ProjectBrief};
 
 pub(super) fn message(record: &SourceRecordRow, turn: Turn) -> Option<&str> {

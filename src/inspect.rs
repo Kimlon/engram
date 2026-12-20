@@ -4,6 +4,7 @@ use crate::{bindings, config::Config, redact::Redactor};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -73,6 +74,108 @@ impl Check {
             Self::Version(v) => Some(manifest(&dir)?.1 == *v),
         }
     }
+}
+
+pub(crate) const MAX_PROJECT_BYTES: u64 = 256 * 1024;
+
+pub(crate) enum ProjectText {
+    File(String),
+    // A rule proposal can create a missing file, but not a directory.
+    Missing { parent_exists: bool },
+    Unavailable,
+}
+
+/// Validated project-relative pointer shared by rule proposals and enforcement.
+pub(crate) struct ProjectFile<'a>(&'a str);
+
+impl<'a> ProjectFile<'a> {
+    pub(crate) fn new(target: &'a str) -> Result<Self> {
+        Check::File(target.to_owned()).validate()?;
+        ensure!(
+            target
+                .split('/')
+                .all(|s| !s.is_empty() && !s.ends_with([' ', '.'])),
+            "invalid project-relative file"
+        );
+        Ok(Self(target))
+    }
+
+    pub(crate) fn read(self, root: &Path) -> Result<ProjectText> {
+        if !root.is_absolute() {
+            return Ok(ProjectText::Unavailable);
+        }
+        let Ok(meta) = fs::symlink_metadata(root) else {
+            return Ok(ProjectText::Unavailable);
+        };
+        ensure_no_link(&meta)?;
+        if !meta.is_dir() {
+            return Ok(ProjectText::Unavailable);
+        }
+        let mut path = root.to_owned();
+        let mut parts = self.0.split('/').peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            let last = parts.peek().is_none();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Ok(ProjectText::Missing {
+                        parent_exists: last,
+                    });
+                }
+                Err(_) => return Ok(ProjectText::Unavailable),
+            };
+            ensure_no_link(&meta)?;
+            if last {
+                return Ok(
+                    read_file(&path, &meta).map_or(ProjectText::Unavailable, ProjectText::File)
+                );
+            }
+            if !meta.is_dir() {
+                break;
+            }
+        }
+        Ok(ProjectText::Unavailable)
+    }
+}
+
+fn ensure_no_link(meta: &fs::Metadata) -> Result<()> {
+    ensure!(
+        !meta.is_symlink(),
+        "project target traverses a symbolic link"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions can redirect a directory without being a symlink.
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "project target traverses a reparse point"
+        );
+    }
+    Ok(())
+}
+
+fn read_file(path: &Path, meta: &fs::Metadata) -> Option<String> {
+    if !meta.is_file() || meta.len() > MAX_PROJECT_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata().ok()?;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return None;
+        }
+    }
+    let mut text = String::new();
+    let n = file
+        .take(MAX_PROJECT_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (n as u64 == meta.len() && !text.lines().any(|line| line.contains(['\0', '\r'])))
+        .then_some(text)
 }
 
 fn project(cfg: &Config, cwd: &str) -> Option<PathBuf> {

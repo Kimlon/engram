@@ -508,7 +508,7 @@ static IMPLEMENTED: LazyLock<Regex> = LazyLock::new(|| {
 static ZERO_FAILURES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?-u:\b0)\s*(?:failed\b|(?:项|个)?失败)|无失败").unwrap());
 
-fn classify(role: Role, s: &str) -> Option<Kind> {
+pub(super) fn classify(role: Role, s: &str) -> Option<Kind> {
     let question = s.ends_with(['?', '？', '吗', '呢']) || TENTATIVE.is_match(s);
     let failed = || UNRESOLVED.is_match(&ZERO_FAILURES.replace_all(s, ""));
     if role == Role::Prompt {
@@ -711,7 +711,7 @@ pub(super) fn priority(
 
 // Keep byte slices, including their punctuation, so the location always points
 // back to the quotation in the original redacted role array.
-fn sentences(text: &str, mut visit: impl FnMut(usize, &str)) {
+pub(super) fn sentences(text: &str, mut visit: impl FnMut(usize, &str)) {
     let mut fence = None;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {

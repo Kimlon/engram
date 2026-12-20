@@ -3,7 +3,7 @@
 use crate::bindings::{directory, Bindings};
 use crate::builder::{atomic_write_durable, KbLockGuard, KbReadLock};
 use crate::config::Config;
-use crate::db::Database;
+use crate::db::{Database, SourceRecordRow};
 use crate::inspect::Check;
 use crate::recall::{workspace_matches, Reference};
 use crate::redact::Redactor;
@@ -16,8 +16,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+mod enforcement;
+pub use enforcement::{Enforcement, EnforcementKind, EnforcementState};
+
 const FILE: &str = "_system/memory.json";
 const VERSION: u32 = 1;
+const LIFECYCLE_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +32,30 @@ pub enum Kind {
     Pitfall,
     Workflow,
     Background,
+}
+
+/// A review cue only. Never infer an expiry or a failed check from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DecayType {
+    Reality,
+    Decision,
+    Dependency,
+    Relevance,
+    #[default]
+    Unknown,
+}
+
+impl DecayType {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Reality => "reality",
+            Self::Decision => "decision",
+            Self::Dependency => "dependency",
+            Self::Relevance => "relevance",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +77,35 @@ pub struct Source {
     pub reference: String,
 }
 
+impl Source {
+    pub(crate) fn in_project(
+        &self,
+        cfg: &Config,
+        db: &Database,
+        bindings: &Bindings,
+        project: &str,
+    ) -> Result<Option<SourceRecordRow>> {
+        // The effective directory can have come from another copy of this
+        // session, or from a later workspace binding. Never use prefix lookup.
+        let cwd: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT cwd FROM sessions WHERE canonical_id = ?1",
+                [&self.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cwd) = cwd else {
+            return Ok(None);
+        };
+        let current = bindings.get(&self.session_id).unwrap_or(&cwd);
+        if !workspace_matches(cfg, project, current) {
+            return Ok(None);
+        }
+        db.load_winning_source_record(&self.session_id)
+    }
+}
+
 pub struct Draft {
     pub key: String,
     pub kind: Kind,
@@ -56,6 +113,7 @@ pub struct Draft {
     pub source: Option<Source>,
     pub expires: Option<NaiveDate>,
     pub check: Option<Check>,
+    pub decay_type: DecayType,
 }
 
 pub enum Action {
@@ -63,6 +121,13 @@ pub enum Action {
     Replace(String, Draft),
     Revoke(String),
     Confirm(String),
+    Enforce {
+        id: String,
+        kind: EnforcementKind,
+        target: String,
+        symbol: Option<String>,
+    },
+    Unenforce(String),
     Forget(String),
 }
 
@@ -82,6 +147,14 @@ pub struct Record {
     pub expires: Option<NaiveDate>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub check: Option<Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_type: Option<DecayType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<Enforcement>,
+    // A file can change independently of the archive. Never trust or save
+    // a previous inspection, even when a user reconfirms the memory.
+    #[serde(skip)]
+    pub enforcement_state: Option<EnforcementState>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub status: Status,
@@ -141,7 +214,44 @@ impl Record {
         if let Some(check) = &self.check {
             check.validate()?;
         }
+        if let Some(binding) = &self.enforcement {
+            self.require_constraint()?;
+            binding.validate()?;
+        }
         Ok(())
+    }
+
+    fn require_constraint(&self) -> Result<()> {
+        ensure!(
+            matches!(self.kind, Kind::Rule | Kind::Pitfall),
+            "only a rule or pitfall can be marked as enforced"
+        );
+        Ok(())
+    }
+
+    fn inspect_enforcement(&mut self) {
+        if self.status == Status::Active {
+            self.enforcement_state = self.enforcement.as_ref().map(|e| e.state(&self.cwd));
+        }
+    }
+
+    pub(crate) fn folded(&self) -> bool {
+        self.status == Status::Active && self.enforcement_state == Some(EnforcementState::Unchanged)
+    }
+
+    pub(crate) fn review_hint(&self) -> Option<&'static str> {
+        match self.enforcement_state {
+            Some(EnforcementState::Changed) => Some("约束目标已变化，请复核"),
+            Some(EnforcementState::Missing) => Some("约束目标缺失，请复核"),
+            Some(EnforcementState::Unavailable) => Some("约束目标无法读取，请复核"),
+            _ if self.decay_type == Some(DecayType::Dependency)
+                && self.check.is_none()
+                && self.expires.is_none() =>
+            {
+                Some("未设核实条件或期限，请复核依赖")
+            }
+            _ => None,
+        }
     }
 
     fn same_key(&self, other: &Self) -> bool {
@@ -156,26 +266,9 @@ impl Record {
         let Some(source) = &self.source else {
             return Ok(true);
         };
-        // The effective directory can have come from another copy of this
-        // session, or from a later workspace binding. Never use prefix lookup.
-        let cwd: Option<String> = db
-            .conn
-            .query_row(
-                "SELECT cwd FROM sessions WHERE canonical_id = ?1",
-                [&source.session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(cwd) = cwd else {
-            return Ok(false);
-        };
-        let current = bindings.get(&source.session_id).unwrap_or(&cwd);
-        if !workspace_matches(cfg, &self.cwd, current) {
-            return Ok(false);
-        }
         let reference = source.reference.parse::<Reference>()?;
-        Ok(db
-            .load_winning_source_record(&source.session_id)?
+        Ok(source
+            .in_project(cfg, db, bindings, &self.cwd)?
             .is_some_and(|rec| reference.valid_for(&rec)))
     }
 
@@ -183,6 +276,26 @@ impl Record {
         self.check
             .as_ref()
             .is_none_or(|check| check.verify(cfg, &self.cwd) == Some(true))
+    }
+
+    fn resolve_status(
+        &mut self,
+        cfg: &Config,
+        db: &Database,
+        bindings: &Bindings,
+        today: NaiveDate,
+        conflict: bool,
+    ) -> Result<()> {
+        if self.status == Status::Active {
+            if !self.current(today) {
+                self.status = Status::Expired;
+            } else if conflict {
+                self.status = Status::Conflict;
+            } else if !self.source_valid(cfg, db, bindings)? || !self.check_valid(cfg) {
+                self.status = Status::Pending;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -194,10 +307,25 @@ struct Store {
 }
 
 impl Store {
+    fn required_version(&self) -> u32 {
+        if self
+            .entries
+            .iter()
+            .any(|r| r.decay_type.is_some() || r.enforcement.is_some())
+        {
+            LIFECYCLE_VERSION
+        } else {
+            VERSION
+        }
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self> {
         let data: Self =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid {FILE}"))?;
-        ensure!(data.version == VERSION, "unsupported {FILE} version");
+        ensure!(
+            data.version == data.required_version(),
+            "unsupported or inconsistent {FILE} version"
+        );
         let mut ids = HashMap::new();
         for entry in &data.entries {
             entry.validate()?;
@@ -232,7 +360,8 @@ impl Store {
         Self::parse(&fs::read(path)?)
     }
 
-    fn save(&self, root: &Path) -> Result<()> {
+    fn save(&mut self, root: &Path) -> Result<()> {
+        self.version = self.required_version();
         atomic_write_durable(&root.join(FILE), &serde_json::to_string_pretty(self)?)
     }
 
@@ -280,6 +409,9 @@ impl Store {
             source: draft.source,
             expires: draft.expires,
             check: draft.check,
+            decay_type: (draft.decay_type != DecayType::Unknown).then_some(draft.decay_type),
+            enforcement: None,
+            enforcement_state: None,
             created_at: now,
             updated_at: now,
             status: Status::Active,
@@ -347,6 +479,33 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
     Store::parse(bytes).map(|_| ())
 }
 
+/// Archive-wide maintenance must not run Git or print private memory text,
+/// paths or sources. Review notices do not imply a damaged archive.
+pub(crate) fn review(bytes: &[u8]) -> Result<Vec<crate::model::LintIssue>> {
+    let today = Local::now().date_naive();
+    let mut issues = Vec::new();
+    for mut record in Store::parse(bytes)?.entries {
+        if record.status != Status::Active {
+            continue;
+        }
+        let hint = if record.current(today) {
+            record.inspect_enforcement();
+            record.review_hint()
+        } else {
+            Some("已过期，请复核")
+        };
+        if let Some(hint) = hint {
+            let decay = record.decay_type.unwrap_or_default().label();
+            issues.push(crate::model::LintIssue {
+                file: FILE.into(),
+                severity: "review".into(),
+                message: format!("{} · {decay} · {hint}", record.id),
+            });
+        }
+    }
+    Ok(issues)
+}
+
 /// The privacy operation holds the exclusive KB lock across all related files.
 pub fn purge_sources(root: &Path, ids: &HashSet<String>) -> Result<usize> {
     let mut store = Store::load(root)?;
@@ -385,39 +544,27 @@ pub(crate) fn scope(cfg: &Config, cwd: &str) -> Result<String> {
     Ok(scope)
 }
 
+// The caller holds the snapshot lock. Excluding already saved suggestions
+// does not require executing the local checks or sorting by edit time.
+pub(crate) fn entries_in(cfg: &Config, root: &Path, scope: &str) -> Result<Vec<Record>> {
+    let mut records = Store::load(root)?.entries;
+    records.retain(|r| workspace_matches(cfg, scope, &r.cwd));
+    Ok(records)
+}
+
 /// Include historical entries for audit, but only Active records can be
 /// applied. Aliases may explicitly aggregate multiple project roots.
 pub fn list(cfg: &Config, root: &Path, cwd: &str) -> Result<Vec<Record>> {
     let scope = scope(cfg, cwd)?;
-    let _lock = KbReadLock::acquire(root)?;
-    let db = Database::open_readonly(root)?;
+    let lock = KbReadLock::acquire(root)?;
+    let db = Database::open_snapshot(root, &lock)?;
     db.ensure_consistent_for_read(root)?;
-    let mut records = Store::load(root)?.entries;
-    records.retain(|r| workspace_matches(cfg, &scope, &r.cwd));
+    let mut records = entries_in(cfg, root, &scope)?;
     if records.is_empty() {
         return Ok(records);
     }
     let bindings = Bindings::load(&db)?;
-    let today = Local::now().date_naive();
-    let mut groups = HashMap::<_, usize>::new();
-    let group = |r: &Record| (r.cwd.clone(), r.key.to_ascii_lowercase());
-    for record in &records {
-        if record.current(today) {
-            *groups.entry(group(record)).or_default() += 1;
-        }
-    }
-    for record in &mut records {
-        if record.status != Status::Active {
-            continue;
-        }
-        if !record.current(today) {
-            record.status = Status::Expired;
-        } else if groups[&group(record)] > 1 {
-            record.status = Status::Conflict;
-        } else if !record.source_valid(cfg, &db, &bindings)? || !record.check_valid(cfg) {
-            record.status = Status::Pending;
-        }
-    }
+    resolve_statuses(cfg, &db, &bindings, &mut records)?;
     records.sort_by_key(|r| {
         let historical = matches!(
             r.status,
@@ -428,6 +575,28 @@ pub fn list(cfg: &Config, root: &Path, cwd: &str) -> Result<Vec<Record>> {
     Ok(records)
 }
 
+pub(crate) fn resolve_statuses(
+    cfg: &Config,
+    db: &Database,
+    bindings: &Bindings,
+    records: &mut [Record],
+) -> Result<()> {
+    let today = Local::now().date_naive();
+    let mut groups = HashMap::<_, usize>::new();
+    let group = |r: &Record| (r.cwd.clone(), r.key.to_ascii_lowercase());
+    for record in records.iter() {
+        if record.current(today) {
+            *groups.entry(group(record)).or_default() += 1;
+        }
+    }
+    for record in records {
+        let conflict = groups.get(&group(record)).is_some_and(|&count| count > 1);
+        record.resolve_status(cfg, db, bindings, today, conflict)?;
+        record.inspect_enforcement();
+    }
+    Ok(())
+}
+
 pub fn change(cfg: &Config, root: &Path, cwd: &str, action: Action) -> Result<Record> {
     let cwd = directory(cfg, cwd)?;
     let _lock = KbLockGuard::acquire(root)?;
@@ -436,7 +605,7 @@ pub fn change(cfg: &Config, root: &Path, cwd: &str, action: Action) -> Result<Re
     let mut store = Store::load(root)?;
     let now = Utc::now();
     let today = now.with_timezone(&Local).date_naive();
-    let result = match action {
+    let mut result = match action {
         Action::Forget(id) => {
             let index = store.index(&cwd, &id)?;
             let mut record = store.entries[index].clone();
@@ -447,6 +616,8 @@ pub fn change(cfg: &Config, root: &Path, cwd: &str, action: Action) -> Result<Re
             record.source = None;
             record.check = None;
             record.expires = None;
+            record.decay_type = None;
+            record.enforcement = None;
             record.superseded_by = None;
             record.updated_at = now;
             record
@@ -479,9 +650,50 @@ pub fn change(cfg: &Config, root: &Path, cwd: &str, action: Action) -> Result<Re
             store.entries[index] = record.clone();
             record
         }
+        Action::Enforce { ref id, .. } | Action::Unenforce(ref id) => {
+            let index = store.index(&cwd, id)?;
+            let mut record = store.entries[index].clone();
+            record.require_constraint()?;
+            ensure!(
+                record.status == Status::Active,
+                "memory is no longer current"
+            );
+            let conflict = store.entries.iter().any(|other| {
+                other.id != record.id && other.same_key(&record) && other.current(today)
+            });
+            record.resolve_status(cfg, &db, &Bindings::load(&db)?, today, conflict)?;
+            record.enforcement = if let Action::Enforce {
+                kind,
+                target,
+                symbol,
+                ..
+            } = action
+            {
+                ensure!(
+                    record.status == Status::Active,
+                    "only a verified active memory can be marked as enforced"
+                );
+                Some(Enforcement::capture(&cwd, kind, target, symbol)?)
+            } else {
+                ensure!(
+                    record.enforcement.is_some(),
+                    "memory has no enforcement target"
+                );
+                None
+            };
+            // Removing a pointer is allowed even if a condition stopped
+            // holding. Never persist the derived status or resolve a conflict.
+            record.updated_at = now.max(record.updated_at);
+            store.entries[index].updated_at = record.updated_at;
+            store.entries[index]
+                .enforcement
+                .clone_from(&record.enforcement);
+            record
+        }
         Action::Add(draft) => store.insert(cfg, &db, cwd, None, draft, now)?,
         Action::Replace(id, draft) => store.insert(cfg, &db, cwd, Some(id), draft, now)?,
     };
     store.save(root)?;
+    result.inspect_enforcement();
     Ok(result)
 }
