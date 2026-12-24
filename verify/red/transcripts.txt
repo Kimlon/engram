@@ -1,0 +1,33 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test log_coverage --test export_zip --test incremental_clients
+# defect: src/builder.rs:1593 edit: A truncated last ZIP volume cannot delete a subset of the archive.
+# exit: 101
+# digest: 18fdd1929339a913
+FAIL  transcripts. a planted defect made the check fail at src/builder.rs:1593: edit: A truncated last ZIP volume cannot delete a subset of the archive. (exit 101)
+Compiling engram v2.7.0 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.12s
+     Running tests/export_zip.rs (target/debug/build/engram/8244fcd3927c6781/out/export_zip-8244fcd3927c6781)
+
+running 6 tests
+test archive_errors_do_not_echo_attachment_names_or_conversation_text ... ok
+test rejects_ambiguous_incomplete_unsafe_and_wrong_format_exports ... ok
+test size_limit_applies_after_decompression ... ok
+test ignored_export_fields_still_supply_redaction_context ... ok
+test parts_are_ordered_and_corrupt_replacement_preserves_complete_archive ... FAILED
+test explicit_export_has_plain_json_identity_and_never_extracts_attachments ... ok
+
+failures:
+
+---- parts_are_ordered_and_corrupt_replacement_preserves_complete_archive stdout ----
+
+thread 'parts_are_ordered_and_corrupt_replacement_preserves_complete_archive' (4865033) panicked at tests/export_zip.rs:157:10:
+called `Result::unwrap_err()` on an `Ok` value: BuildSummary { elapsed_ms: 29, timings_ms: {"collect": 0, "index": 3, "inventory": 8, "parse": 0, "publish": 4, "resolve": 6, "sanitize": 0, "scan": 1, "setup": 0, "views": 7}, sources_found: 1, files_total: 1, files_parsed: 1, files_appended: 0, jsonl_bytes_reused: 0, source_record_changes: 2, secret_scan_bytes_reused: 0, files_skipped_cached: 0, files_failed: 0, sessions_total: 1, sessions_upserted: 1, sessions_deleted: 1, topic_pages: 0, archive_pages: 1, graph_edges: 0, secrets_masked: 0, warnings: [], gate: GateState { status: "active", checked_at: "2026-12-25 00:25", sessions: 1, pages: 1, raw_tokens: 6, page_tokens: 111, median_session_tokens: 6, median_page_tokens: 111, compression: 0.05, effective_compression: 0.05, payoff: 0.01, page_payoff: 0.05, overhead_tokens: 900, thresholds: GateConfig { min_sessions: 1, min_compression: 0.0, min_payoff: 0.0, overhead_tokens: 900 }, reason: "三个条件均满足，已启用" } }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    parts_are_ordered_and_corrupt_replacement_preserves_complete_archive
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+error: test failed, to rerun pass `--test export_zip`

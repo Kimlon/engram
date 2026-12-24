@@ -1,0 +1,56 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test codex_zstd
+# defect: src/builder.rs:1652 edit: A compressed file with another session ID must not retire the old session.
+# exit: 101
+# digest: d628fc98d78b7ef7
+FAIL  packed. a planted defect made the check fail at src/builder.rs:1652: edit: A compressed file with another session ID must not retire the old session. (exit 101)
+Compiling engram v2.6.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.75s
+     Running tests/codex_zstd.rs (target/debug/build/engram/e2dd4563d4238ec2/out/codex_zstd-e2dd4563d4238ec2)
+
+running 19 tests
+test codex_state_excludes_a_child_even_with_a_packed_conversation ... ok
+test image_prefix_split_after_an_earlier_image_keeps_the_following_turn ... ok
+test compressed_subagent_excludes_only_own_thread ... ok
+test oversized_plain_log_still_shadows_a_stale_compressed_copy ... ok
+test compressed_child_replacement_must_preserve_the_excluded_thread ... FAILED
+test invalid_replacement_preserves_plain_record_until_a_complete_frame_arrives ... FAILED
+test oversized_packed_sibling_cannot_retire_a_cached_log ... ok
+test failed_recompression_and_oversize_decoded_line_preserve_previous_evidence ... ok
+test live_log_wins_over_same_name_archive_without_duplicate_indexing ... ok
+test cached_packed_messages_are_scrubbed_after_rule_changes_and_json_decoding ... ok
+test workspace_review_checks_the_owner_of_a_packed_log ... ok
+test packed_rewrite_with_another_id_is_not_a_valid_replacement ... ok
+test plain_append_then_compression_keeps_exact_turns_and_cached_reads ... ok
+test compressed_tool_event_redacts_bare_values_across_cached_sources ... ok
+test oversized_image_in_tool_keeps_surrounding_text_and_later_turns ... ok
+test cli_search_reference_opens_same_quote_in_cli_and_mcp ... ok
+test archive_opt_in_is_shared_by_probe_build_and_explicit_only_mode ... ok
+test decoded_limit_counts_skipped_image_bytes ... ok
+test decoded_limit_counts_all_frames ... ok
+
+failures:
+
+---- compressed_child_replacement_must_preserve_the_excluded_thread stdout ----
+
+thread 'compressed_child_replacement_must_preserve_the_excluded_thread' (4787846) panicked at tests/codex_zstd.rs:70:13:
+assertion `left == right` failed: []
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- invalid_replacement_preserves_plain_record_until_a_complete_frame_arrives stdout ----
+
+thread 'invalid_replacement_preserves_plain_record_until_a_complete_frame_arrives' (4787853) panicked at tests/codex_zstd.rs:71:13:
+assertion `left == right` failed
+  left: 1
+ right: 0
+
+
+failures:
+    compressed_child_replacement_must_preserve_the_excluded_thread
+    invalid_replacement_preserves_plain_record_until_a_complete_frame_arrives
+
+test result: FAILED. 17 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.08s
+
+error: test failed, to rerun pass `--test codex_zstd`

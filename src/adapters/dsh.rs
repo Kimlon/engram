@@ -26,7 +26,7 @@ pub(crate) fn generation(path: &Path) -> Option<u32> {
     (version > 0 && number == version.to_string()).then_some(version)
 }
 
-pub(super) fn files(root: &Path) -> Vec<PathBuf> {
+pub(super) fn files(root: &Path, unsupported: &mut super::UnsupportedLogs) -> Vec<PathBuf> {
     // Migrations leave immutable earlier generations beside the live log.
     let mut latest: HashMap<PathBuf, (u32, PathBuf)> = HashMap::new();
     let database = root.join(".segments/sessions.sqlite");
@@ -36,6 +36,9 @@ pub(super) fn files(root: &Path) -> Vec<PathBuf> {
             continue;
         }
         let path = entry.into_path();
+        if unsupported.observe("dsh", &path) {
+            continue;
+        }
         if path == database {
             files.push(path);
         } else if let Some(version) = generation(&path) {
@@ -52,18 +55,17 @@ pub(super) fn files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(super) fn parse(path: &Path, ext: &str) -> Result<Vec<RawSession>> {
+pub(super) fn parse(path: &Path, ext: &str, subagent: &mut bool) -> Result<Vec<RawSession>> {
     if matches!(ext, "sqlite" | "db") {
         return sqlite::parse(path);
     }
     let file = File::open(path)?;
     let (session, _) = if matches!(ext, "zstd" | "zst") {
-        let mut decoder = zstd::Decoder::new(file)?;
-        decoder.window_log_max(26)?;
-        read_jsonl(decoder, false)?
+        read_jsonl(super::zstd_reader(file, 26, MAX_DSH_BYTES)?, false)?
     } else {
         read_jsonl(file, false)?
     };
+    *subagent = session.subagent;
     Ok(session.finish(path, 1).into_iter().collect())
 }
 

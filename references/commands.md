@@ -2,7 +2,9 @@
 
 ## CLI 命令
 
-本页适用于 Engram 2.6.0。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
+用 `engram probe --json` 查看实际解析的 `coverage`。它与 `engram report --json`、MCP `engram_status` 都提供未支持压缩日志的 `unsupported_logs` 汇总，详见[日志覆盖](./clients.md#日志覆盖)。
+
+本页适用于 Engram 2.7.0。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
 
 全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认[原始来源](./clients.md)可用，执行备份和升级预检。核对结果后，沿用原配置运行 `engram build` 和 `engram lint`。数据库升级到 schema 5 时先在临时目录建库，成功后备份旧库并切换。遇到来源离线、解析失败或删除保护时，先排查原因再重试。
 
@@ -34,9 +36,9 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 - `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
 - `bench` 另用固定合成样本核对首条结果的原话、改述、发言人和修正问题的旧值误召回，并检查能否凭引用在 240 Token 内恢复关键证据。
 
-`build --json` 的 `files_appended` 统计通过追加校验的 Codex 日志，计入 `files_parsed`。`jsonl_bytes_reused` 统计跳过重复解码的原始字节数。为了校验文件和脱敏，这部分字节仍需读取。
+`build --json` 的 `files_appended` 统计通过追加校验的未压缩 Codex 和 Claude Code 日志，计入 `files_parsed`。`jsonl_bytes_reused` 统计跳过重复解码的原始字节数。为了校验文件和脱敏，这部分字节仍需读取。`.jsonl.zst` 变化时整份重读，不计入追加复用。
 
-`secret_scan_bytes_reused` 是已读回并校验、无需重复匹配脱敏规则的 Codex JSONL 字节数。它与跳过解码的字节数可能重叠。首次建库、强制重建、首次处理旧版来源或校验缓存不可用时，会重新扫描相应日志。无变化直接返回时该值为零。
+`secret_scan_bytes_reused` 是已读回并校验、无需重复匹配脱敏规则的 Codex 和 Claude Code JSONL 字节数。它与跳过解码的字节数可能重叠。首次建库、强制重建、首次处理旧版来源或校验缓存不可用时，会重新扫描相应日志。无变化直接返回时该值为零。
 
 `source_record_changes` 统计这次构建对 `source_records` 实际执行的插入、更新、删除行数，包含因跨文件脱敏而重新清洗的行。一条会话可同时有 JSONL 和 SQLite 两份来源，因此这个数可以大于 `sessions_upserted`。强制重建时统计新建索引中的写入。
 
@@ -1123,6 +1125,7 @@ CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输
   "kb_root": "~/engram-kb",
   "sources": [],
   "sources_only": false,
+  "codex_archived_sessions": false,
   "workspace_aliases": {
     "reader": ["/work/reader", "~/worktrees/reader-fix"]
   },
@@ -1150,6 +1153,8 @@ CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输
   }
 }
 ```
+
+`codex_archived_sessions` 默认关闭，开启后将 `~/.codex/archived_sessions/` 加入默认来源。`sources_only` 为 `true` 时仅使用显式来源。普通会话目录中的压缩日志无需开启此选项，详见 [Codex 来源说明](./clients.md#codex)。
 
 `context` 和 `search` 的 `cwd` 过滤共用 `workspace_aliases`。上例中，`--cwd reader` 匹配两个目录及其子目录，`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。未配置别名的短名称按路径片段匹配，可能包含同名项目。
 

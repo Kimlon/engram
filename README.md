@@ -9,6 +9,8 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
+**Engram 2.7.0** 新增[日志覆盖统计与格式提示](./references/clients.md#日志覆盖)，支持 Claude Code 追加解析和 ChatGPT、Claude Web 导出 ZIP 直读。可直接读取 Codex 的 `rollout-*.jsonl.zst`，无需另存解压副本。已有副本请先按[升级步骤](#从旧版升级)核对原文。归档目录默认关闭，详见 [Codex 来源说明](./references/clients.md#codex)。
+
 **Engram 2.6.0** 合并了 2.4 和 2.5 的改进。你可以在检索前判断是否需要历史记录，在检索后查看返回了多少内容。已有 2.3.0 知识库可沿用 SQLite 结构版本 5。[下载预编译程序](#下载预编译程序) · [查看升级步骤](#从旧版升级)
 
 - 接续任务时先判断是否值得检索。可用 `engram recall "翻译以下内容" --plan` 获取建议。用 `engram recall --measure` 查看证据、正文估算量和可复用的指纹。
@@ -127,10 +129,10 @@ engram search "SQLITE_BUSY" --cwd .
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x64 | 本版暂未验证，建议暂缓升级 |
 
-以下以 2.6.0 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
+以下以 2.7.0 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.6.0-aarch64-apple-darwin.tar.gz
+archive=engram-v2.7.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -146,7 +148,7 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.6.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
 cargo build --release --locked
@@ -163,6 +165,14 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.6.0 升级到 2.7.0
+
+1. 保留旧程序、配置、Skill 和已有解压副本，用旧版 `engram backup <新目录>` 备份知识库。用新版 `engram restore <备份目录> --to <新目录>` 恢复一份测试库。
+2. 复制配置。若曾把解压副本单独加到 `sources`，仅在测试配置中移除这一项，并确认仍覆盖原始压缩日志。用新版执行 `upgrade-check`，确认 `ready` 为真且会话差异符合预期后，再运行 `build` 和 `lint --json`。三条命令都要传入 `--config <测试配置>` 和 `--kb <测试库>`。
+3. 对照旧库核对相关会话的原文、时间线和项目归属。同一会话可能还有 SQLite 来源，仅凭会话数无法判断原文是否完整。确认无遗漏后再切换程序和配置，移除额外的来源项。对正式库运行 `build` 和 `lint --json`，同步 Skill 并重启 MCP。复核正式库后再决定是否清理解压副本。
+
+如果预检发现原文缺失，先在同一测试配置和测试库上运行 `engram probe --json`，检查 `coverage.failed`、`unsupported_logs` 和 `skipped_files`。同目录的普通日志即使超过大小限制，也会阻止读取同名压缩文件，以免导入过期内容。Codex 压缩主日志中即使只有一行 JSON 解析失败，整份文件也会计入 `coverage.failed`。压缩文件损坏、解压超限或替换前后会话 ID 不一致时，保留原件与已有副本，先核对来源再重试。
 
 ### 从 2.3.0 升级到 2.6.0
 
@@ -308,7 +318,7 @@ engram install dsh
 
 ### 4. ChatGPT Desktop / OpenAI Codex（CLI & App）
 
-- **数据读取**：自动发现 `~/.codex/sessions/**/rollout-*.jsonl` 与 `~/.codex/thread_history_*.sqlite`（自动跳过后台 `subagent` 转录）。
+- **数据读取**：自动发现 `~/.codex/sessions/` 下的 `rollout-*.jsonl`、`rollout-*.jsonl.zst` 与 `~/.codex/thread_history_*.sqlite`，跳过后台 `subagent` 转录。要同时读取 `~/.codex/archived_sessions/`，在配置中设置 `"codex_archived_sessions": true`。
 - **接入调用**：
   1. 方式 A（CLI 一条命令）：
      ```bash
@@ -359,18 +369,18 @@ engram install dsh
 
 网页版对话不落盘本地，但你可以随时把官方导出包纳入统一检索：
 
-1. 在 ChatGPT / Claude 网页端进入 **Settings → Data controls → Export data**，下载并解压得到 `conversations.json`。
+1. 在 ChatGPT / Claude 网页端进入 **Settings → Data controls → Export data**，下载导出 ZIP，或使用已解压的 `conversations.json`。
 2. 在 `~/.engram/config.json` 的 `sources` 中登记路径：
    ```json
    {
      "kb_root": "~/engram-kb",
      "sources": [
-       { "agent": "chatgpt", "root": "~/Downloads/chatgpt-export/conversations.json" },
-       { "agent": "claude_web", "root": "~/Downloads/claude-export/conversations.json" }
+       { "agent": "chatgpt", "root": "~/Downloads/chatgpt-export.zip" },
+       { "agent": "claude_web", "root": "~/Downloads/claude-export.zip" }
      ]
    }
    ```
-3. 运行 `engram probe --json` 检查 `skipped_files`。单个 JSON 文件上限为 32 MiB。确认来源已识别后，运行 `engram build` 将它们纳入检索。
+3. 运行 `engram probe --json` 检查 `skipped_files`。同时检查 `parse_errors` 和会话数。单个会话 JSON 文件上限为 32 MiB，ZIP 文件和解压后的会话数据各限 256 MiB。详见[导出包要求](./references/clients.md#导出包)。确认来源已识别后，运行 `engram build` 将它们纳入检索。
 
 ---
 
@@ -641,6 +651,7 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
   "kb_root": "~/engram-kb",
   "sources": [],
   "sources_only": false,
+  "codex_archived_sessions": false,
   "workspace_aliases": {
     "reader": ["/work/reader", "~/worktrees/reader-fix"]
   },

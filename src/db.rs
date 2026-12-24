@@ -538,17 +538,18 @@ impl Database {
 
     /// Resume exactly this file's own sanitized record, not the winner
     /// (which can be a different source for the same thread).
-    pub(crate) fn codex_checkpoint(
+    pub(crate) fn jsonl_checkpoint(
         &self,
         path: &str,
+        agent: &str,
     ) -> Result<Option<(JsonlCursor, SourceRecordRow)>> {
         Ok(self.conn.query_row(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
                     title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
                     timeline_json, truncated_messages, unsupported_messages, byte_offset, prefix_sha256
                FROM source_records JOIN jsonl_cursors ON path=source_path
-              WHERE source_path=?1 AND agent='codex' AND truncated_messages=0",
-            [path], |r| Ok((JsonlCursor{offset:r.get(17)?,prefix_sha256:r.get(18)?},row_to_source_record(r)?))
+              WHERE source_path=?1 AND agent=?2 AND truncated_messages=0",
+            [path,agent], |r| Ok((JsonlCursor{offset:r.get(17)?,prefix_sha256:r.get(18)?},row_to_source_record(r)?))
         ).optional()?)
     }
 
@@ -718,6 +719,12 @@ impl Database {
                         serde_json::to_string(&asst)?,
                         raw_chars as i64,
                     ])?;
+                    if row.agent == "claude" {
+                        tx.execute(
+                            "DELETE FROM jsonl_cursors WHERE path=?1",
+                            [&row.source_path],
+                        )?;
+                    }
                 }
                 if let Some(last) = batch.last() {
                     cursor_sp = last.source_path.clone();

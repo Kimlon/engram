@@ -136,6 +136,9 @@ pub struct Config {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub sources_only: bool,
+    /// Archived Codex threads are opt-in, even when other defaults are enabled.
+    #[serde(default)]
+    pub codex_archived_sessions: bool,
     #[serde(default)]
     pub domain_words: Vec<String>,
     #[serde(default)]
@@ -161,6 +164,7 @@ impl Default for Config {
             kb_root: default_kb_root(),
             sources: Vec::new(),
             sources_only: false,
+            codex_archived_sessions: false,
             domain_words: Vec::new(),
             synonyms: Vec::new(),
             workspace_aliases: BTreeMap::new(),

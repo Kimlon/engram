@@ -441,16 +441,16 @@ fn scan_file_for_secrets(
     Ok(None)
 }
 
-fn sanitize_record(raw: RawSession, path_str: &str, redactor: &Redactor) -> SourceRecordRow {
+fn sanitize_record(raw: &RawSession, path_str: &str, redactor: &Redactor) -> SourceRecordRow {
     let canonical_id = format!("{}:{}", raw.agent, raw.id);
     let title = redactor.redact(&clean_text(&raw.title));
     let cwd = redactor.redact(&raw.cwd);
-    let cleaned = |messages: Vec<String>| {
+    let cleaned = |messages: &[String]| {
         let mut kept = Vec::with_capacity(messages.len());
         let positions = messages
-            .into_iter()
+            .iter()
             .map(|message| {
-                let value = redactor.redact(&clean_text(&message));
+                let value = redactor.redact(&clean_text(message));
                 if value.is_empty() {
                     return None;
                 }
@@ -460,11 +460,12 @@ fn sanitize_record(raw: RawSession, path_str: &str, redactor: &Redactor) -> Sour
             .collect::<Vec<_>>();
         (kept, positions)
     };
-    let (prompts, p_index) = cleaned(raw.prompts);
-    let (asst, a_index) = cleaned(raw.asst);
+    let (prompts, p_index) = cleaned(&raw.prompts);
+    let (asst, a_index) = cleaned(&raw.asst);
     let timeline = raw
         .timeline
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|mut turn| {
             let positions = match turn.role {
                 Role::Prompt => &p_index,
@@ -479,13 +480,13 @@ fn sanitize_record(raw: RawSession, path_str: &str, redactor: &Redactor) -> Sour
     SourceRecordRow {
         source_path: path_str.to_owned(),
         canonical_id,
-        native_id: raw.id,
-        agent: raw.agent,
+        native_id: raw.id.clone(),
+        agent: raw.agent.clone(),
         source_priority: raw.source_priority,
         msgs: raw.msgs,
         raw_chars,
         title,
-        title_src: raw.title_src,
+        title_src: raw.title_src.clone(),
         cwd,
         start: raw.start,
         end: raw.end,
@@ -536,7 +537,11 @@ fn collect_global_redactor_incremental(
     let mut to_scan: Vec<&(String, PathBuf, String)> = Vec::new();
     for item in all_files {
         let p_str = item.1.to_string_lossy().to_string();
-        if !force_rescan {
+        if !force_rescan
+            && !(dirty.contains(item.1.as_path())
+                && ((item.0 == "codex" && adapters::compressed_rollout(&item.1))
+                    || adapters::export_archive(&item.1, &item.0)))
+        {
             if let Some((cached_sig, has_secrets)) = secret_cache.get(&p_str) {
                 if cached_sig == &item.2 && !*has_secrets {
                     continue;
@@ -578,9 +583,49 @@ fn collect_global_redactor_incremental(
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if agent == "dsh" || matches!(ext.as_str(), "sqlite" | "db" | "zstd") {
+                if agent == "codex" && adapters::compressed_rollout(path) {
+                    match adapters::parse_rollout(path, None, None, |line| {
+                        collect_line(line, &mut r);
+                        // Escaped keys/values can also occur in ignored tool output.
+                        if line.contains(&b'\\') && line.windows(2).any(|w| w == br"\u") {
+                            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
+                                collect_line(value.to_string().as_bytes(), &mut r);
+                            }
+                        }
+                    }) {
+                        Ok(parsed) => {
+                            // Merge decoded context even when only the secret cache
+                            // needs refreshing. Retain a snapshot only for dirty rows.
+                            collect_decoded(&mut r, &parsed.outcome);
+                            if dirty.contains(path.as_path()) {
+                                decoded = Some(parsed.outcome);
+                            }
+                        }
+                        Err(err) => errs.push(format!(
+                            "secret-scan zst failed ({}): {err}",
+                            path.display()
+                        )),
+                    }
+                } else if agent == "dsh"
+                    || matches!(ext.as_str(), "sqlite" | "db" | "zstd")
+                    || adapters::export_archive(path, agent)
+                {
                     // Keep the exact snapshot we scanned, including any exclusions.
-                    match adapters::iter_sessions_with_outcome(path, Some(agent.as_str())) {
+                    let result = if adapters::export_archive(path, agent) {
+                        adapters::export_zip::parse_with(path, agent, |text| {
+                            collect_line(text.as_bytes(), &mut r)
+                        })
+                        .map(|rows| {
+                            if rows.is_empty() {
+                                ParseOutcome::Empty
+                            } else {
+                                ParseOutcome::Sessions(rows)
+                            }
+                        })
+                    } else {
+                        adapters::iter_sessions_with_outcome(path, Some(agent.as_str()))
+                    };
+                    match result {
                         Ok(outcome) => {
                             collect_decoded(&mut r, &outcome);
                             if dirty.contains(path.as_path()) {
@@ -596,7 +641,7 @@ fn collect_global_redactor_incremental(
                     match scan_file_for_secrets(
                         path,
                         &mut r,
-                        agent == "codex" && ext == "jsonl",
+                        matches!(agent.as_str(), "codex" | "claude") && ext == "jsonl",
                         plans.get(&p_str),
                     ) {
                         Ok(s) => snapshot = s,
@@ -785,7 +830,7 @@ pub(crate) fn check_sources(
 ) -> Result<bool> {
     let _lock = KbReadLock::acquire(kb_root)?;
     let start = Instant::now();
-    let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+    let discovery = cfg.discover_sources();
     timings.discovery = start.elapsed().as_micros();
     check_discovered(cfg, kb_root, &discovery.sources, timings)
 }
@@ -843,15 +888,7 @@ fn check_discovered(
     }
     timings.signatures = start.elapsed().as_micros();
 
-    let mut active_roots: Vec<PathBuf> = Vec::new();
-    if !cfg.sources_only {
-        for (_, r) in adapters::default_roots() {
-            active_roots.push(r);
-        }
-    }
-    for sc in &cfg.sources {
-        active_roots.push(crate::config::expand_tilde(&sc.root));
-    }
+    let active_roots = cfg.active_roots();
     for cached_path in file_cache.keys() {
         if !current_paths.contains(cached_path.as_str())
             && is_confirmed_removed(cached_path, &active_roots)
@@ -987,9 +1024,10 @@ pub(crate) fn run_locked(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+    let discovery = cfg.discover_sources();
     let sources: Vec<DiscoveredSource> = discovery.sources;
     let mut warnings: Vec<String> = Vec::new();
+    warnings.extend(discovery.unsupported_logs.warning());
     for sk in &discovery.skipped_files {
         warnings.push(format!(
             "skipped oversized {} source {} ({} bytes > {} bytes limit)",
@@ -1020,15 +1058,7 @@ pub(crate) fn run_locked(
         );
     }
 
-    let mut active_roots: Vec<PathBuf> = Vec::new();
-    if !cfg.sources_only {
-        for (_, r) in adapters::default_roots() {
-            active_roots.push(r);
-        }
-    }
-    for sc in &cfg.sources {
-        active_roots.push(crate::config::expand_tilde(&sc.root));
-    }
+    let active_roots = cfg.active_roots();
 
     let file_cache = if use_staging {
         HashMap::new()
@@ -1066,6 +1096,8 @@ pub(crate) fn run_locked(
         .filter(|(agent, path, _)| agent == "dsh" && adapters::dsh_generation(path).is_some())
         .map(|(_, path, _)| (path.parent(), path.to_string_lossy()))
         .collect();
+    // A rollout may be packed or re-opened between builds. Do not retire
+    // the old path until its sibling actually yielded the original session.
     let mut replacements = Vec::new();
     for (cached_path, meta) in inventory_cache {
         if !current_path_set.contains(cached_path) {
@@ -1075,6 +1107,33 @@ pub(crate) fn run_locked(
                     replacements.push((cached_path, new.as_ref()));
                     continue;
                 }
+            }
+            if meta.agent == "codex" {
+                let sibling = if adapters::compressed_rollout(old) {
+                    Some(old.with_extension(""))
+                } else if old.extension().is_some_and(|ext| ext == "jsonl") {
+                    Some(old.with_extension("jsonl.zst"))
+                } else {
+                    None
+                };
+                if discovery.skipped_files.iter().any(|sk| {
+                    sk.agent == "codex" && (sk.path == old || Some(&sk.path) == sibling.as_ref())
+                }) {
+                    bail!("oversized Codex replacement; archive preserved: {cached_path}");
+                }
+                if let Some(new) = sibling
+                    .as_ref()
+                    .and_then(|p| current_path_set.get(p.to_string_lossy().as_ref()))
+                {
+                    replacements.push((cached_path, new.as_str()));
+                    continue;
+                }
+            }
+            if discovery.unsupported_logs.may_replace(old) && !opts.allow_prune {
+                bail!(
+                    "unsupported compressed replacement for {} source; archive preserved",
+                    meta.agent
+                );
             }
             if is_confirmed_removed(cached_path, &active_roots) {
                 removed_paths.push(cached_path.clone());
@@ -1160,6 +1219,7 @@ pub(crate) fn run_locked(
     if !use_staging
         && dirty_files.is_empty()
         && removed_paths.is_empty()
+        && replacements.is_empty()
         && !config_changed
         && !index_changed
         && !redact_rules_changed
@@ -1209,6 +1269,7 @@ pub(crate) fn run_locked(
     if !use_staging
         && dirty_files.is_empty()
         && removed_paths.is_empty()
+        && replacements.is_empty()
         && !index_changed
         && !redact_rules_changed
         && !prev_in_progress
@@ -1389,7 +1450,7 @@ pub(crate) fn run_locked(
     let mut resumable = Vec::with_capacity(parse_candidates.len());
     for (agent, path, dep_sig) in parse_candidates {
         let key = path.to_string_lossy();
-        let log = agent == "codex"
+        let log = matches!(agent.as_str(), "codex" | "claude")
             && path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
@@ -1402,7 +1463,7 @@ pub(crate) fn run_locked(
                     && m.parser_ver == adapters::parser_version(&agent)
                     && m.session_ids.len() == 1
             }) {
-            db.codex_checkpoint(&key)?
+            db.jsonl_checkpoint(&key, &agent)?
         } else {
             None
         };
@@ -1425,7 +1486,11 @@ pub(crate) fn run_locked(
                 Ok(ParsedSource::from(outcome))
             } else if log {
                 let snapshot = scan_out.snapshots.get(path.to_string_lossy().as_ref());
-                adapters::parse_codex_log(&path, checkpoint, snapshot)
+                if agent == "claude" {
+                    adapters::parse_claude_log(&path, checkpoint, snapshot, &mut false)
+                } else {
+                    adapters::parse_codex_log(&path, checkpoint, snapshot)
+                }
             } else {
                 adapters::iter_sessions_with_outcome(&path, Some(&agent)).map(ParsedSource::from)
             };
@@ -1515,10 +1580,34 @@ pub(crate) fn run_locked(
             jsonl_bytes_reused += reused;
         }
         affected_canonicals.extend(excluded_ids.iter().cloned());
+        // A resumable Claude prefix must be lossless. Never replay a
+        // sanitized title or turn as if it were the original parser state.
         let rows: Vec<_> = batch
-            .into_par_iter()
+            .par_iter()
             .map(|raw| sanitize_record(raw, &path_str, &redactor))
             .collect();
+        let cursor = cursor.filter(|_| agent != "claude" || matches!((batch.as_slice(),rows.as_slice()),([raw],[row]) if raw.title==row.title && raw.cwd==row.cwd && raw.prompts==row.prompts && raw.asst==row.asst));
+        if adapters::export_archive(Path::new(&path_str), &agent) && !opts.allow_prune {
+            if let Some(previous) = inventory_cache.get(&path_str) {
+                let ids: HashSet<_> = rows.iter().map(|row| &row.canonical_id).collect();
+                if previous.session_ids.iter().any(|id| !ids.contains(id)) {
+                    bail!("ZIP export lost previously archived sessions; archive preserved");
+                }
+            }
+        }
+        if agent == "codex"
+            && adapters::compressed_rollout(Path::new(&path_str))
+            && !opts.allow_prune
+        {
+            if let Some(old) = inventory_cache.get(&path_str) {
+                for id in old.session_ids.iter().chain(&old.excluded_ids) {
+                    if !rows.iter().any(|row| row.canonical_id == *id) && !excluded_ids.contains(id)
+                    {
+                        bail!("Codex log changed session identity; archive preserved: {path_str}");
+                    }
+                }
+            }
+        }
         affected_canonicals.extend(rows.iter().map(|row| row.canonical_id.clone()));
         let truncated: usize = rows.iter().map(|r| r.truncated_messages).sum();
         let unsupported: usize = rows.iter().map(|r| r.unsupported_messages).sum();
@@ -1583,18 +1672,26 @@ pub(crate) fn run_locked(
     if !replacements.is_empty() {
         let updates: HashMap<_, _> = dirty_db_updates
             .iter()
-            .map(|u| (u.path.as_str(), &u.rows))
+            .map(|u| (u.path.as_str(), u))
             .collect();
         for (old, new) in replacements {
-            for id in &inventory_cache[old].session_ids {
+            let previous = &inventory_cache[old];
+            let codex = previous.agent == "codex";
+            let excluded = previous.excluded_ids.iter().filter(|_| codex);
+            for id in previous.session_ids.iter().chain(excluded) {
                 let replaced = match updates.get(new) {
-                    Some(rows) => rows.iter().any(|row| row.canonical_id == *id),
-                    None => file_cache
-                        .get(new)
-                        .is_some_and(|cached| cached.session_ids.contains(id)),
+                    Some(u) => {
+                        u.rows.iter().any(|row| row.canonical_id == *id)
+                            || (codex && u.excluded_ids.contains(id))
+                    }
+                    None => file_cache.get(new).is_some_and(|cached| {
+                        cached.session_ids.contains(id)
+                            || (codex && cached.excluded_ids.contains(id))
+                    }),
                 };
                 if !replaced && !hidden.ids.contains(id) {
-                    bail!("DSH replacement did not restore the previous session; archive preserved: {new}");
+                    let kind = if codex { "Codex" } else { "DSH" };
+                    bail!("{kind} replacement did not restore the previous session; archive preserved: {new}");
                 }
             }
             removed_paths.push(old.clone());

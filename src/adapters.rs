@@ -17,8 +17,11 @@ use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
 mod antigravity;
+mod diagnostics;
 mod dsh;
+pub(crate) mod export_zip;
 pub(crate) use antigravity::directories as antigravity_directories;
+pub use diagnostics::{Coverage, UnsupportedLogs};
 pub(crate) use dsh::generation as dsh_generation;
 
 const MAX_DSH_BYTES: u64 = 64 * 1024 * 1024;
@@ -34,6 +37,7 @@ pub fn parser_version(agent: &str) -> u32 {
     match agent {
         "codex" => 4,
         "antigravity" => 4,
+        "claude" => 3,
         _ => 2,
     }
 }
@@ -728,6 +732,105 @@ fn extract_antigravity_user_request(raw: &str) -> &str {
 // ---------------------------------------------------------------------------
 // 2. Codex CLI / Desktop JSONL (turn-aware dedup of event_msg + response_item)
 // ---------------------------------------------------------------------------
+pub(crate) fn compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(".jsonl.zst"))
+}
+
+// Codex repeats inline screenshots in compacted histories and tool results.
+// Only remove a quoted image_url's base64 bytes on an otherwise oversized
+// line. Count every decoded byte, including images, against the file limit.
+fn trim_inline_images(line: &mut Vec<u8>, reader: &mut std::io::Take<impl BufRead>) -> Result<()> {
+    static IMAGE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r#""image_url"[ \t]*:[ \t]*"data:image/(?:png|jpeg|jpg|webp|gif);base64,"#,
+        )
+        .unwrap()
+    });
+    let mut kept = Vec::new();
+    let mut start = 0;
+    for prefix in IMAGE.find_iter(line) {
+        let data = &line[prefix.end()..];
+        let len = data.iter().take_while(|b| base64_byte(**b)).count();
+        if len == 0 || (len < data.len() && data[len] != b'"') {
+            continue;
+        }
+        kept.extend_from_slice(&line[start..prefix.end()]);
+        start = prefix.end() + len;
+        if start == line.len() {
+            loop {
+                let buf = reader.fill_buf()?;
+                let skip = buf.iter().take_while(|b| base64_byte(**b)).count();
+                let next = buf.get(skip).copied();
+                reader.consume(skip);
+                if reader.limit() == 0 {
+                    bail!("source exceeds {MAX_JSONL_BYTES} bytes during read");
+                }
+                match next {
+                    Some(b'"') => break,
+                    None if skip > 0 => continue,
+                    _ => bail!("invalid or incomplete Codex inline image"),
+                }
+            }
+        }
+    }
+    if start == 0 {
+        bail!("line exceeds {MAX_JSONL_LINE_BYTES} bytes");
+    }
+    kept.extend_from_slice(&line[start..]);
+    *line = kept;
+    Ok(())
+}
+
+fn base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+// Limit both the decoder window and decoded stream. Callers must consume
+// the sentinel byte as an error; a truncated frame is never a valid EOF.
+fn zstd_reader(input: impl Read, window: u32, limit: u64) -> Result<std::io::Take<impl BufRead>> {
+    let mut decoder = zstd::Decoder::new(input)?;
+    decoder.window_log_max(window)?;
+    Ok(BufReader::new(decoder).take(limit + 1))
+}
+
+pub(crate) fn read_rollout_lines(
+    path: &Path,
+    input: impl Read,
+    plain_limit: u64,
+    mut cb: impl FnMut(&[u8]),
+) -> Result<()> {
+    if !compressed_rollout(path) {
+        return read_bounded_lines(input, plain_limit, MAX_JSONL_LINE_BYTES, cb);
+    }
+    let mut reader = zstd_reader(input, 26, MAX_JSONL_BYTES)?;
+    let mut line = Vec::new();
+    loop {
+        let room = MAX_JSONL_LINE_BYTES + 1 - line.len();
+        let n = reader
+            .by_ref()
+            .take(room as u64)
+            .read_until(b'\n', &mut line)?;
+        if reader.limit() == 0 {
+            bail!("source exceeds {MAX_JSONL_BYTES} bytes during read");
+        }
+        if line.len() > MAX_JSONL_LINE_BYTES {
+            trim_inline_images(&mut line, &mut reader)?;
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+        }
+        if !line.is_empty() {
+            cb(&line);
+            line.clear();
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
 pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     match parse_codex_outcome(path)? {
         ParseOutcome::Sessions(mut v) | ParseOutcome::Mixed(mut v, _) => Ok(v.pop()),
@@ -774,6 +877,95 @@ impl From<ParseOutcome> for ParsedSource {
     }
 }
 
+/// A candidate cursor is useful only if its entire prefix still matches.
+/// Both parsers must also prove that the bytes consumed belong to the same
+/// snapshot as the secret scan, even when they fall back to a full parse.
+struct JsonlInput<'a> {
+    file: File,
+    size: u64,
+    hash: Sha256,
+    reused: u64,
+    prior: Option<crate::db::SourceRecordRow>,
+    snapshot: Option<&'a JsonlCursor>,
+}
+
+impl<'a> JsonlInput<'a> {
+    fn open(
+        path: &Path,
+        checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
+        snapshot: Option<&'a JsonlCursor>,
+    ) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        let size = snapshot.map_or(metadata.len(), |s| s.offset);
+        if !metadata.is_file() || size > MAX_JSONL_BYTES || metadata.len() < size {
+            bail!("invalid JSONL log type or size ({size} bytes)");
+        }
+        let mut input = Self {
+            file: File::open(path)?,
+            size,
+            hash: Sha256::new(),
+            reused: 0,
+            prior: None,
+            snapshot,
+        };
+        if let Some((cursor, prior)) = checkpoint.filter(|(c, _)| c.offset > 0 && c.offset < size) {
+            let mut writer = digest_io::IoWrapper(Sha256::new());
+            let n = std::io::copy(&mut input.file.by_ref().take(cursor.offset), &mut writer)?;
+            if n == cursor.offset
+                && hex::encode(writer.0.clone().finalize()) == cursor.prefix_sha256
+            {
+                input.hash = writer.0;
+                input.prior = Some(prior);
+                input.reused = n;
+            } else {
+                input.file.rewind()?;
+            }
+        }
+        Ok(input)
+    }
+
+    /// Only plain, newline-terminated snapshots may issue a cursor.
+    fn read(
+        mut self,
+        packed_rollout: Option<&Path>,
+        mut visit: impl FnMut(&[u8]),
+    ) -> Result<Option<JsonlCursor>> {
+        let remaining = self.size - self.reused;
+        let file = self.file.take(remaining);
+        if let Some(path) = packed_rollout {
+            let mut empty = true;
+            read_rollout_lines(path, file, remaining, |bytes| {
+                empty = false;
+                visit(bytes);
+            })?;
+            if empty {
+                bail!("empty or malformed compressed Codex log");
+            }
+            return Ok(None);
+        }
+        let mut consumed = self.reused;
+        let mut newline = false;
+        read_bounded_lines(file, remaining, MAX_JSONL_LINE_BYTES, |bytes| {
+            consumed += bytes.len() as u64;
+            self.hash.update(bytes);
+            newline = bytes.ends_with(b"\n");
+            visit(bytes);
+        })?;
+        let prefix_sha256 = hex::encode(self.hash.finalize());
+        if consumed != self.size
+            || self
+                .snapshot
+                .is_some_and(|s| s.prefix_sha256 != prefix_sha256)
+        {
+            bail!("JSONL log changed after secret scan, retry on refresh");
+        }
+        Ok(newline.then_some(JsonlCursor {
+            offset: self.size,
+            prefix_sha256,
+        }))
+    }
+}
+
 /// Read the old bytes to verify their digest, but decode only the new events.
 /// Appending resumes from sanitized arrays. The separate redaction pass
 /// verifies the prefix and applies global context to both old and new text.
@@ -782,21 +974,35 @@ pub(crate) fn parse_codex_log(
     checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
     snapshot: Option<&JsonlCursor>,
 ) -> Result<ParsedSource> {
-    let metadata = fs::symlink_metadata(path)?;
-    let size = snapshot.map_or(metadata.len(), |s| s.offset);
-    if !metadata.is_file() || size > MAX_JSONL_BYTES || metadata.len() < size {
-        bail!("invalid Codex log type or size ({size} bytes)");
+    parse_rollout(path, checkpoint, snapshot, |_| {})
+}
+
+// Scan compressed records before filtering any events, including tools and
+// subagents. Keep only the parsed session, never the uncompressed log.
+pub(crate) fn parse_rollout(
+    path: &Path,
+    checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
+    snapshot: Option<&JsonlCursor>,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<ParsedSource> {
+    let packed = compressed_rollout(path);
+    if packed && (checkpoint.is_some() || snapshot.is_some()) {
+        bail!("compressed Codex logs cannot be resumed");
     }
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut reused = 0;
-    let mut newline = false;
+    let mut input = JsonlInput::open(path, checkpoint, snapshot)?;
+    let reused = input.reused;
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sid = UUID_RE
         .captures(fname)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| path_derived_id(path, "codex"));
+        .unwrap_or_else(|| {
+            if packed {
+                path_derived_id(&path.with_extension(""), "codex")
+            } else {
+                path_derived_id(path, "codex")
+            }
+        });
     let mut cwd = String::new();
     let mut prompts: Vec<String> = Vec::new();
     let mut asst: Vec<String> = Vec::new();
@@ -812,152 +1018,136 @@ pub(crate) fn parse_codex_log(
     let mut valid_json_lines = 0usize;
     let mut bad_json_lines = 0usize;
 
-    if let Some((cursor, prior)) = checkpoint.filter(|(c, _)| c.offset > 0 && c.offset < size) {
-        let mut writer = digest_io::IoWrapper(hash);
-        let n = std::io::copy(&mut file.by_ref().take(cursor.offset), &mut writer)?;
-        hash = writer.0;
-        if n == cursor.offset && hex::encode(hash.clone().finalize()) == cursor.prefix_sha256 {
-            sid = prior.native_id;
-            cwd = prior.cwd;
-            prompts = prior.prompts;
-            asst = prior.asst;
-            timeline = prior.timeline;
-            msgs = prior.msgs;
-            start = Some(prior.start);
-            end = Some(prior.end);
-            seen_meta = true;
-            reused = n;
-        } else {
-            hash = Sha256::new();
-            file.rewind()?;
-        }
+    if let Some(prior) = input.prior.take() {
+        sid = prior.native_id;
+        cwd = prior.cwd;
+        prompts = prior.prompts;
+        asst = prior.asst;
+        timeline = prior.timeline;
+        msgs = prior.msgs;
+        start = Some(prior.start);
+        end = Some(prior.end);
+        seen_meta = true;
     }
-    let mut consumed = reused;
-    read_bounded_lines(
-        file.take(size - reused),
-        size - reused,
-        MAX_JSONL_LINE_BYTES,
-        |bytes| {
-            consumed += bytes.len() as u64;
-            hash.update(bytes);
-            newline = bytes.ends_with(b"\n");
-            let decoded = String::from_utf8_lossy(bytes);
-            let line = decoded.trim_end_matches(['\r', '\n']);
-            if is_subagent || line.trim().is_empty() {
-                return;
-            }
-            non_empty_lines += 1;
-            if !line.contains("\"response_item\"")
-                && !line.contains("\"session_meta\"")
-                && !line.contains("\"user_message\"")
-            {
-                return;
-            }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+    let cursor = input.read(packed.then_some(path), |bytes| {
+        observe(bytes);
+        let decoded = String::from_utf8_lossy(bytes);
+        let line = decoded.trim_end_matches(['\r', '\n']);
+        if is_subagent || line.trim().is_empty() {
+            return;
+        }
+        non_empty_lines += 1;
+        if !line.contains("\"response_item\"")
+            && !line.contains("\"session_meta\"")
+            && !line.contains("\"user_message\"")
+        {
+            if packed && serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
                 bad_json_lines += 1;
-                return;
-            };
-            valid_json_lines += 1;
-            let ts = parse_ts(rec.get("timestamp"));
-            update_range(&mut start, &mut end, ts);
-            let t = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(p) = rec.get("payload").and_then(|v| v.as_object()) else {
-                return;
-            };
-            match t {
-                "session_meta" => {
-                    if !seen_meta {
-                        seen_meta = true;
-                        // A fork shares its parent's session_id, while id identifies
-                        // the owning thread. Never suppress the parent for a child log.
-                        let field = |key: &str| {
-                            p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-                        };
-                        let subagent = codex_subagent(
-                            field("source"),
-                            p.get("source").and_then(|v| v.get("subagent")),
-                        ) == Some(true);
-                        if let Some(id) = field("id")
-                            .or_else(|| field("session_id"))
-                            .filter(|id| !subagent || Some(*id) != field("parent_thread_id"))
-                        {
-                            sid = id.to_owned();
-                        }
-                        if subagent {
-                            is_subagent = true;
-                            return;
-                        }
-                        if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
-                            if !c.is_empty() {
-                                cwd = c.to_string();
-                            }
-                        }
-                    }
-                }
-                "event_msg" if p.get("type").and_then(|v| v.as_str()) == Some("user_message") => {
-                    if let Some(txt) = p
-                        .get("message")
-                        .or_else(|| p.get("text"))
-                        .and_then(|v| v.as_str())
+            }
+            return;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            bad_json_lines += 1;
+            return;
+        };
+        valid_json_lines += 1;
+        let ts = parse_ts(rec.get("timestamp"));
+        update_range(&mut start, &mut end, ts);
+        let t = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(p) = rec.get("payload").and_then(|v| v.as_object()) else {
+            return;
+        };
+        match t {
+            "session_meta" => {
+                if !seen_meta {
+                    seen_meta = true;
+                    // A fork shares its parent's session_id, while id identifies
+                    // the owning thread. Never suppress the parent for a child log.
+                    let field =
+                        |key: &str| p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let subagent = codex_subagent(
+                        field("source"),
+                        p.get("source").and_then(|v| v.get("subagent")),
+                    ) == Some(true);
+                    if let Some(id) = field("id")
+                        .or_else(|| field("session_id"))
+                        .filter(|id| !subagent || Some(*id) != field("parent_thread_id"))
                     {
-                        let cleaned = clean_text(txt);
-                        let trimmed = cleaned.trim();
-                        if !trimmed.is_empty() && !is_boilerplate(trimmed) {
-                            timeline.push(Turn::prompt(prompts.len(), ts));
-                            prompts.push(trimmed.to_string());
-                            last_event_prompt_pending = Some(trimmed.to_string());
-                            msgs += 1;
-                        }
+                        sid = id.to_owned();
                     }
-                }
-                "response_item" if p.get("type").and_then(|v| v.as_str()) == Some("message") => {
-                    let role = p
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if (role != "user" && role != "assistant")
-                        || internal_phase(p.get("phase").and_then(Value::as_str))
-                        || p.get("thought") == Some(&Value::Bool(true))
-                    {
+                    if subagent {
+                        is_subagent = true;
                         return;
                     }
-                    let raw_txt = blocks_text(p.get("content"));
-                    let cleaned = clean_text(&raw_txt);
+                    if let Some(c) = p.get("cwd").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            cwd = c.to_string();
+                        }
+                    }
+                }
+            }
+            "event_msg" if p.get("type").and_then(|v| v.as_str()) == Some("user_message") => {
+                if let Some(txt) = p
+                    .get("message")
+                    .or_else(|| p.get("text"))
+                    .and_then(|v| v.as_str())
+                {
+                    let cleaned = clean_text(txt);
                     let trimmed = cleaned.trim();
-                    if trimmed.is_empty() || is_boilerplate(trimmed) {
-                        return;
-                    }
-                    if role == "user" {
-                        // Deduplicate ONLY against an immediately preceding event_msg in the same turn
-                        // (including when response_item wraps context around event_msg).
-                        let is_dup = last_event_prompt_pending.as_deref().is_some_and(|prev| {
-                            prev == trimmed || trimmed.contains(prev) || prev.contains(trimmed)
-                        });
-                        if !is_dup {
-                            timeline.push(Turn::prompt(prompts.len(), ts));
-                            prompts.push(trimmed.to_string());
-                            msgs += 1;
-                        }
-                        last_event_prompt_pending = None;
-                    } else {
-                        last_event_prompt_pending = None;
-                        timeline.push(
-                            Turn::assistant(asst.len(), ts)
-                                .with_phase(p.get("phase").and_then(Value::as_str)),
-                        );
-                        asst.push(trimmed.to_string());
+                    if !trimmed.is_empty() && !is_boilerplate(trimmed) {
+                        timeline.push(Turn::prompt(prompts.len(), ts));
+                        prompts.push(trimmed.to_string());
+                        last_event_prompt_pending = Some(trimmed.to_string());
                         msgs += 1;
                     }
                 }
-                _ => {}
             }
-        },
-    )?;
+            "response_item" if p.get("type").and_then(|v| v.as_str()) == Some("message") => {
+                let role = p
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if (role != "user" && role != "assistant")
+                    || internal_phase(p.get("phase").and_then(Value::as_str))
+                    || p.get("thought") == Some(&Value::Bool(true))
+                {
+                    return;
+                }
+                let raw_txt = blocks_text(p.get("content"));
+                let cleaned = clean_text(&raw_txt);
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() || is_boilerplate(trimmed) {
+                    return;
+                }
+                if role == "user" {
+                    // Deduplicate ONLY against an immediately preceding event_msg in the same turn
+                    // (including when response_item wraps context around event_msg).
+                    let is_dup = last_event_prompt_pending.as_deref().is_some_and(|prev| {
+                        prev == trimmed || trimmed.contains(prev) || prev.contains(trimmed)
+                    });
+                    if !is_dup {
+                        timeline.push(Turn::prompt(prompts.len(), ts));
+                        prompts.push(trimmed.to_string());
+                        msgs += 1;
+                    }
+                    last_event_prompt_pending = None;
+                } else {
+                    last_event_prompt_pending = None;
+                    timeline.push(
+                        Turn::assistant(asst.len(), ts)
+                            .with_phase(p.get("phase").and_then(Value::as_str)),
+                    );
+                    asst.push(trimmed.to_string());
+                    msgs += 1;
+                }
+            }
+            _ => {}
+        }
+    })?;
 
-    let prefix_sha256 = hex::encode(hash.finalize());
-    if consumed != size || snapshot.is_some_and(|s| s.prefix_sha256 != prefix_sha256) {
-        bail!("Codex log changed after secret scan, retry on refresh");
+    if packed && bad_json_lines != 0 {
+        bail!("empty or malformed compressed Codex log");
     }
     if is_subagent {
         return Ok(ParseOutcome::Excluded(vec![format!("codex:{sid}")]).into());
@@ -970,7 +1160,8 @@ pub(crate) fn parse_codex_log(
                 path.display()
             );
         }
-        if non_empty_lines > 0 && valid_json_lines == 0 && has_malformed_json_line(path)? {
+        if !packed && non_empty_lines > 0 && valid_json_lines == 0 && has_malformed_json_line(path)?
+        {
             bail!(
                 "incomplete or malformed JSONL in {} (0 valid records)",
                 path.display()
@@ -978,11 +1169,8 @@ pub(crate) fn parse_codex_log(
         }
     }
 
-    let can_resume = seen_meta
-        && start.is_some()
-        && newline
-        && bad_json_lines == 0
-        && last_event_prompt_pending.is_none();
+    let can_resume =
+        seen_meta && start.is_some() && bad_json_lines == 0 && last_event_prompt_pending.is_none();
     let session = make_session(
         path,
         "codex",
@@ -997,11 +1185,8 @@ pub(crate) fn parse_codex_log(
         20,
     )
     .map(|s| s.with_timeline(timeline));
-    let cursor = (can_resume && session.as_ref().is_some_and(|s| s.truncated_messages == 0))
-        .then_some(JsonlCursor {
-            offset: size,
-            prefix_sha256,
-        });
+    let cursor = cursor
+        .filter(|_| can_resume && session.as_ref().is_some_and(|s| s.truncated_messages == 0));
     Ok(ParsedSource {
         outcome: outcome_from_session(session),
         cursor,
@@ -1063,6 +1248,17 @@ pub fn parse_claude(path: &Path) -> Result<Option<RawSession>> {
 }
 
 fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
+    Ok(parse_claude_log(path, None, None, &mut false)?.outcome)
+}
+
+pub(crate) fn parse_claude_log(
+    path: &Path,
+    checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
+    snapshot: Option<&JsonlCursor>,
+    saw_sidechain: &mut bool,
+) -> Result<ParsedSource> {
+    let mut input = JsonlInput::open(path, checkpoint, snapshot)?;
+    let reused = input.reused;
     let mut sid = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1077,7 +1273,19 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
     let mut end = None;
     let mut bad_json_lines = 0usize;
 
-    for_each_lossy_line(path, |line| {
+    if let Some(prior) = input.prior.take() {
+        sid = prior.native_id;
+        title = prior.title;
+        cwd = prior.cwd;
+        prompts = prior.prompts;
+        asst = prior.asst;
+        timeline = prior.timeline;
+        start = Some(prior.start);
+        end = Some(prior.end);
+    }
+    let cursor = input.read(None, |bytes| {
+        let decoded = String::from_utf8_lossy(bytes);
+        let line = decoded.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             return;
         }
@@ -1114,6 +1322,7 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
+            *saw_sidechain = true;
             return;
         }
         let Some(msg) = rec.get("message").and_then(|v| v.as_object()) else {
@@ -1147,6 +1356,10 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
         );
     }
 
+    // The first nonempty summary wins, even a whitespace-only value
+    // that make_session trims to empty. Such a prefix would lose that fact.
+    let can_resume =
+        start.is_some() && bad_json_lines == 0 && (title.is_empty() || !title.trim().is_empty());
     let session = make_session(
         path,
         "claude",
@@ -1160,9 +1373,13 @@ fn parse_claude_outcome(path: &Path) -> Result<ParseOutcome> {
         timeline.len(),
         20,
     );
-    Ok(outcome_from_session(
-        session.map(|s| s.with_timeline(timeline)),
-    ))
+    let cursor = cursor
+        .filter(|_| can_resume && session.as_ref().is_some_and(|s| s.truncated_messages == 0));
+    Ok(ParsedSource {
+        outcome: outcome_from_session(session.map(|s| s.with_timeline(timeline))),
+        cursor,
+        reused,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2261,6 +2478,9 @@ pub fn sniff(path: &Path) -> &'static str {
         .to_ascii_lowercase();
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
+    if compressed_rollout(path) {
+        return "codex";
+    }
     if path.ends_with(".segments/sessions.sqlite")
         || (ext == "zstd" && dsh::generation(path).is_some())
     {
@@ -2338,6 +2558,14 @@ pub fn sniff(path: &Path) -> &'static str {
 /// Checked session parser: enforces regular-file & size caps uniformly for ALL routes,
 /// honors explicit `hint_agent` BEFORE sniffing, and propagates I/O/SQLite errors.
 pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Result<ParseOutcome> {
+    parse_checked(path, hint_agent, &mut false)
+}
+
+fn parse_checked(
+    path: &Path,
+    hint_agent: Option<&str>,
+    subagent: &mut bool,
+) -> Result<ParseOutcome> {
     if path.is_dir() {
         let sessions = parse_opencode_dir(path)?;
         return Ok(if sessions.is_empty() {
@@ -2385,14 +2613,17 @@ pub fn iter_sessions_with_outcome(path: &Path, hint_agent: Option<&str>) -> Resu
     };
 
     match mode {
-        "dsh" => wrap_many(dsh::parse(path, &ext)),
+        "dsh" => wrap_many(dsh::parse(path, &ext, subagent)),
+        "chatgpt" | "claude_web" if export_archive(path, mode) => {
+            wrap_many(export_zip::parse(path, mode))
+        }
         "codex_db" if is_codex_history(path) => codex_db::parse(path),
         "codex_db" => Ok(ParseOutcome::Empty),
         "chatgpt" => wrap_many(parse_chatgpt_many(path)),
         "claude_web" => wrap_many(parse_claude_web_many(path)),
         "antigravity" => parse_antigravity_outcome(path),
         "codex" => parse_codex_outcome(path),
-        "claude" => parse_claude_outcome(path),
+        "claude" => Ok(parse_claude_log(path, None, None, subagent)?.outcome),
         "gemini" => Ok(outcome_from_session(parse_gemini(path, "gemini")?)),
         "qwen" => Ok(outcome_from_session(parse_gemini(path, "qwen")?)),
         "workbuddy" => parse_workbuddy_outcome(path),
@@ -2542,12 +2773,23 @@ pub struct SkippedSourceFile {
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryReport {
+    pub unsupported_logs: UnsupportedLogs,
     pub sources: Vec<DiscoveredSource>,
     pub skipped_files: Vec<SkippedSourceFile>,
     pub explicit_roots_all_skipped: Vec<PathBuf>,
 }
 
+pub(crate) fn export_archive(path: &Path, agent: &str) -> bool {
+    matches!(agent, "chatgpt" | "claude_web")
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
 fn size_cap_for(p: &Path, agent: &str) -> u64 {
+    if (agent == "codex" && compressed_rollout(p)) || export_archive(p, agent) {
+        return MAX_JSONL_BYTES;
+    }
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         ext if ext.eq_ignore_ascii_case("jsonl") && agent != "dsh" => MAX_JSONL_BYTES,
         ext if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("zstd") => {
@@ -2596,6 +2838,7 @@ fn walk_generic(
     agent: &str,
     explicit_source: bool,
     skipped: &mut Vec<SkippedSourceFile>,
+    unsupported: &mut UnsupportedLogs,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
@@ -2604,7 +2847,10 @@ fn walk_generic(
             continue;
         }
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if JUNK_FILENAMES.contains(&fname) {
+        if JUNK_FILENAMES.contains(&fname)
+            || (agent == "workbuddy" && fname.ends_with(".acp-session.json"))
+            || unsupported.observe(agent, p)
+        {
             continue;
         }
         let ext = p
@@ -2629,11 +2875,16 @@ fn files_under(
     agent: &str,
     explicit_source: bool,
     skipped: &mut Vec<SkippedSourceFile>,
+    unsupported: &mut UnsupportedLogs,
 ) -> Vec<PathBuf> {
     let Ok(meta) = fs::metadata(root) else {
         return Vec::new();
     };
     if meta.is_file() {
+        if fs::symlink_metadata(root).is_ok_and(|m| m.is_file()) && unsupported.observe(agent, root)
+        {
+            return Vec::new();
+        }
         return if check_size_cap(root, agent, explicit_source, skipped) {
             vec![root.to_path_buf()]
         } else {
@@ -2643,7 +2894,7 @@ fn files_under(
     let mut got = Vec::new();
     match agent {
         "dsh" => {
-            got = dsh::files(root);
+            got = dsh::files(root, unsupported);
             got.retain(|p| check_size_cap(p, agent, explicit_source, skipped));
         }
         "antigravity" => {
@@ -2654,98 +2905,53 @@ fn files_under(
                         .join(".system_generated")
                         .join("logs")
                         .join("transcript.jsonl");
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        if let Some(logs) = cand.parent().and_then(|dir| fs::read_dir(dir).ok()) {
+                            for file in logs
+                                .flatten()
+                                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                            {
+                                unsupported.observe(agent, &file.path());
+                            }
+                        }
+                    }
                     if check_size_cap(&cand, agent, explicit_source, skipped) {
                         got.push(cand);
                     }
                 }
             }
         }
-        "codex" => {
-            for e in WalkDir::new(root).max_depth(6).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file() {
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if name.starts_with("rollout-")
-                        && name.ends_with(".jsonl")
-                        && check_size_cap(p, agent, explicit_source, skipped)
-                    {
-                        got.push(e.into_path());
+        "codex" | "claude" | "gemini" | "qwen" | "workbuddy" | "cline" | "copilot" | "continue" => {
+            let depth = match agent {
+                "codex" => 6,
+                "workbuddy" | "cline" | "continue" => 3,
+                _ => 4,
+            };
+            for entry in WalkDir::new(root).max_depth(depth).into_iter().flatten() {
+                let p = entry.path();
+                if !entry.file_type().is_file() || unsupported.observe(agent, p) {
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let parent = p
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str());
+                let ext = p.extension().and_then(|x| x.to_str());
+                let matches = match agent {
+                    "codex" => {
+                        name.starts_with("rollout-")
+                            && (name.ends_with(".jsonl") || compressed_rollout(p))
                     }
-                }
-            }
-        }
-        "claude" => {
-            for e in WalkDir::new(root).max_depth(4).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
-                }
-            }
-        }
-        "gemini" | "qwen" => {
-            for e in WalkDir::new(root).max_depth(4).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && p.parent()
-                        .and_then(|x| x.file_name())
-                        .and_then(|s| s.to_str())
-                        == Some("chats")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
-                }
-            }
-        }
-        "workbuddy" => {
-            for e in WalkDir::new(root).max_depth(3).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("jsonl")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
-                }
-            }
-        }
-        "cline" => {
-            for e in WalkDir::new(root).max_depth(3).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.file_name().and_then(|s| s.to_str())
-                        == Some("api_conversation_history.json")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
-                }
-            }
-        }
-        "copilot" => {
-            for e in WalkDir::new(root).max_depth(4).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && p.parent()
-                        .and_then(|x| x.file_name())
-                        .and_then(|s| s.to_str())
-                        == Some("chatSessions")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
-                }
-            }
-        }
-        "continue" => {
-            for e in WalkDir::new(root).max_depth(3).into_iter().flatten() {
-                let p = e.path();
-                if e.file_type().is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && check_size_cap(p, agent, explicit_source, skipped)
-                {
-                    got.push(e.into_path());
+                    "claude" | "workbuddy" => ext == Some("jsonl"),
+                    "gemini" | "qwen" => ext == Some("json") && parent == Some("chats"),
+                    "cline" => name == "api_conversation_history.json",
+                    "copilot" => ext == Some("json") && parent == Some("chatSessions"),
+                    "continue" => ext == Some("json"),
+                    _ => false,
+                };
+                if matches && check_size_cap(p, agent, explicit_source, skipped) {
+                    got.push(entry.into_path());
                 }
             }
         }
@@ -2764,16 +2970,55 @@ fn files_under(
             "antigravity" | "copilot" | "cline" | "opencode" | "dsh"
         )
     {
-        return walk_generic(root, agent, explicit_source, skipped);
+        return walk_generic(root, agent, explicit_source, skipped, unsupported);
     }
     got.sort();
     got.dedup();
     got
 }
 
+impl crate::config::Config {
+    fn discovery_defaults(&self) -> Vec<(&'static str, PathBuf)> {
+        if self.sources_only {
+            return Vec::new();
+        }
+        let mut roots = default_roots();
+        if self.codex_archived_sessions {
+            if let Some(home) = dirs::home_dir() {
+                roots.push(("codex", home.join(".codex/archived_sessions")));
+            }
+        }
+        roots
+    }
+
+    pub fn discover_sources(&self) -> DiscoveryReport {
+        discover_roots(&self.sources, self.discovery_defaults())
+    }
+
+    pub(crate) fn active_roots(&self) -> Vec<PathBuf> {
+        self.discovery_defaults()
+            .into_iter()
+            .map(|(_, path)| path)
+            .chain(self.sources.iter().map(|src| expand_tilde(&src.root)))
+            .collect()
+    }
+}
+
 pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> DiscoveryReport {
+    discover_roots(
+        extra,
+        if use_defaults {
+            default_roots()
+        } else {
+            Vec::new()
+        },
+    )
+}
+
+fn discover_roots(extra: &[SourceConfig], defaults: Vec<(&str, PathBuf)>) -> DiscoveryReport {
     let mut sources = Vec::new();
     let mut skipped_files = Vec::new();
+    let mut unsupported_logs = UnsupportedLogs::default();
     let mut explicit_roots_all_skipped = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -2787,7 +3032,13 @@ pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> Disco
             return;
         }
         let skipped_before = skipped_files.len();
-        let files = files_under(&root, agent, explicit_source, &mut skipped_files);
+        let files = files_under(
+            &root,
+            agent,
+            explicit_source,
+            &mut skipped_files,
+            &mut unsupported_logs,
+        );
         if !files.is_empty() {
             sources.push(DiscoveredSource {
                 agent: agent.to_string(),
@@ -2799,16 +3050,43 @@ pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> Disco
         }
     };
 
-    if use_defaults {
-        for (agent, root) in default_roots() {
-            add(agent, root, false);
-        }
+    for (agent, root) in defaults {
+        add(agent, root, false);
     }
     for item in extra {
         let root = expand_tilde(&item.root);
         add(&item.agent, root, true);
     }
+    // Prefer the active plain log, even when overlapping roots list the
+    // compressed copy separately. Never shadow a file in a different directory.
+    let plain: HashSet<_> = sources
+        .iter()
+        .filter(|s| s.agent == "codex")
+        .flat_map(|s| &s.files)
+        // A rejected live rollout must not silently fall back to stale history.
+        .chain(
+            skipped_files
+                .iter()
+                .filter(|s| s.agent == "codex")
+                .map(|s| &s.path),
+        )
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .cloned()
+        .collect();
+    for src in sources.iter_mut().filter(|s| s.agent == "codex") {
+        src.files
+            .retain(|p| !compressed_rollout(p) || !plain.contains(&p.with_extension("")));
+        if src.files.is_empty()
+            && skipped_files.iter().any(|sk| {
+                sk.agent == "codex" && sk.explicit_source && sk.path.starts_with(&src.root)
+            })
+        {
+            explicit_roots_all_skipped.push(src.root.clone());
+        }
+    }
+    sources.retain(|s| !s.files.is_empty());
     DiscoveryReport {
+        unsupported_logs,
         sources,
         skipped_files,
         explicit_roots_all_skipped,

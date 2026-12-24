@@ -147,7 +147,7 @@ pub fn gate_for_read(
     if !matches!(initial, GateCheck::Dormant(_)) || *refresh_count != 0 {
         return Ok((initial, lock));
     }
-    let discovery = crate::adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+    let discovery = cfg.discover_sources();
     if !has_changes_in_sources(cfg, kb_root, &discovery.sources)? {
         return Ok((initial, lock));
     }

@@ -74,3 +74,4 @@
   - `memory health` 提示冲突、过期和可疑重复等线索，保留人工确认。`clients` 核对 CLI、Skill 和所提供的 MCP 版本及文档指纹。
   - 改进 Gemini 和 Codex 的会话识别及 `workspace review` 目录线索。`workspace related --copies` 比对跨客户端同文会话，不自动合并或绑定目录。
   - 更新 SQLite、中文分词等依赖，保留 Rust 1.89 最低版本和 SQLite 结构版本 5。首次构建会重新分词并更新全文索引和聚类缓存，可复用未变化的归档来源。
+- **2.7.0** 新增[日志覆盖和压缩格式提示](./clients.md#日志覆盖)，支持 Claude Code 的追加解析和 ChatGPT、Claude Web [导出 ZIP 直读](./clients.md#导出包)。直接读取 Codex 的 `rollout-*.jsonl.zst`，无需另存解压副本。同目录同名普通日志优先。可用 `codex_archived_sessions` 选择是否扫描 [Codex 归档目录](./clients.md#codex)，默认关闭。

@@ -1,4 +1,3 @@
-use crate::adapters;
 use crate::builder::{self, BuildOptions, KbReadLock};
 use crate::config::Config;
 use crate::db::Database;
@@ -879,7 +878,7 @@ fn dispatch_tool(
             validate_allowed_keys(args, &[])?;
             let _lock = KbReadLock::acquire(kb_root).map_err(|e| internal_err(e.to_string()))?;
             let gate = load_gate(kb_root);
-            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let discovery = cfg.discover_sources();
             let src_summary: Vec<Value> = discovery
                 .sources
                 .iter()
@@ -928,6 +927,7 @@ fn dispatch_tool(
                 "has_unindexed_changes": has_unindexed,
                 "health": health,
                 "stats": stats,
+                "unsupported_logs":discovery.unsupported_logs,
                 "sources": src_summary
             });
             if let Some(err) = health_error {

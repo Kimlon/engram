@@ -113,7 +113,7 @@ fn read_cold(db: &Connection, path: &Path, segment: i64) -> Result<(Session, usi
         body.len() as u64 == bytes && hex::encode(Sha256::digest(&body)) == checksum,
         "DSH cold archive checksum mismatch"
     );
-    let mut decoder = zstd::Decoder::new(body.as_slice())?;
-    decoder.window_log_max(28)?;
+    let decoder =
+        crate::adapters::zstd_reader(body.as_slice(), 28, crate::adapters::MAX_JSONL_BYTES)?;
     read_jsonl(decoder, true)
 }

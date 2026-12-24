@@ -1,7 +1,7 @@
 use super::{normalize, WorkspaceRecord};
 use crate::adapters::{
-    codex_subagent, dependency_signature, read_bounded_lines, MAX_JSONL_BYTES,
-    MAX_JSONL_LINE_BYTES, MAX_JSON_BYTES,
+    codex_subagent, compressed_rollout, dependency_signature, read_rollout_lines, MAX_JSONL_BYTES,
+    MAX_JSON_BYTES,
 };
 use crate::config::workspace_root;
 use crate::db::Database;
@@ -214,16 +214,11 @@ fn rollout_directories(path: &Path, native: &str) -> Result<Vec<String>> {
         Ok(())
     };
     let mut result = Ok(());
-    read_bounded_lines(
-        fs::File::open(path)?,
-        MAX_JSONL_BYTES,
-        MAX_JSONL_LINE_BYTES,
-        |line| {
-            if result.is_ok() && !line.iter().all(u8::is_ascii_whitespace) {
-                result = read(line);
-            }
-        },
-    )?;
+    read_rollout_lines(path, fs::File::open(path)?, MAX_JSONL_BYTES, |line| {
+        if result.is_ok() && !line.iter().all(u8::is_ascii_whitespace) {
+            result = read(line);
+        }
+    })?;
     result?;
     ensure!(owner_seen, "missing rollout owner");
     Ok(paths)
@@ -299,7 +294,9 @@ fn file_directories(
         gemini_directories(path, native)?
     } else {
         ensure!(
-            path.extension().is_some_and(|e| e == "jsonl") && meta.len() <= MAX_JSONL_BYTES,
+            (path.extension().is_some_and(|e| e == "jsonl")
+                || (agent == "codex" && compressed_rollout(path)))
+                && meta.len() <= MAX_JSONL_BYTES,
             "invalid rollout"
         );
         rollout_directories(path, native)?

@@ -133,3 +133,50 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:46:00Z	compatibility	sync	a5038b1	ed5641e56160a430	Reviewed separate component names and whole field names in plain and punctuated requests.	holds
 2026-12-24T14:50:43Z	quotes	run	a5038b1	d2afc678760ae83a	exit 0, 3 s	holds
 2026-12-24T14:50:53Z	quotes	sync	a5038b1	d2afc678760ae83a	Checked shared context and brief literal matching for Chinese and ASCII question marks, plus timeout exclusion. Search scope and original query remain intact.	holds
+2026-12-24T15:53:47Z	packed	add	75600c1	e0fe233c38118c1d	Codex compression and reopening retain session identity and turns. A broken replacement cannot retire the prior archive.	unchecked
+2026-12-24T15:53:47Z	answer	run	75600c1	16fa2e4878333ca5	exit 0, 6.5 s	holds
+2026-12-24T15:53:54Z	memory	run	75600c1	3a98a0dc2438f433	exit 0, 1.6 s	holds
+2026-12-24T15:53:56Z	owners	run	75600c1	38517658d9a45202	exit 0, 1.4 s	holds
+2026-12-24T15:53:57Z	net	run	75600c1	4a49bb1e73717584	exit 0, 2.3 s	holds
+2026-12-24T15:53:59Z	scope	run	75600c1	e364c8bdc9532337	exit 0, 4.4 s	holds
+2026-12-24T15:54:04Z	quotes	run	75600c1	f703810e3b4ec0ba	exit 0, 4.5 s	holds
+2026-12-24T15:54:08Z	bundle	run	75600c1	613be2ba74abe7a7	exit 0, 0.8 s	holds
+2026-12-24T15:54:49Z	packed	mutate	75600c1	e0fe233c38118c1d	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/packed.txt	killed 1 of 1
+2026-12-24T15:54:09Z	compatibility	run	75600c1	dd42b39bc0cbcab5	exit 0, 59.4 s	holds
+2026-12-24T15:55:08Z	packed	run	75600c1	e0fe233c38118c1d	exit 0, 8.5 s	holds
+2026-12-24T15:55:25Z	answer	sync	75600c1	16fa2e4878333ca5	CLI and MCP use config-based source discovery. No answer fingerprint or project matching rules changed.	holds
+2026-12-24T15:55:25Z	owners	sync	75600c1	38517658d9a45202	Packed Codex evidence uses the shared bounded reader followed by the existing typed owner and directory checks.	holds
+2026-12-24T15:55:25Z	net	sync	75600c1	4a49bb1e73717584	Source reporting and probe share configured discovery. Token budget accounting remains unchanged.	holds
+2026-12-24T15:55:25Z	quotes	sync	75600c1	f703810e3b4ec0ba	Read freshness now checks the same packed inventory as build. Quote and correction windows remain unchanged.	holds
+2026-12-24T15:55:25Z	bundle	sync	75600c1	613be2ba74abe7a7	MCP status uses configured sources. The clients suite verified the updated skill bundle and version.	holds
+2026-12-24T15:55:26Z	compatibility	sync	75600c1	dd42b39bc0cbcab5	Reviewed archive opt-in, scan and parse snapshot sharing and sibling replacement guards. Compatibility checks passed.	holds
+2026-12-24T16:00:14Z	owners	run	75600c1	e27011db54a4c6e9	exit 0, 1.3 s	holds
+2026-12-24T16:00:15Z	owners	sync	75600c1	e27011db54a4c6e9	Reviewed filtering of oversized live sources and the shared reader limit for skipped inline images. Typed owner validation is unchanged.	holds
+2026-12-24T16:00:15Z	packed	run	75600c1	f3a5d0fd93d21336	exit 0, 8.4 s	holds
+2026-12-24T16:00:24Z	packed	sync	75600c1	f3a5d0fd93d21336	Oversized plain logs shadow stale packed copies. Direct MCP, excluded IDs, split image fields and total limit checks passed.	holds
+2026-12-24T16:01:04Z	packed	mutate	75600c1	f3a5d0fd93d21336	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/packed.txt	killed 1 of 1
+2026-12-24T16:01:54Z	packed	run	75600c1	6634cd233907678c	exit 0, 9.1 s	holds
+2026-12-24T16:02:03Z	packed	sync	75600c1	6634cd233907678c	Checked retained and dirty packed messages during redaction refresh, including escaped context in tool output, and verified SQLite child exclusions.	holds
+2026-12-24T16:02:04Z	compatibility	run	75600c1	45cc2217f2feefe9	exit 0, 70.4 s	holds
+2026-12-24T16:03:14Z	compatibility	sync	75600c1	45cc2217f2feefe9	Reviewed re-redaction of cached sources and decoded Codex messages across secret rules version changes. Existing client compatibility suite passed.	holds
+2026-12-24T16:04:23Z	packed	mutate	75600c1	6634cd233907678c	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/packed.txt	killed 2 of 2
+2026-12-24T16:23:50Z	transcripts	add	75600c1	ddb87e57a28d398b	A compressed replacement cannot silently remove archived sessions. Diagnostic counts exclude ignored auxiliary files and Claude append must match a full parse.	unchecked
+2026-12-24T16:23:50Z	answer	run	75600c1	d8fb6c3abf1fa2d8	exit 0, 3.7 s	holds
+2026-12-24T16:23:54Z	memory	run	75600c1	3a98a0dc2438f433	exit 0, 1.7 s	holds
+2026-12-24T16:23:56Z	owners	run	75600c1	762a3e78cf46348d	exit 0, 1.3 s	holds
+2026-12-24T16:23:57Z	net	run	75600c1	be217fb1484652a9	exit 0, 1.9 s	holds
+2026-12-24T16:23:59Z	scope	run	75600c1	e364c8bdc9532337	exit 0, 2.2 s	holds
+2026-12-24T16:24:01Z	quotes	run	75600c1	f703810e3b4ec0ba	exit 0, 3.4 s	holds
+2026-12-24T16:24:05Z	bundle	run	75600c1	797786913e476068	exit 0, 0.8 s	holds
+2026-12-24T16:24:05Z	compatibility	run	75600c1	2f12dcee3c927db3	exit 0, 57.9 s	holds
+2026-12-24T16:25:03Z	packed	run	75600c1	18d8463676cd3191	exit 0, 8.5 s	holds
+2026-12-24T16:25:12Z	transcripts	run	75600c1	ddb87e57a28d398b	exit 0, 4.6 s	holds
+2026-12-24T16:25:24Z	answer	sync	75600c1	d8fb6c3abf1fa2d8	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:25:24Z	owners	sync	75600c1	762a3e78cf46348d	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:25:24Z	net	sync	75600c1	be217fb1484652a9	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:25:24Z	bundle	sync	75600c1	797786913e476068	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:25:24Z	compatibility	sync	75600c1	2f12dcee3c927db3	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:25:24Z	packed	sync	75600c1	18d8463676cd3191	Reviewed 2.7.0 discovery, bounded ZIP decoding, shared JSONL snapshots, cached redaction, CLI and MCP diagnostics. Existing contract passed against these changes.	holds
+2026-12-24T16:26:06Z	transcripts	mutate	75600c1	ddb87e57a28d398b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-24T16:27:32Z	transcripts	run	75600c1	205425b29bc04846	exit 0, 5.5 s	holds
+2026-12-24T16:27:38Z	transcripts	sync	75600c1	205425b29bc04846	Review confirmed non-JSON ZIP readme files must be ignored. Split numbering, privacy and missing-ID guards unchanged.	holds

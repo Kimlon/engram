@@ -862,37 +862,38 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Probe { json } => {
-            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let discovery = cfg.discover_sources();
             let srcs = &adapters::probe_sources(discovery.sources);
             let mut rows = Vec::new();
-            let mut total_sessions = 0usize;
-            let mut parse_errors = 0usize;
+            let mut coverage = adapters::Coverage::default();
             for src in srcs {
-                let mut n = 0usize;
+                let mut row = adapters::Coverage::default();
                 for f in &src.files {
-                    match adapters::iter_sessions_checked(f, Some(&src.agent)) {
-                        Ok(batch) => n += batch.len(),
-                        Err(e) => {
-                            parse_errors += 1;
-                            if !json {
-                                let _ = writeln!(
-                                    io::stderr(),
-                                    "[warn] probe parse failed ({}): {e}",
-                                    f.display()
-                                );
-                            }
+                    if let Err(e) = row.inspect(f, &src.agent) {
+                        if !json {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "[warn] probe parse failed ({}): {e}",
+                                f.display()
+                            );
                         }
                     }
                 }
-                total_sessions += n;
+                coverage.merge(row);
                 rows.push(serde_json::json!({
                     "agent": src.agent,
                     "files": src.files.len(),
-                    "sessions": n,
+                    "sessions": row.sessions,
+                    "coverage":row,
                     "root": src.root
                 }));
             }
+            let total_sessions = coverage.sessions;
+            let parse_errors = coverage.failed;
             if !json {
+                if let Some(warning) = discovery.unsupported_logs.warning() {
+                    writeln_stdout(&warning)?;
+                }
                 for sk in &discovery.skipped_files {
                     let _ = writeln!(
                         io::stderr(),
@@ -907,13 +908,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
                     "total_sessions": total_sessions,
+                    "coverage": coverage,
+                    "unsupported_logs":discovery.unsupported_logs,
                     "parse_errors": parse_errors,
                     "sources": rows,
                     "skipped_files": discovery.skipped_files,
                     "explicit_roots_all_skipped": discovery.explicit_roots_all_skipped
                 }))?)?;
             } else if srcs.is_empty() {
-                if discovery.skipped_files.is_empty() {
+                if discovery.unsupported_logs.total > 0 {
+                    writeln_stdout("未发现可解析的本地 AI 客户端转录。")?;
+                } else if discovery.skipped_files.is_empty() {
                     writeln_stdout(
                         "未发现任何本地 AI 客户端转录。可在 config.json 中添加 sources。",
                     )?;
@@ -937,6 +942,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         r["root"].as_str().unwrap_or("")
                     ))?;
                 }
+                writeln_stdout(&format!(
+                    "文件覆盖：有效 {}，空或无对话 {}，子代理 {}，失败 {}。",
+                    coverage.parsed, coverage.empty, coverage.subagent, coverage.failed
+                ))?;
                 writeln_stdout(&format!(
                     "\n合计 {} 个会话，来自 {} 个来源（解析失败 {} 文件，超限跳过 {} 文件）。",
                     total_sessions,
@@ -1465,7 +1474,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let db = Database::open_readonly(&kb_root)?;
             db.ensure_consistent_for_read(&kb_root)?;
             let gate = load_gate(&kb_root);
-            let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
+            let discovery = cfg.discover_sources();
             let health = db.health(&discovery.skipped_files)?;
             let pending = builder::has_changes_in_sources(&cfg, &kb_root, &discovery.sources)?;
             let topics = db.load_topics(false)?;
@@ -1484,6 +1493,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "gate": gate,
                     "sessions": sessions.len(),
                     "health": health,
+                    "unsupported_logs":discovery.unsupported_logs,
                     "has_unindexed_changes": pending,
                     "by_agent": by_agent,
                     "topic_pages": topics.len(),
@@ -1502,6 +1512,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .map(|(k, v)| format!("{k}×{v}"))
                     .collect();
                 writeln_stdout(&format!("Engram 审核报告 {}", builder::now_str()))?;
+                if let Some(warning) = discovery.unsupported_logs.warning() {
+                    writeln_stdout(&warning)?;
+                }
                 if let Some(g) = gate {
                     writeln_stdout(&format!("自检：{} ｜ {}", g.status, g.reason))?;
                     writeln_stdout(&format!(
