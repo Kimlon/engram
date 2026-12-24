@@ -1,0 +1,41 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test client_continuity
+# defect: src/bindings/evidence.rs:182 edit: Only the matching session owner may supply a directory hint.
+# exit: 101
+# digest: ae5bd91506b523f7
+FAIL  owners. a planted defect made the check fail at src/bindings/evidence.rs:182: edit: Only the matching session owner may supply a directory hint. (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+warning: unused variable: `native`
+   --> src/bindings/evidence.rs:174:37
+    |
+174 | fn rollout_directories(path: &Path, native: &str) -> Result<Vec<String>> {
+    |                                     ^^^^^^ help: if this is intentional, prefix it with an underscore: `_native`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `engram` (lib) generated 1 warning (run `cargo fix --lib -p engram` to apply 1 suggestion)
+    Finished `test` profile [unoptimized] target(s) in 1.75s
+     Running tests/client_continuity.rs (<project>/target/engram-verification-1798111694/debug/build/engram/06860e1b3726d793/out/client_continuity-06860e1b3726d793)
+
+running 3 tests
+test owner_must_match_the_indexed_session_even_when_file_signature_matches ... FAILED
+test review_uses_verified_directories_only_and_keeps_client_identities_until_approval ... ok
+test review_rejects_ambiguous_stale_or_incomplete_evidence_without_exposing_paths ... ok
+
+failures:
+
+---- owner_must_match_the_indexed_session_even_when_file_signature_matches stdout ----
+
+thread 'owner_must_match_the_indexed_session_even_when_file_signature_matches' (3962596) panicked at tests/client_continuity.rs:286:5:
+assertion `left == right` failed
+  left: "candidate"
+ right: "unavailable"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    owner_must_match_the_indexed_session_even_when_file_signature_matches
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+error: test failed, to rerun pass `--test client_continuity`

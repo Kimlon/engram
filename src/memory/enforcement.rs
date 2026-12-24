@@ -62,7 +62,7 @@ fn located(text: &str, symbol: Option<&str>) -> bool {
 }
 
 fn fingerprint(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 impl Enforcement {

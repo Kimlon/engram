@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test unified measured_recall
+# defect: src/efficiency.rs:124 edit: Ignore changes to the answer
+# exit: 101
+# digest: 8392764cfe416600
+FAIL  answer. a planted defect made the check fail at src/efficiency.rs:124: edit: Ignore changes to the answer (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+    Finished `test` profile [unoptimized] target(s) in 1.93s
+     Running tests/unified.rs (<project>/target/engram-verification-1798111694/debug/build/engram/af144c55b00d74d4/out/unified-af144c55b00d74d4)
+
+running 1 test
+test measured_recall_is_scoped_signed_and_suppresses_only_current_text ... FAILED
+
+failures:
+
+---- measured_recall_is_scoped_signed_and_suppresses_only_current_text stdout ----
+
+thread 'measured_recall_is_scoped_signed_and_suppresses_only_current_text' (3931782) panicked at tests/unified.rs:313:5:
+assertion `left == right` failed
+  left: Bool(true)
+ right: false
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    measured_recall_is_scoped_signed_and_suppresses_only_current_text
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1.94s
+
+error: test failed, to rerun pass `--test unified`

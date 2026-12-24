@@ -14,7 +14,7 @@ mod related;
 mod review;
 pub use evidence::ReviewDirectory;
 pub(crate) use evidence::{directory as evidence_directory, generic as generic_directory};
-pub use related::{related, RelatedDirectory};
+pub use related::{related, related_with_copies, RelatedDirectory};
 pub use review::{apply_review, review, Review, ReviewItem};
 
 const FILE: &str = "workspaces.json";

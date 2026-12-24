@@ -9,7 +9,13 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**[Engram 2.3.0](https://github.com/Kimlon/engram/releases/tag/v2.3.0)** 优先列出跨会话重复出现的[记忆候选](#项目长期记忆)，并提供项目规则和 Skill 的只读修订建议。你可以记录记忆可能失效的原因，折叠已由代码或测试落实的规则。目标文件有变化时，Engram 会重新显示仍然有效的规则，提醒你复核。[下载预编译程序](#下载预编译程序) · [查看升级步骤](#从旧版升级)
+**Engram 2.6.0** 合并了 2.4 和 2.5 的改进。你可以在检索前判断是否需要历史记录，在检索后查看返回了多少内容。已有 2.3.0 知识库可沿用 SQLite 结构版本 5。[下载预编译程序](#下载预编译程序) · [查看升级步骤](#从旧版升级)
+
+- 接续任务时先判断是否值得检索。可用 `engram recall "翻译以下内容" --plan` 获取建议。用 `engram recall --measure` 查看证据、正文估算量和可复用的指纹。
+- `engram savings --query "登录态" --query "登录态"` 在同一快照上回放两次检索。比较完整读取相关会话一次与每次接收检索结果的估算成本，重复输出也计入。净值可为负，不能换算为实际账单。[查看计量口径](./references/commands.md#离线回放与计量口径)
+- `engram memory health` 列出需要人工核对的记忆。`engram clients` 检查本地 Skill 副本。[核对运行中的 MCP](./references/clients.md#核对客户端版本) 后再判断是否需要更新。
+
+从 2.3.0 起，Engram 优先列出跨会话重复出现的[记忆候选](#项目长期记忆)，并提供项目规则和 Skill 的只读修订建议。你可以记录记忆可能失效的原因，折叠已由代码或测试落实的规则。目标文件有变化时，Engram 会重新显示仍然有效的规则，提醒你复核。
 
 ```bash
 # 建库后，在项目根目录运行
@@ -119,12 +125,12 @@ engram search "SQLITE_BUSY" --cwd .
 | macOS Apple Silicon | `aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `x86_64-apple-darwin.tar.gz` |
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | [请先查看该版本的发布说明](https://github.com/Kimlon/engram/releases/tag/v2.3.0) |
+| Windows x64 | 本版暂未验证，建议暂缓升级 |
 
-以下以 [2.3.0](https://github.com/Kimlon/engram/releases/tag/v2.3.0) 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
+以下以 2.6.0 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.3.0-aarch64-apple-darwin.tar.gz
+archive=engram-v2.6.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -140,7 +146,7 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。在本地 2.3.0 源码根目录运行以下命令，预期输出 `engram 2.3.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.6.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
 cargo build --release --locked
@@ -157,6 +163,15 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.3.0 升级到 2.6.0
+
+2.6.0 沿用 SQLite 结构版本 5。分词器已更新，首次运行 `build` 会重新分词并刷新全文索引和聚类缓存，耗时可能比日常增量更新长。未变化的归档来源可复用。2.4 和 2.5 的开发版本也适用以下步骤。
+
+1. 确认原始来源在线，保留旧程序、配置和 Skill。用旧程序执行 `engram backup "$HOME/engram-backup-pre-2.6.0"`，备份到尚不存在的目录。自定义配置或知识库路径时，各步使用相同的 `--config` 和 `--kb`。
+2. 在新包解压目录中运行 `./engram --version` 和 `./engram upgrade-check`。确认版本为 `2.6.0`、`ready` 为真且会话差异符合预期。若来源缺失或差异异常，保留旧版并先排查。
+3. 按[安装说明](#安装)替换 CLI，运行 `engram build` 和 `engram lint --json`。同步各客户端的 `SKILL.md` 和 `references/`，重启 MCP 服务，按[客户端核对步骤](./references/clients.md#核对客户端版本)确认运行版本和文档指纹。
+4. 需要回退时，恢复旧程序和对应的 Skill，用 `engram restore "$HOME/engram-backup-pre-2.6.0" --to "$HOME/engram-restored-2.3.0"` 恢复到新目录。通过 `--kb` 指向该目录，核对数据后再切换。
 
 ### 从 2.1.0 升级到 2.3.0
 
@@ -684,6 +699,8 @@ engram bench --sessions 10000   # 本机万级会话压力测试
 无命中检索单独统计一词和六词查询各三次的中位数，覆盖全文索引和子串回退。真实库的 `build --json` 还提供 `source_record_changes` 和 `secret_scan_bytes_reused`，便于区分会话写入、来源记录变更和脱敏扫描复用。字段口径见[命令速查](./references/commands.md#cli-命令)。
 
 Top-5 命中率统计前 5 条结果中包含预期工作区的查询占比。基准还检查长正文中段关键词能否定位并在 `full` 模式展开，以及分页拼接能否与一次查询一致且无重复。评测未通过时命令以非零状态退出。这些检查覆盖合成样本，实际检索质量还取决于你的语料和词表。
+
+首条证据评测分别验证原话、改述、引用恢复和询问修正时的旧值误召回。样本数量小，适合回归对照，不能代表实际任务命中率。
 
 另有一组固定的双语和精确标识符样本，独立于 `--sessions` 的取值。Hit@1 检查第一条是否为指定会话，MRR@5 计算前五名中目标排名倒数的平均值，未找到计 0。时间线和项目接续分别核对 1,200 Token 内能否找回查询词之外的预期证据。
 

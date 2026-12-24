@@ -3144,6 +3144,52 @@ fn v110_atomic_staging_failure_preserves_live_files_and_read_guard_blocks_mixed_
 }
 
 #[test]
+fn older_jieba_index_rebuilds_once_without_reparsing_sources() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let kb = dir.path().join("kb");
+    fs::create_dir_all(&src).unwrap();
+    write_codex_jsonl(
+        &src.join("rollout-dict.jsonl"),
+        "dict",
+        "/repo/dict",
+        1_765_000_000,
+        &[("确认中文分词结果。", "结论：保留原文。")],
+    );
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().into_owned(),
+        sources: vec![SourceConfig {
+            agent: "codex".into(),
+            root: src.to_string_lossy().into_owned(),
+        }],
+        sources_only: true,
+        ..Config::default()
+    };
+    let build = || builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(build().sessions_total, 1);
+    // jieba-rs 0.7, index rules 3, no user dictionary.
+    let old = "3e131aa812885582";
+    {
+        let db = Database::open(&kb).unwrap();
+        db.set_meta("tokenizer_fingerprint", old).unwrap();
+        db.conn
+            .execute("UPDATE session_cluster_terms SET tok_fp=?1", [old])
+            .unwrap();
+    }
+    assert!(builder::has_unindexed_changes(&cfg, &kb).unwrap());
+    let refreshed = build();
+    assert_eq!(refreshed.files_parsed, 0);
+    assert_eq!(refreshed.sessions_upserted, 1);
+    let cached = Database::open_readonly(&kb)
+        .unwrap()
+        .load_session_cluster_terms()
+        .unwrap();
+    assert_eq!(cached["codex:dict"].tok_fp, cfg.tokenizer_fingerprint());
+    assert!(!builder::has_unindexed_changes(&cfg, &kb).unwrap());
+    assert_eq!(build().sessions_upserted, 0);
+}
+
+#[test]
 fn v110_config_only_change_reuses_cleaned_source_records() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");

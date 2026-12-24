@@ -23,7 +23,7 @@ pub(crate) use dsh::generation as dsh_generation;
 
 const MAX_DSH_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_JSONL_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SQLITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MSG_CHARS: usize = 262_144;
@@ -251,7 +251,7 @@ fn path_derived_id(path: &Path, fallback: &str) -> String {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut h = Sha256::new();
     h.update(canonical.to_string_lossy().as_bytes());
-    let digest = format!("{:x}", h.finalize());
+    let digest = hex::encode(h.finalize());
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -404,7 +404,7 @@ fn hash_dependencies(
             }
         }
     }
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 
 pub fn blocks_text(content: Option<&Value>) -> String {
@@ -735,6 +735,18 @@ pub fn parse_codex(path: &Path) -> Result<Option<RawSession>> {
     }
 }
 
+/// Unknown marker types do not exclude a session at ingestion, but cannot
+/// establish ownership when reviewing a proposed directory.
+pub(crate) fn codex_subagent(source: Option<&str>, marker: Option<&Value>) -> Option<bool> {
+    match marker {
+        None => Some(source == Some("subagent")),
+        Some(Value::Null) => Some(false),
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::Object(_) | Value::String(_)) => Some(true),
+        _ => None,
+    }
+}
+
 fn internal_phase(phase: Option<&str>) -> bool {
     matches!(
         phase,
@@ -801,8 +813,10 @@ pub(crate) fn parse_codex_log(
     let mut bad_json_lines = 0usize;
 
     if let Some((cursor, prior)) = checkpoint.filter(|(c, _)| c.offset > 0 && c.offset < size) {
-        let n = std::io::copy(&mut file.by_ref().take(cursor.offset), &mut hash)?;
-        if n == cursor.offset && format!("{:x}", hash.clone().finalize()) == cursor.prefix_sha256 {
+        let mut writer = digest_io::IoWrapper(hash);
+        let n = std::io::copy(&mut file.by_ref().take(cursor.offset), &mut writer)?;
+        hash = writer.0;
+        if n == cursor.offset && hex::encode(hash.clone().finalize()) == cursor.prefix_sha256 {
             sid = prior.native_id;
             cwd = prior.cwd;
             prompts = prior.prompts;
@@ -859,10 +873,10 @@ pub(crate) fn parse_codex_log(
                         let field = |key: &str| {
                             p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
                         };
-                        let subagent = matches!(
+                        let subagent = codex_subagent(
+                            field("source"),
                             p.get("source").and_then(|v| v.get("subagent")),
-                            Some(Value::Object(_) | Value::String(_) | Value::Bool(true))
-                        ) || field("source") == Some("subagent");
+                        ) == Some(true);
                         if let Some(id) = field("id")
                             .or_else(|| field("session_id"))
                             .filter(|id| !subagent || Some(*id) != field("parent_thread_id"))
@@ -941,7 +955,7 @@ pub(crate) fn parse_codex_log(
         },
     )?;
 
-    let prefix_sha256 = format!("{:x}", hash.finalize());
+    let prefix_sha256 = hex::encode(hash.finalize());
     if consumed != size || snapshot.is_some_and(|s| s.prefix_sha256 != prefix_sha256) {
         bail!("Codex log changed after secret scan, retry on refresh");
     }
@@ -1871,7 +1885,7 @@ pub fn parse_cline(path: &Path) -> Result<Option<RawSession>> {
                     .unwrap_or_default();
                 let mut h = Sha256::new();
                 h.update(root_str.as_bytes());
-                let digest = format!("{:x}", h.finalize());
+                let digest = hex::encode(h.finalize());
                 got.id = format!("{parent_name}-{}", &digest[..6]);
             }
         }
@@ -2803,4 +2817,16 @@ pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> Disco
 
 pub fn discover(extra: &[SourceConfig], use_defaults: bool) -> Vec<DiscoveredSource> {
     discover_with_report(extra, use_defaults).sources
+}
+
+/// A file may also be listed under a nested source root. Keep each root
+/// visible in the probe, but charge a path only to its first root per client.
+/// Never modify the source inventories used to detect offline files.
+pub fn probe_sources(mut sources: Vec<DiscoveredSource>) -> Vec<DiscoveredSource> {
+    let mut seen = HashMap::<String, HashSet<PathBuf>>::new();
+    for source in &mut sources {
+        let files = seen.entry(source.agent.clone()).or_default();
+        source.files.retain(|file| files.insert(file.clone()));
+    }
+    sources
 }

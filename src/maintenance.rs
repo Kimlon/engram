@@ -192,9 +192,9 @@ fn inventory(root: &Path) -> Result<Manifest> {
             .to_str()
             .context("invalid filename")?;
         let path = rel.replace(std::path::MAIN_SEPARATOR, "/");
-        let mut hash = Sha256::new();
+        let mut hash = digest_io::IoWrapper(Sha256::new());
         bytes += io::copy(&mut File::open(entry.path())?, &mut hash)?;
-        files.insert(path, format!("{:x}", hash.finalize()));
+        files.insert(path, hex::encode(hash.0.finalize()));
     }
     Ok(Manifest {
         format: FORMAT,

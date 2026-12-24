@@ -27,6 +27,8 @@ pub enum Intent {
 pub struct Answer {
     pub intent: Intent,
     pub text: String,
+    #[serde(skip)]
+    pub sources: Vec<String>,
 }
 
 pub struct Request {
@@ -153,6 +155,10 @@ fn route(query: &str) -> (Intent, String) {
 }
 
 impl Request {
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
     pub fn new(
         cfg: &Config,
         cwd: &str,
@@ -210,6 +216,54 @@ impl Request {
         })
     }
 
+    /// A routing hint only. Never suppress an explicit lookup or access the archive.
+    pub fn plan(&self, explicit_intent: bool) -> serde_json::Value {
+        let topic = self.topic.to_lowercase();
+        let (action, reason) = if explicit_intent
+            || self.role.is_some()
+            || self.intent != Intent::Search
+            || super::snippet::speaker_query(&self.topic).is_some()
+            || [
+                "上次",
+                "之前",
+                "以前",
+                "当时",
+                "历史记录",
+                "项目约定",
+                "上回",
+                "原话",
+                "previously",
+                "last time",
+                "earlier decision",
+                "prior conversation",
+            ]
+            .iter()
+            .any(|s| topic.contains(s))
+        {
+            ("lookup", "历史证据或明确的检索要求")
+        } else if [
+            "翻译以下",
+            "翻译下面",
+            "将以下文字翻译",
+            "把下面的内容翻译",
+            "把下面的文字改写",
+            "润色以下",
+            "改写以下",
+            "总结以下",
+            "translate the following",
+            "rewrite the following",
+            "summarize the following",
+        ]
+        .iter()
+        .any(|s| topic.starts_with(s))
+        {
+            ("skip", "先使用本轮给出的材料，缺少历史依据时再查")
+        } else {
+            ("check_context", "已有足够证据时跳过，否则只查一个项目")
+        };
+        serde_json::json!({"action":action,"reason":reason,"intent":self.intent,"max_tokens":self.budget})
+    }
+
     pub fn run(self, cfg: &Config, root: &Path) -> Result<Answer> {
         let _lock = KbReadLock::acquire(root)?;
         let (header, limit) = match self.intent {
@@ -228,6 +282,7 @@ impl Request {
             ..Default::default()
         };
         let budget = self.budget.saturating_sub(est_tokens(header));
+        let mut sources = Vec::new();
         let body = if budget == 0 {
             String::new()
         } else {
@@ -247,15 +302,24 @@ impl Request {
                         let left = budget.saturating_sub(est_tokens(&memory));
                         // Use the same inspection even when the budget skips
                         // the memory section. A brief can quote the same rule.
-                        memory
-                            + &brief_with_memories(cfg, root, &opts, left, Some(&records))?
-                                .render(left)
+                        if left == 0 {
+                            memory
+                        } else {
+                            let brief =
+                                brief_with_memories(cfg, root, &opts, left, Some(&records))?;
+                            sources.extend(brief.source_ids().into_iter().map(str::to_owned));
+                            memory + &brief.render(left)
+                        }
                     }
                 }
                 Intent::Decisions => {
-                    decision_page(cfg, root, &opts, budget, false, None)?.render(budget)
+                    let report = decision_page(cfg, root, &opts, budget, false, None)?;
+                    sources.extend(report.source_ids().map(str::to_owned));
+                    report.render(budget)
                 }
                 Intent::Inbox => {
+                    // Summary-only replies count returned text but have no
+                    // full-archive baseline (see references/commands.md).
                     let filter = InboxFilter::new(None, None, None, false)?
                         .with_summary(true)
                         .with_query(self.phrase);
@@ -265,10 +329,11 @@ impl Request {
                     };
                     filtered_inbox_page(cfg, root, &opts, budget, filter, None)?.render(budget)
                 }
-                Intent::Search => search_preview(cfg, root, &opts, budget)?,
+                Intent::Search => preview(cfg, root, &opts, budget, &mut sources)?,
             }
         };
         Ok(Answer {
+            sources,
             intent: self.intent,
             text: enforce_token_budget(&format!("{header}{body}"), self.budget),
         })
@@ -282,6 +347,16 @@ pub fn search_preview(
     root: &Path,
     opts: &SearchOptions,
     budget: usize,
+) -> Result<String> {
+    preview(cfg, root, opts, budget, &mut Vec::new())
+}
+
+fn preview(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    budget: usize,
+    sources: &mut Vec<String>,
 ) -> Result<String> {
     let mut text = String::from("历史检索 · search\n");
     text.push_str(&IndexSnapshot::read(cfg, root)?.notice());
@@ -332,10 +407,17 @@ pub fn search_preview(
         &hit.snippet
     };
     text.push_str(&format!(
-        "{} · {} · {}\n{quote}\n",
+        "{} · {} · {}\n",
         format_ymd(hit.end),
-        hit.canonical_id,
+        crate::recall::reference::display_id(&hit.canonical_id),
         reference
     ));
-    Ok(enforce_token_budget(&text, budget))
+    let quote_start = text.len();
+    text.push_str(quote);
+    text.push('\n');
+    let (text, kept) = super::budgeted_text(&text, budget);
+    if !quote.is_empty() && kept > quote_start {
+        sources.push(hit.canonical_id.clone());
+    }
+    Ok(text)
 }

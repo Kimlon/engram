@@ -110,7 +110,7 @@ fn read_cold(db: &Connection, path: &Path, segment: i64) -> Result<(Session, usi
         .take(bytes + 1)
         .read_to_end(&mut body)?;
     ensure!(
-        body.len() as u64 == bytes && format!("{:x}", Sha256::digest(&body)) == checksum,
+        body.len() as u64 == bytes && hex::encode(Sha256::digest(&body)) == checksum,
         "DSH cold archive checksum mismatch"
     );
     let mut decoder = zstd::Decoder::new(body.as_slice())?;

@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test workspace_bindings cross_client_copy
+# defect: src/bindings/related.rs:214 edit: Cross-client hints exclude explicitly unassigned general conversations.
+# exit: 101
+# digest: dd042a1c1b3c95e2
+FAIL  scope. a planted defect made the check fail at src/bindings/related.rs:214: edit: Cross-client hints exclude explicitly unassigned general conversations. (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+    Finished `test` profile [unoptimized] target(s) in 1.68s
+     Running tests/workspace_bindings.rs (<project>/target/engram-verification-1798111694/debug/build/engram/0367576d2fa9f4bc/out/workspace_bindings-0367576d2fa9f4bc)
+
+running 1 test
+test cross_client_copy_hints_are_explicit_direct_and_respect_manual_opt_out ... FAILED
+
+failures:
+
+---- cross_client_copy_hints_are_explicit_direct_and_respect_manual_opt_out stdout ----
+
+thread 'cross_client_copy_hints_are_explicit_direct_and_respect_manual_opt_out' (3941064) panicked at tests/workspace_bindings.rs:615:5:
+assertion `left == right` failed
+  left: Number(1)
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    cross_client_copy_hints_are_explicit_direct_and_respect_manual_opt_out
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 2.07s
+
+error: test failed, to rerun pass `--test workspace_bindings`

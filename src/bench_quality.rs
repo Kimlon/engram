@@ -112,6 +112,31 @@ fn seed(dir: &Path) -> Result<usize> {
         "routemirror",
         "routemirror tutorial",
     )?;
+    add(
+        "before",
+        WORKSPACE,
+        "离线快照保留期设为 90 天。",
+        "已记录旧方案。",
+    )?;
+    add(
+        "correction",
+        WORKSPACE,
+        "更正，离线快照保留期改为 14 天。",
+        "收到。",
+    )?;
+    add(
+        "echo",
+        WORKSPACE,
+        "复述原先的方案。",
+        "原先离线快照保留期设为 90 天。",
+    )?;
+    let filler = "历史记录供交接时查阅。".repeat(360);
+    add(
+        "diagnosis",
+        WORKSPACE,
+        "排查离线快照。",
+        &format!("SnapWriter 的历史。{filler}SnapWriter 的延迟来自串行解析。{filler}"),
+    )?;
     Ok(count)
 }
 
@@ -224,6 +249,72 @@ pub(super) fn run(base: &Path) -> Result<()> {
     writeln_stdout(&format!(
         "会话级检索评测：Hit@1 {first}/{n} ｜ MRR@5 {mrr:.3} ｜ 时间线证据 {evidence}/{n} ｜ 接续证据 {handoff}/{n} ｜ 工作区隔离={isolated} ｜ 无答案 {empty}/2"
     ))?;
+    // Historical quotes remain addressable. Only a question about a correction
+    // should count the old value as a false positive.
+    let mut quotes = 0;
+    let mut rephrased = 0;
+    let mut recovered = 0;
+    let mut stale = 0;
+    for (query, id, anchor, correction) in [
+        (
+            "我的原话：离线快照保留期设为 90 天",
+            "before",
+            "90 天",
+            false,
+        ),
+        (
+            "我的原话：离线快照保留期改为 14 天",
+            "correction",
+            "14 天",
+            false,
+        ),
+        (
+            "我后来把离线快照保留期改成了多少？",
+            "correction",
+            "14 天",
+            true,
+        ),
+        (
+            "离线快照保留期我后来怎么纠正的？",
+            "correction",
+            "14 天",
+            true,
+        ),
+        ("SnapWriter 延迟", "diagnosis", "串行解析", false),
+    ] {
+        let hits = search(query)?;
+        let Some(hit) = hits.first() else {
+            failures.push(format!("{query} 无命中"));
+            continue;
+        };
+        stale += usize::from(correction && hit.snippet.contains("90 天"));
+        let speaker = if id == "diagnosis" {
+            "assistant"
+        } else {
+            "prompt"
+        };
+        if hit.id != id || hit.match_field != speaker || !hit.snippet.contains(anchor) {
+            failures.push(format!("{query} 首页首条缺少 {id} 的 {speaker} 证据"));
+            continue;
+        }
+        quotes += usize::from(query.starts_with("我的原话"));
+        rephrased += usize::from(correction);
+        if let Some(reference) = &hit.reference {
+            if let Some(text) = recall::show_at(&kb, &hit.canonical_id, &reference.parse()?, 240)? {
+                if text.contains(anchor) && est_tokens(&text) <= 240 {
+                    recovered += 1;
+                    continue;
+                }
+            }
+        }
+        failures.push(format!("{query} 未能凭引用在 240 Token 内核对证据"));
+    }
+    writeln_stdout(&format!(
+        "首条证据评测：原话 {quotes}/2 ｜ 改述 {rephrased}/2 ｜ 引用恢复 {recovered}/5 ｜ 修正问题旧值误召回 {stale}/2"
+    ))?;
+    if stale != 0 {
+        failures.push("修正问题首条仍包含旧值".into());
+    }
     if !isolated {
         failures.push("混入其他工作区结果".to_owned());
     }

@@ -23,7 +23,7 @@ const FINGERPRINT: &str = "privacy_v1";
 const HISTORY: &str = "private_session_fingerprints_v1";
 
 fn digest(id: &str) -> String {
-    format!("{:x}", Sha256::digest(id.as_bytes()))
+    hex::encode(Sha256::digest(id.as_bytes()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

@@ -237,7 +237,7 @@ impl DecisionReport {
     // This checksum detects a stale position or a changed request. It is
     // neither an access token nor a serialized copy of private search terms.
     fn page_digest(&self, root: &Path, opts: &SearchOptions) -> Result<Sha256> {
-        let mut digest = Sha256::new();
+        let mut digest = digest_io::IoWrapper(Sha256::new());
         let db = root.join("_system/engram.db").metadata()?;
         serde_json::to_writer(
             &mut digest,
@@ -271,7 +271,7 @@ impl DecisionReport {
                 self.truncated,
             ),
         )?;
-        Ok(digest)
+        Ok(digest.0)
     }
 
     pub(super) fn page_notice(&self) -> String {
@@ -392,7 +392,7 @@ impl DecisionReport {
                 None => base.insert(self.page_digest(root, opts)?),
             };
             let digest = hash.clone().chain_update((offset as u64).to_le_bytes());
-            Ok(format!("{:x}", digest.finalize())[..24].to_owned())
+            Ok(hex::encode(digest.finalize())[..24].to_owned())
         };
         let start = match request {
             PageRequest::One(Some(cursor)) => {

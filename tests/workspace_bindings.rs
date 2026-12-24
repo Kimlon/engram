@@ -558,3 +558,59 @@ fn running_mcp_and_cli_see_the_same_binding_changes_without_a_refresh() {
     }
     assert!(server.wait().unwrap().success());
 }
+
+#[test]
+fn cross_client_copy_hints_are_explicit_direct_and_respect_manual_opt_out() {
+    let a = Archive::new();
+    let root = a.0.path();
+    let prompt = "Compare the rollout notes and identify which migration requires a manual review.";
+    let reply="The archived rollout notes require review of the database checkpoint before copying a workspace.";
+    let meta = json!({"type":"session_meta","timestamp":1765000000,"payload":{"id":"imported","cwd":"/projects/new"}});
+    let user = json!({"type":"response_item","timestamp":1765000001,"payload":{"type":"message","role":"user","content":prompt}});
+    let assistant = json!({"type":"response_item","timestamp":1765000002,"payload":{"type":"message","role":"assistant","content":reply}});
+    fs::write(
+        root.join("codex/rollout-imported.jsonl"),
+        format!("{meta}\n{user}\n{assistant}\n"),
+    )
+    .unwrap();
+    let cfg_path = root.join("config.json");
+    let mut cfg = Config::load(Some(&cfg_path)).unwrap();
+    for (id, cwd, answer) in [
+        ("old", "/projects/old", reply.to_owned()),
+        (
+            "other",
+            "/projects/other",
+            reply.replace("review", "revert"),
+        ),
+    ] {
+        let mut data = String::new();
+        for (i, (role, body)) in [("user", prompt), ("assistant", answer.as_str())]
+            .into_iter()
+            .enumerate()
+        {
+            let row = json!({"type":role,"timestamp":1765000001+i,"sessionId":id,"cwd":cwd,"message":{"role":role,"content":body}});
+            data.push_str(&format!("{row}\n"));
+        }
+        let log = root.join(format!("{id}.jsonl"));
+        fs::write(&log, data).unwrap();
+        cfg.sources.push(engram::config::SourceConfig {
+            agent: "claude".into(),
+            root: log.to_str().unwrap().to_owned(),
+        });
+    }
+    cfg.save(Some(&cfg_path)).unwrap();
+    a.cli(&["build", "--quiet"]);
+    let args = ["workspace", "related", "--cwd", "/projects/new"];
+    assert_eq!(a.json(&args)["total"], 0);
+    let hints = || a.json(&[&args[..], &["--copies"]].concat());
+    let db = Database::open_readonly(&root.join("kb")).unwrap();
+    assert_eq!(db.count_sessions().unwrap(), 7);
+    drop(db);
+    let hit = hints();
+    assert_eq!(hit["total"], 1, "{hit}");
+    assert_eq!(hit["candidates"][0]["cwd"], "/projects/old");
+    assert_eq!(hit["candidates"][0]["cross_client_copies"], 1);
+    assert!(!hit.to_string().contains(prompt));
+    a.cli(&["workspace", "general", "codex:imported"]);
+    assert_eq!(hints()["total"], 0);
+}

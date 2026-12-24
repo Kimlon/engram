@@ -39,6 +39,9 @@ pub enum Action {
     },
     /// Show possible moves and configured directory links without merging projects
     Related {
+        /// Also compare complete archived conversations across clients (read-only)
+        #[arg(long, conflicts_with = "agent")]
+        copies: bool,
         /// An explicit project directory or configured alias
         #[arg(long)]
         cwd: String,
@@ -187,8 +190,12 @@ pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> 
             }
             return Ok(());
         }
-        Action::Related { cwd, agent } => {
-            let candidates = bindings::related(cfg, root, &cwd, agent.as_deref())?;
+        Action::Related { cwd, agent, copies } => {
+            let candidates = if copies {
+                bindings::related_with_copies(cfg, root, &cwd)?
+            } else {
+                bindings::related(cfg, root, &cwd, agent.as_deref())?
+            };
             let total = candidates.len();
             if json {
                 return writeln_stdout(&serde_json::to_string_pretty(
@@ -201,6 +208,9 @@ pub fn run(cfg: &Config, root: &Path, action: Action, json: bool) -> Result<()> 
                     "{} · {} 条会话 · 手工改绑 {} 条 · 异目录副本 {} 条",
                     item.cwd, item.sessions, item.rebindings, item.source_copies
                 ))?;
+                if let Some(count) = item.cross_client_copies {
+                    writeln_stdout(&format!("  跨客户端同文线索 {count} 组，需人工核对"))?;
+                }
                 if !item.aliases.is_empty() {
                     writeln_stdout(&format!("  项目别名 {}", item.aliases.join("、")))?;
                 }

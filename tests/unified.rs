@@ -258,3 +258,645 @@ fn invalid_requests_are_rejected_before_any_dormant_refresh() {
     }
     assert!(pending());
 }
+
+#[test]
+fn measured_recall_is_scoped_signed_and_suppresses_only_current_text() {
+    let a = Archive::new(true);
+    let first = a.cli(&["recall", "CedarBoard", "--measure"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let usage = &first["usage"];
+    let digest = usage["fingerprint"].as_str().unwrap();
+    let text = first["text"].as_str().unwrap();
+    assert!(text.contains("默认关闭"));
+    assert_eq!(usage["returned_tokens"], est_tokens(text));
+    assert_eq!(usage["sessions"], 1);
+    assert_eq!(
+        usage["net_tokens"].as_i64().unwrap(),
+        usage["archive_tokens"].as_i64().unwrap() - est_tokens(text) as i64 - 900
+    );
+    assert!(usage["net_tokens"].as_i64().unwrap() < 0);
+    assert_eq!(usage["unchanged"], false);
+    let repeat = a
+        .call(json!({"cwd":a.cwd,"query":"CedarBoard","if_known":digest}))
+        .unwrap();
+    assert_eq!(repeat["_meta"]["engram"]["unchanged"], true, "{repeat}");
+    assert!(!repeat.to_string().contains("默认关闭"));
+    assert_eq!(repeat["_meta"]["engram"]["archive_tokens"], 0);
+    assert_eq!(repeat["_meta"]["engram"]["full_tokens"], est_tokens(text));
+    let invalid = a.call(json!({"cwd":a.cwd,"if_known":"bad"})).unwrap_err();
+    assert_eq!(invalid.code, -32602);
+    session(
+        a.dir.path(),
+        "inside",
+        &a.cwd,
+        "更正，CedarBoard 默认启用，之前的结论作废。",
+    );
+    // Even a second identical lookup cannot hide an outstanding freshness notice.
+    let stale = a
+        .call(json!({"cwd":a.cwd,"query":"CedarBoard","measure":true}))
+        .unwrap();
+    let stale_repeat=a.call(json!({"cwd":a.cwd,"query":"CedarBoard","if_known":stale["_meta"]["engram"]["fingerprint"]})).unwrap();
+    assert_eq!(stale_repeat["_meta"]["engram"]["unchanged"], false);
+    assert!(stale_repeat["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("未索引"));
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    let change = a
+        .call(json!({"cwd":a.cwd,"query":"CedarBoard","if_known":digest}))
+        .unwrap();
+    assert_eq!(change["_meta"]["engram"]["unchanged"], false);
+    assert!(change["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("默认启用"));
+    assert!(!change.to_string().contains("outside_only"));
+}
+
+#[test]
+fn savings_counts_distinct_sources_and_every_lookup_without_recording_queries() {
+    let a = Archive::new(true);
+    let output = a.cli(&[
+        "savings",
+        "--query",
+        "CedarBoard",
+        "--query",
+        "CedarBoard",
+        "--query",
+        "no_such_match_ZZ",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let totals: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(totals["calls"], 3);
+    assert_eq!(totals["repeats"], 1);
+    assert_eq!(totals["sessions"], 1);
+    assert_eq!(totals["overhead_tokens"], 2700);
+    assert_eq!(
+        totals["net_tokens"].as_i64().unwrap(),
+        totals["archive_tokens"].as_i64().unwrap()
+            - totals["returned_tokens"].as_i64().unwrap()
+            - 2700
+    );
+    assert!(!totals.to_string().contains("CedarBoard"));
+    assert!(!totals.to_string().contains("outside_only"));
+    let dormant = Archive::new(false);
+    assert_eq!(dormant.cli(&["savings"]).status.code(), Some(3));
+}
+
+#[test]
+fn measured_context_matches_default_and_respects_project_and_budget() {
+    let a = Archive::new(true);
+    for brief in [false, true] {
+        let call = |args: Value| {
+            handle_rpc_checked(
+                &a.cfg,
+                a.cfg.kb_root.as_ref(),
+                "tools/call",
+                &json!({"name":"engram_context","arguments":args}),
+            )
+        };
+        let mut args = json!({"cwd":a.cwd,"brief":brief,"max_tokens":600});
+        let plain = call(args.clone()).unwrap();
+        assert!(plain.get("_meta").is_none());
+        args["measure"] = true.into();
+        let first = call(args.clone()).unwrap();
+        assert_eq!(first["content"], plain["content"]);
+        let meta = &first["_meta"]["engram"];
+        assert_eq!(meta["sessions"], 1, "{first}");
+        assert_eq!(meta["archive_by_agent"]["codex"], meta["archive_tokens"]);
+        assert!(meta["returned_tokens"].as_u64().unwrap() <= 600);
+        args["if_known"] = meta["fingerprint"].clone();
+        let repeat = call(args.clone()).unwrap();
+        assert_eq!(repeat["_meta"]["engram"]["unchanged"], true);
+        args["cwd"] = json!(a.cwd.with_file_name("app-extra"));
+        assert_eq!(
+            call(args.clone()).unwrap()["_meta"]["engram"]["unchanged"],
+            false
+        );
+        args["max_tokens"] = 1.into();
+        let tiny = call(args.clone()).unwrap();
+        assert_eq!(tiny["_meta"]["engram"]["sessions"], 0);
+        assert!(tiny["_meta"]["engram"]["returned_tokens"].as_u64().unwrap() <= 1);
+        args["if_known"] = Value::Null;
+        assert_eq!(call(args).unwrap_err().code, -32602);
+    }
+}
+
+#[test]
+fn request_plan_is_advisory_and_does_not_wake_a_dormant_archive() {
+    let a = Archive::new(false);
+    session(a.dir.path(), "newer", &a.cwd, "新增记录不应被索引。");
+    for (q, action) in [
+        ("将以下文字翻译成英文", "skip"),
+        ("帮我查上次的决定", "lookup"),
+        ("我后来把 MangoRefresh 的刷新周期改成了什么？", "lookup"),
+        ("我后来把 MangoRefresh 改成了多少？", "lookup"),
+        ("CedarBoard", "check_context"),
+        ("继续上次的工作", "lookup"),
+    ] {
+        let out = a.cli(&["recall", q, "--plan"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["action"], action);
+        assert!(plan.get("text").is_none());
+    }
+    assert!(has_unindexed_changes(&a.cfg, Path::new(&a.cfg.kb_root)).unwrap());
+}
+
+#[test]
+fn known_answer_is_bound_to_resolved_alias_roots_even_for_identical_misses() {
+    let mut a = Archive::new(true);
+    let args = json!({"cwd":"cedar","query":"MissingSymbol001","measure":true});
+    let first = a.call(args.clone()).unwrap();
+    let mut args = args;
+    args["if_known"] = first["_meta"]["engram"]["fingerprint"].clone();
+    assert_eq!(
+        a.call(args.clone()).unwrap()["_meta"]["engram"]["unchanged"],
+        true
+    );
+    let old = a.cwd.display().to_string();
+    let new = a.cwd.with_file_name("app-extra").display().to_string();
+    for roots in [vec![new.clone()], vec![old, new]] {
+        a.cfg.workspace_aliases.insert("cedar".to_owned(), roots);
+        let result = a.call(args.clone()).unwrap();
+        assert_eq!(result["content"], first["content"]);
+        assert_eq!(result["_meta"]["engram"]["unchanged"], false);
+    }
+}
+
+#[test]
+fn measured_search_counts_partial_quotes_but_not_the_heading() {
+    let a = Archive::new(true);
+    let partial = a
+        .call(json!({"cwd":"cedar","query":"CedarBoard","measure":true,"max_tokens":45}))
+        .unwrap();
+    let body = partial["content"][0]["text"].as_str().unwrap();
+    assert!(
+        body.contains("最终决定") && !body.contains("尚未验证"),
+        "{body}"
+    );
+    assert_eq!(partial["_meta"]["engram"]["sessions"], 1);
+    session(a.dir.path(), "inside", &a.cwd, "search");
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    let heading=a.call(json!({"cwd":"cedar","query":"search","intent":"search","measure":true,"max_tokens":10})).unwrap();
+    assert!(heading["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("search"));
+    assert_eq!(heading["_meta"]["engram"]["sessions"], 0);
+}
+
+/// Use a synthetic identifier that the output redactor masks. The stored
+/// session still has its original identity for a distinct-source lookup.
+fn masked_session() -> (Archive, String, u64) {
+    let mut a = Archive::new(true);
+    a.cwd = a.cwd.join("metered");
+    fs::create_dir(&a.cwd).unwrap();
+    let id = format!("sk-{}", "Abc120XyZ".repeat(4));
+    session(
+        a.dir.path(),
+        &id,
+        &a.cwd,
+        "最终决定，IndigoCache 保留 12 个月。",
+    );
+    let kb = Path::new(&a.cfg.kb_root);
+    run_build(&a.cfg, kb, &BuildOptions::default()).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        kb.join("_system/engram.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let tokens = db
+        .query_row(
+            "SELECT tokens FROM sessions WHERE canonical_id=?1",
+            [format!("codex:{id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(tokens > 0);
+    (a, id, tokens)
+}
+
+#[test]
+fn masked_session_context_search_and_decisions_preserve_evidence_and_metering() {
+    let (a, id, tokens) = masked_session();
+    for (tool, flags, mut params) in [
+        (
+            "recall",
+            vec!["--intent", "decisions"],
+            json!({"intent":"decisions"}),
+        ),
+        ("context", vec![], json!({})),
+        ("context", vec!["--brief"], json!({"brief":true})),
+        (
+            "recall",
+            vec!["--intent", "search"],
+            json!({"intent":"search"}),
+        ),
+    ] {
+        let cli = |options: &[&str]| {
+            let out = a.cli(&[&[tool, "IndigoCache"][..], &flags, options].concat());
+            assert!(
+                out.status.success(),
+                "{tool} {flags:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(&id));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let mcp = |args: &Value| {
+            let out = handle_rpc_checked(
+                &a.cfg,
+                a.cfg.kb_root.as_ref(),
+                "tools/call",
+                &json!({"name":format!("engram_{tool}"),"arguments":args}),
+            )
+            .unwrap();
+            assert_ne!(out["isError"], true);
+            assert!(!out.to_string().contains(&id));
+            out
+        };
+        params["cwd"] = json!(a.cwd);
+        params["query"] = json!("IndigoCache");
+        let plain = mcp(&params);
+        let first = cli(&["--measure"]);
+        let text = first["text"].as_str().unwrap();
+        assert!(text.contains("IndigoCache"));
+        let usage = &first["usage"];
+        assert_eq!(usage["sessions"], 1);
+        assert_eq!(usage["archive_tokens"], tokens);
+        assert_eq!(usage["returned_tokens"], est_tokens(text));
+        params["measure"] = json!(true);
+        let measured = mcp(&params);
+        assert_eq!(measured["content"], plain["content"]);
+        assert_eq!(measured["content"][0]["text"], text);
+        assert_eq!(&measured["_meta"]["engram"], usage);
+        let digest = usage["fingerprint"].as_str().unwrap();
+        let repeat = cli(&["--if-known", digest]);
+        assert_eq!(repeat["usage"]["unchanged"], true);
+        assert_eq!(repeat["usage"]["sessions"], 0);
+        params.as_object_mut().unwrap().remove("measure");
+        params["if_known"] = json!(digest);
+        let known = mcp(&params);
+        assert_eq!(known["_meta"]["engram"], repeat["usage"]);
+        assert_eq!(known["content"][0]["text"], repeat["text"]);
+    }
+}
+
+#[test]
+fn masked_session_savings_counts_the_source_once_across_queries() {
+    let (a, id, tokens) = masked_session();
+    let out = a.cli(&[
+        "savings",
+        "--query",
+        "IndigoCache",
+        "--query",
+        "IndigoCache",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&id));
+    let replay: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(replay["sessions"], 1);
+    assert_eq!(replay["archive_tokens"], tokens);
+    assert_eq!(replay["archive_by_agent"]["codex"], tokens);
+    assert_eq!(replay["repeats"], 1);
+}
+
+#[test]
+fn masked_session_distinct_sources_with_the_same_mask_count_separately() {
+    let (a, first, _) = masked_session();
+    let second = format!("sk-{}", "Wxy987JkL".repeat(4));
+    session(
+        a.dir.path(),
+        &second,
+        &a.cwd,
+        "最终决定，IndigoCache 改为保留 24 个月。",
+    );
+    let kb = Path::new(&a.cfg.kb_root);
+    run_build(&a.cfg, kb, &BuildOptions::default()).unwrap();
+    let get = |flag: &str| {
+        let out = a.cli(&["context", "IndigoCache", flag]);
+        assert!(out.status.success());
+        for id in [&first, &second] {
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(id));
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = get("--json");
+    let sources = report["sessions"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(sources[0]["session_id"].is_string());
+    let mask = |id: &str| engram::redact::Redactor::redact_inplace(&format!("codex:{id}"));
+    assert_eq!(mask(&first), mask(&second));
+    assert_ne!(sources[0]["session_id"], sources[1]["session_id"]);
+    let brief = a.cli(&["context", "IndigoCache", "--brief", "--json"]);
+    let data: Value = serde_json::from_slice(&brief.stdout).unwrap();
+    let items = data["items"].as_array().unwrap();
+    for i in 0..2 {
+        let id = sources[i]["session_id"].as_str().unwrap();
+        let item = items.iter().find(|v| v["session_id"] == id).unwrap();
+        let at = item["reference"].as_str().unwrap();
+        assert!(a.cli(&["show", id, "--at", at]).status.success());
+        let wrong = sources[1 - i]["session_id"].as_str().unwrap();
+        assert!(!a.cli(&["show", wrong, "--at", at]).status.success());
+    }
+    let result = get("--measure");
+    assert_eq!(result["usage"]["sessions"], 2);
+    let db = rusqlite::Connection::open_with_flags(
+        kb.join("_system/engram.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let total: u64 = db
+        .query_row(
+            "SELECT sum(tokens) FROM sessions WHERE canonical_id IN (?1, ?2)",
+            [format!("codex:{first}"), format!("codex:{second}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result["usage"]["archive_tokens"], total);
+}
+
+#[test]
+fn inbox_summary_counts_returned_text_without_charging_full_archives() {
+    let a = Archive::new(true);
+    let out = a.cli(&["recall", "真机", "--intent", "inbox", "--measure"]);
+    assert!(out.status.success());
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mcp = a
+        .call(json!({"cwd":a.cwd,"intent":"inbox","query":"真机","measure":true}))
+        .unwrap();
+    let text = cli["text"].as_str().unwrap();
+    assert!(text.contains("真机重启"), "{text}");
+    assert_eq!(mcp["content"][0]["text"], text);
+    assert_eq!(mcp["_meta"]["engram"], cli["usage"]);
+    assert_eq!(cli["usage"]["sessions"], 0);
+    assert_eq!(cli["usage"]["archive_tokens"], 0);
+    assert_eq!(cli["usage"]["returned_tokens"], est_tokens(text));
+}
+
+#[test]
+fn masked_session_decision_references_reopen_without_serializing_private_ids() {
+    let (a, id, _) = masked_session();
+    let kb = Path::new(&a.cfg.kb_root);
+    let opts = engram::recall::SearchOptions {
+        cwd: Some(a.cwd.to_string_lossy().into_owned()),
+        query: "IndigoCache".into(),
+        ..Default::default()
+    };
+    let report = engram::recall::decision_page(&a.cfg, kb, &opts, 1200, false, None).unwrap();
+    assert!(!report.events.is_empty());
+    assert!(!serde_json::to_string(&report).unwrap().contains(&id));
+    let db = engram::db::Database::open_readonly(kb).unwrap();
+    assert_eq!(
+        report.verified_references(&db).unwrap(),
+        report.events.len()
+    );
+}
+
+#[test]
+fn masked_session_public_reference_round_trips_in_cli_and_mcp() {
+    let (a, secret, _) = masked_session();
+    let json = |args: &[&str]| {
+        let out = a.cli(args);
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let brief = json(&["context", "IndigoCache", "--brief", "--json"]);
+    let item = &brief["items"][0];
+    let id = item["session_id"].as_str().unwrap();
+    let at = item["reference"].as_str().unwrap();
+    let shown = a.cli(&["show", id, "--at", at]);
+    assert!(
+        shown.status.success(),
+        "public ID must reopen its own citation"
+    );
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(text.contains("IndigoCache") && text.contains(id) && !text.contains(&secret));
+    let response = handle_rpc_checked(
+        &a.cfg,
+        a.cfg.kb_root.as_ref(),
+        "tools/call",
+        &json!({"name":"engram_show","arguments":{"session_id":id,"at":at}}),
+    )
+    .unwrap();
+    assert_eq!(response["content"][0]["text"], text);
+    let plain = a.cli(&["search", "IndigoCache", "--cwd", "."]);
+    let body = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain.status.success() && body.contains(id) && !body.contains(&secret));
+    let upper = format!(
+        "@engram-{}",
+        id.strip_prefix("@engram-").unwrap().to_ascii_uppercase()
+    );
+    assert!(a.cli(&["show", &upper, "--at", at]).status.success());
+    let search = json(&["search", "IndigoCache", "--json", "--cwd", "."]);
+    let hit = &search["hits"][0];
+    assert_eq!(hit["canonical_id"], id);
+    assert!(a
+        .cli(&["show", id, "--at", hit["reference"].as_str().unwrap()])
+        .status
+        .success());
+    for intent in ["search", "decisions"] {
+        assert!(a
+            .text(json!({"cwd":a.cwd,"query":"IndigoCache","intent":intent}))
+            .contains(id));
+    }
+    assert!(a.cli(&["show", id]).status.success());
+    assert!(!a
+        .cli(&["show", &id[..id.len() - 1], "--at", at])
+        .status
+        .success());
+    assert!(!a
+        .cli(&[
+            "show",
+            id,
+            "--at",
+            &format!("{}0000000000000000", &at[..at.len() - 16])
+        ])
+        .status
+        .success());
+}
+
+#[test]
+fn measured_recall_uses_the_same_fingerprint_for_equivalent_kb_paths() {
+    let a = Archive::new(true);
+    let first: Value =
+        serde_json::from_slice(&a.cli(&["recall", "CedarBoard", "--measure"]).stdout).unwrap();
+    let fp = first["usage"]["fingerprint"].as_str().unwrap();
+    let kb = Path::new(&a.cfg.kb_root);
+    let check = |path: &Path| {
+        let out = a.cli(&[
+            "--kb",
+            path.to_str().unwrap(),
+            "recall",
+            "CedarBoard",
+            "--if-known",
+            fp,
+        ]);
+        assert!(out.status.success());
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["usage"]["unchanged"], true);
+        assert_eq!(r["usage"]["fingerprint"], fp);
+    };
+    check(&kb.join("..").join("kb"));
+    #[cfg(unix)]
+    {
+        let alias = a.dir.path().join("other-name");
+        std::os::unix::fs::symlink(kb, &alias).unwrap();
+        check(&alias);
+    }
+    let distinct = a.dir.path().join("second");
+    run_build(&a.cfg, &distinct, &BuildOptions::default()).unwrap();
+    let out = a.cli(&[
+        "--kb",
+        distinct.to_str().unwrap(),
+        "recall",
+        "CedarBoard",
+        "--if-known",
+        fp,
+    ]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["text"], first["text"]);
+    assert_eq!(r["usage"]["unchanged"], false);
+}
+
+#[test]
+fn context_cli_and_mcp_keep_field_evidence_and_whole_matches_with_or_without_measurement() {
+    let a = Archive::new(true);
+    // Separate projects keep each budget independent of the other cases.
+    let add = |id: &str, turns: &[&str]| {
+        let cwd = a.cwd.with_file_name(id);
+        fs::create_dir(&cwd).unwrap();
+        let meta = json!({"type":"session_meta","timestamp":1785000000,
+            "payload":{"id":id,"cwd":cwd}});
+        let mut lines = format!("{meta}\n");
+        for (i, message) in turns.iter().enumerate() {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let row = json!({"type":"response_item","timestamp":1785000001+i,
+                "payload":{"type":"message","role":role,"content":message}});
+            lines.push_str(&format!("{row}\n"));
+        }
+        fs::write(
+            a.dir.path().join(format!("sessions/rollout-{id}.jsonl")),
+            lines,
+        )
+        .unwrap();
+    };
+    add(
+        "chain",
+        &[
+            "请检查 ThetaRead 的 timeout/retry。",
+            "已检查。",
+            "将 timeout 改为 8s。",
+            "已改成 8s。",
+            "不对，改为 9s。",
+            "改为 9s。",
+            "把 retry 改为 3。",
+            "已调整为 3。",
+        ],
+    );
+    add(
+        "mixed",
+        &[
+            "请检查 ThetaRead 的 readTimeout。",
+            "已检查。",
+            "将 readTimeout 改为 8s。",
+            "收到。",
+            "不对，改为 9s。",
+        ],
+    );
+    add(
+        "other",
+        &[
+            "请检查 ThetaRead 的 timeout/retry。",
+            "已检查。",
+            "将 timeout 改为 8s。",
+            "已更新 timeout 为 8s。",
+            "把 retry 改为 3。",
+            "最终决定更新为 3。",
+        ],
+    );
+    add(
+        "a",
+        &["请在更新前核对该项的旧值再查看 AtlasBatch", "好的。"],
+    );
+    run_build(&a.cfg, a.cfg.kb_root.as_ref(), &BuildOptions::default()).unwrap();
+
+    let context = |id: &str, query: &str, budget: usize, brief: bool| {
+        let cwd = a.cwd.with_file_name(id);
+        let tokens = budget.to_string();
+        let mut args = vec![
+            "context",
+            query,
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--max-tokens",
+            &tokens,
+        ];
+        if brief {
+            args.push("--brief");
+        }
+        let plain = a.cli(&args);
+        assert!(plain.status.success(), "{plain:?}");
+        let text = String::from_utf8(plain.stdout).unwrap();
+        args.push("--measure");
+        let out = a.cli(&args);
+        assert!(out.status.success(), "{out:?}");
+        let measured: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(measured["text"], text);
+        assert_eq!(measured["usage"]["sessions"], 1);
+        assert_eq!(measured["usage"]["returned_tokens"], est_tokens(&text));
+        assert!(est_tokens(&text) <= budget);
+        for measure in [false, true] {
+            let result = handle_rpc_checked(
+                &a.cfg,
+                a.cfg.kb_root.as_ref(),
+                "tools/call",
+                &json!({"name":"engram_context","arguments":{
+                    "cwd":cwd,"query":query,"brief":brief,"max_tokens":budget,"measure":measure
+                }}),
+            )
+            .unwrap();
+            assert_ne!(result["isError"], true, "{result}");
+            assert_eq!(result["content"][0]["text"], text);
+            if measure {
+                assert_eq!(result["_meta"]["engram"], measured["usage"]);
+            }
+        }
+        text
+    };
+    let latest = context("chain", "ThetaRead timeout", 110, false);
+    assert!(
+        latest.contains("9s") && !latest.contains("改为 3"),
+        "{latest}"
+    );
+    let single = context("other", "ThetaRead 的 timeout", 220, false);
+    assert!(
+        single.contains("8s") && !single.contains("更新为 3"),
+        "{single}"
+    );
+    for brief in [false, true] {
+        let mixed = context("mixed", "ThetaRead 的 readTimeout", 240, brief);
+        assert!(mixed.contains("9s"), "{mixed}");
+        let symbol = context("a", "AtlasBatch", if brief { 66 } else { 58 }, brief);
+        assert!(symbol.contains("AtlasBatch"), "{symbol}");
+    }
+}

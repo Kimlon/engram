@@ -1,0 +1,71 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib --test antigravity --test artifact_recall --test codex_history --test dsh --test dsh_install --test dsh_sqlite --test eval --test decision_eval --test inbox_checkpoints --test inbox_marks --test inbox_summary --test inspect --test integration --test maintenance --test memory --test privacy --test references --test status_eval --test substring_search --test v2_roundtrip
+# defect: src/extract.rs:308 edit: A nonempty query budget no longer permits any excerpt from stored text.
+# exit: 101
+# digest: cf6e544107869a6f
+FAIL  compatibility. a planted defect made the check fail at src/extract.rs:308: edit: A nonempty query budget no longer permits any excerpt from stored text. (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+    Finished `test` profile [unoptimized] target(s) in 3.43s
+     Running unittests src/lib.rs (<project>/target/engram-verification-1798111694/debug/build/engram/5e63ecd4ed32b380/out/engram-5e63ecd4ed32b380)
+
+running 25 tests
+test recall::artifacts::tests::a_nearby_product_beats_a_different_version_in_a_more_recent_reply ... ok
+test recall::decisions::inbox::checkpoint::tests::baseline_rechecks_the_entire_file_including_other_scopes_and_undo ... ok
+test recall::decisions::inbox::checkpoint::tests::fingerprints_accept_escaped_hex_but_only_write_canonical_lowercase ... ok
+test builder::tests::codex_log_reads_the_scanned_prefix_despite_live_appends_but_rejects_rewrites ... ok
+test bindings::evidence::tests::antigravity_evidence_belongs_to_the_indexed_session_only ... ok
+test recall::decisions::inbox::history::tests::a_missing_test_or_zero_failures_is_not_a_failed_run ... ok
+test recall::artifacts::tests::unordered_roles_never_inherit_prompt_relevance_or_duplicate_paths ... ok
+test recall::artifacts::tests::only_an_action_only_prompt_can_carry_a_topic_forward_by_one_turn ... ok
+test recall::decisions::tests::no_success_or_decision_is_inferred_from_negative_or_tentative_text ... ok
+test recall::memories::rules::tests::directory_and_file_symlinks_are_rejected_even_inside_the_project ... ok
+test memory::enforcement::tests::validates_persisted_pointers_even_without_a_project ... ok
+test redact::compiled_tests::context_filter_matches_mixed_case_and_chinese ... ok
+test memory::enforcement::tests::links_to_identical_files_cannot_keep_a_rule_hidden ... ok
+test recall::memories::rules::tests::invalid_targets_are_rejected_and_unreadable_files_are_not_treated_as_absent ... ok
+test bindings::evidence::tests::exact_threads_only_and_no_sidecars_created_for_closed_wal ... ok
+test memory::enforcement::tests::captures_bytes_and_symbol_without_copying_source_or_refreshing_the_baseline ... ok
+test recall::memories::rules::tests::missing_targets_never_create_a_file_or_an_incomplete_skill ... ok
+test recall::memories::rules::tests::direct_match_skips_examples_and_the_diff_preserves_crlf_without_copying_context ... ok
+test recall::memories::rules::tests::uncertain_insertions_still_allow_whole_line_matches ... ok
+test bindings::evidence::tests::offline_and_empty_sources_do_not_silently_agree ... ok
+test bindings::evidence::tests::unsafe_evidence_prevents_a_partial_recommendation ... ok
+test redact::compiled_tests::compiled_purge_keeps_encoded_variants_and_rebuilds_after_mutation ... ok
+test memory::enforcement::tests::only_regular_bounded_utf8_text_can_hide_a_rule ... ok
+test recall::artifacts::tests::intent_and_coordinates_use_actual_archived_message ... ok
+test recall::artifacts::tests::artifact_only_questions_can_retrieve_the_latest_final_answer ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests/antigravity.rs (<project>/target/engram-verification-1798111694/debug/build/engram/ce188b409c8cc172/out/antigravity-ce188b409c8cc172)
+
+running 3 tests
+test only_consistent_declared_paths_set_native_directory ... ok
+test tool_cwd_is_only_a_review_hint_and_is_checked_before_display ... ok
+test upgrade_reprocesses_only_old_antigravity_cache_entries ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.86s
+
+     Running tests/artifact_recall.rs (<project>/target/engram-verification-1798111694/debug/build/engram/9abb9d403a827ea2/out/artifact_recall-9abb9d403a827ea2)
+
+running 4 tests
+test disabling_synonyms_keeps_only_literal_matches ... ok
+test a_chinese_question_ranks_both_english_concepts_above_partial_matches ... ok
+test commit_evidence_points_to_the_original_answer_and_keeps_its_prompt_in_order ... FAILED
+test file_and_version_questions_ignore_a_more_recent_unrelated_release ... ok
+
+failures:
+
+---- commit_evidence_points_to_the_original_answer_and_keeps_its_prompt_in_order stdout ----
+
+thread 'commit_evidence_points_to_the_original_answer_and_keeps_its_prompt_in_order' (4008547) panicked at tests/artifact_recall.rs:165:50:
+missing prompt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    commit_evidence_points_to_the_original_answer_and_keeps_its_prompt_in_order
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+error: test failed, to rerun pass `--test artifact_recall`

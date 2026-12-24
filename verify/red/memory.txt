@@ -1,0 +1,33 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test memory_health
+# defect: src/memory/health.rs:126 edit: Health reports preserve existing lifecycle states and project scope.
+# exit: 101
+# digest: 761f304e53d3f210
+FAIL  memory. a planted defect made the check fail at src/memory/health.rs:126: edit: Health reports preserve existing lifecycle states and project scope. (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+    Finished `test` profile [unoptimized] target(s) in 1.75s
+     Running tests/memory_health.rs (<project>/target/engram-verification-1798111694/debug/build/engram/de388646c9d85e1e/out/memory_health-de388646c9d85e1e)
+
+running 4 tests
+test verb_pairs_in_quotes_or_command_flags_do_not_count_as_opposing_choices ... ok
+test review_cues_do_not_change_active_status_or_convert_examples_into_conflicts ... ok
+test same_key_conflicts_expiry_and_unavailable_checks_preserve_their_distinct_states ... FAILED
+test duplicate_near_match_and_opposite_are_project_scoped_review_cues ... ok
+
+failures:
+
+---- same_key_conflicts_expiry_and_unavailable_checks_preserve_their_distinct_states stdout ----
+
+thread 'same_key_conflicts_expiry_and_unavailable_checks_preserve_their_distinct_states' (3933682) panicked at tests/memory_health.rs:102:5:
+assertion `left == right` failed: expired {"active":0,"findings":[{"advice":"来源或本地条件尚未核实。请检查引用、目录与核实条件。","cwd":"<tmp>/.tmporZvJZ/reader","issue":"pending","records":[{"id":"m1-e724066dd28e383e01297ea9d564345c","key":"docs","kind":"rule","source":null,"status":"pending"}]},{"advice":"期限已过。仍适用时请复核原文并更新期限。","cwd":"<tmp>/.tmporZvJZ/reader","issue":"pending","records":[{"id":"m1-b3f783c3779c31bd7101650aee23c5e3","key":"retired","kind":"rule","source":null,"status":"expired"}]},{"advice":"同一项目的同一键存在多个值。请核对来源后确认应保留的记录。","cwd":"<tmp>/.tmporZvJZ/reader","issue":"conflict","records":[{"id":"m1-8a9f6f2c0cdea542041c731626f19e01","key":"CACHE","kind":"rule","source":null,"status":"conflict"},{"id":"m1-bd756e02d2d115dc9d1be6b753acd657","key":"cache","kind":"rule","source":null,"status":"conflict"}]}],"reviewed":5}
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    same_key_conflicts_expiry_and_unavailable_checks_preserve_their_distinct_states
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+
+error: test failed, to rerun pass `--test memory_health`

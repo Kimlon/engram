@@ -30,6 +30,18 @@ use substring::{run_substring_fallback_candidates, Scan};
 pub use workspace::workspace_matches;
 use workspace::Workspace;
 
+pub(crate) fn scope_key(cfg: &Config, scope: &str) -> String {
+    match Workspace::new(cfg, scope) {
+        Workspace::All => "all".into(),
+        Workspace::Segment(name) => serde_json::json!(["segment", name]).to_string(),
+        Workspace::Roots(mut roots) => {
+            roots.sort_unstable();
+            roots.dedup();
+            serde_json::json!(["roots", roots]).to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub query: String,
@@ -531,6 +543,18 @@ pub struct SearchPage {
 }
 
 impl SearchPage {
+    /// Keep lookup and metering keys private when exporting search results.
+    pub fn into_public_hits(mut self) -> Vec<SearchHit> {
+        for hit in &mut self.hits {
+            let public = reference::display_id(&hit.canonical_id);
+            if public != hit.canonical_id {
+                hit.id = public.clone();
+                hit.canonical_id = public;
+            }
+        }
+        self.hits
+    }
+
     pub fn report(&self, elapsed_ms: u128) -> String {
         if !self.empty_hint.is_empty() {
             return format!("未命中（{elapsed_ms} ms）。{}", self.empty_hint);
@@ -623,9 +647,10 @@ fn search(
     let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
     // Tie recency to the archive so the same two pages cannot drift between requests.
     let ref_ts = db.max_session_end_ts()?.max(1.0);
-    let speaker = (keyword_search && opts.role.is_none())
+    let speaker = keyword_search
         .then(|| snippet::speaker_query(&opts.query))
-        .flatten();
+        .flatten()
+        .filter(|(role, _)| opts.role.is_none_or(|required| required == *role));
     let preferred = opts.role.or_else(|| speaker.map(|(role, _)| role));
     let topic = match mode {
         SearchMode::Decisions(_) => decisions::subject(&opts.query),
@@ -862,25 +887,31 @@ fn search(
     }
     // A complete quote in the indexed samples already gives the default
     // search a reliable lead. With a speaker preference verify that role.
-    let verified =
-        if literal && !no_fts && (preferred.is_some() || !scored.iter().any(|r| r.literal)) {
-            let positions = quote::verify(
-                &db,
-                &filters,
-                &tokenizer,
-                &raw_low,
-                preferred.unwrap_or(Role::Assistant),
-            )?;
-            for candidate in &mut scored {
-                if candidate.tier > 1 && positions.contains_key(&candidate.doc_id) {
-                    candidate.literal = true;
-                    candidate.speaker_match = preferred.is_some();
-                }
+    // A speaker question can contain just one technical name. The indexed
+    // assistant samples omit the middle of long replies; verify those names
+    // in the same bounded shortlist as multi-word quotations.
+    let speaker_symbol = speaker.is_some() && required_symbols > 0;
+    let verified = if (literal || speaker_symbol)
+        && !no_fts
+        && (preferred.is_some() || !scored.iter().any(|r| r.literal))
+    {
+        let positions = quote::verify(
+            &db,
+            &filters,
+            &tokenizer,
+            &raw_low,
+            preferred.unwrap_or(Role::Assistant),
+        )?;
+        for candidate in &mut scored {
+            if candidate.tier > 1 && positions.contains_key(&candidate.doc_id) {
+                candidate.literal = literal;
+                candidate.speaker_match = preferred.is_some();
             }
-            positions
-        } else {
-            HashMap::new()
-        };
+        }
+        positions
+    } else {
+        HashMap::new()
+    };
     scored.sort_unstable_by(|a, b| {
         b.literal
             .cmp(&a.literal)
@@ -1026,9 +1057,16 @@ fn search(
             continue;
         }
         let source = db.load_winning_source_record(&s.canonical_id)?;
-        let found = source.as_ref().and_then(|rec| {
+        let mut found = source.as_ref().and_then(|rec| {
             if let Some(role) = preferred {
                 if let Some(hit) = role_matches(rec, &terms, 1, Some(role)).into_iter().next() {
+                    if role == Role::Prompt {
+                        // Topic extraction strips the question about the new value.
+                        return Some(
+                            snippet::corrected_value(rec, &hit, &opts.query, &primary_terms)
+                                .unwrap_or(hit),
+                        );
+                    }
                     return Some(hit);
                 }
                 if opts.role.is_some() {
@@ -1055,6 +1093,9 @@ fn search(
         });
         if opts.role.is_some() && found.is_none() {
             continue;
+        }
+        if let Some(m) = &mut found {
+            m.focus_long_answer(&raw_low, &groups);
         }
         let (field, snippet) = if let Some(m) = &found {
             // A literal preview only needs the surrounding words. Keep full
@@ -1407,7 +1448,7 @@ fn extract_best_snippet(s: &StoredSession, terms: &[String]) -> (String, String)
         "fts_body".to_string(),
         format!(
             "（命中索引，可用 `engram show {} --mode full --query <关键词>` 查看详情）",
-            s.canonical_id
+            reference::display_id(&s.canonical_id)
         ),
     )
 }
@@ -1494,7 +1535,7 @@ pub fn show_session_configured(
     let _read_lock = KbReadLock::acquire(kb_root)?;
     let db = Database::open_readonly(kb_root)?;
     db.ensure_consistent_for_read(kb_root)?;
-    let Some(s) = db.get_session_by_id_or_prefix(session_id)? else {
+    let Some(s) = reference::lookup(&db, session_id)? else {
         return Ok(None);
     };
 
@@ -1502,8 +1543,8 @@ pub fn show_session_configured(
     out.push_str(&format!("# {}\n\n", s.title));
     out.push_str(&format!(
         "- **ID**: `{}` (`{}`) ｜ **Client**: `{}` ｜ **Time**: {} ｜ **Msgs**: {} ｜ **Raw Tokens**: {}\n",
-        s.id,
-        s.canonical_id,
+        Redactor::redact_inplace(&s.id),
+        reference::display_id(&s.canonical_id),
         s.agent,
         format_ymdhms(s.end),
         s.msgs,
@@ -1564,7 +1605,10 @@ pub fn show_session_configured(
                         }
                     })
                     .unwrap_or_default();
-                out = format!("{}{project}\n{body}", s.canonical_id);
+                out = format!(
+                    "{}{project}\n{body}",
+                    reference::display_id(&s.canonical_id)
+                );
             } else {
                 out.push_str("缺少消息来源，无法恢复时间顺序。\n");
             }
@@ -1744,19 +1788,25 @@ pub fn read_topic_page(
 
 /// Keep the estimated cost of the text and any truncation notice within the budget.
 pub fn enforce_token_budget(text: &str, max_tokens: usize) -> String {
+    budgeted_text(text, max_tokens).0
+}
+
+// Return the original byte range retained, excluding the truncation notice.
+fn budgeted_text(text: &str, max_tokens: usize) -> (String, usize) {
     if max_tokens == 0 {
-        return String::new();
+        return (String::new(), 0);
     }
     let prefix = budget_prefix(text, max_tokens);
     if prefix.len() == text.len() {
-        return text.to_string();
+        return (text.to_owned(), text.len());
     }
     let notice = format!("\n... [truncated to ~{max_tokens} token budget]\n");
     let cost = est_tokens(&notice);
     if max_tokens <= cost * 2 {
-        return prefix.to_string();
+        return (prefix.to_owned(), prefix.len());
     }
-    format!("{}{notice}", budget_prefix(prefix, max_tokens - cost))
+    let kept = budget_prefix(prefix, max_tokens - cost);
+    (format!("{kept}{notice}"), kept.len())
 }
 
 pub fn format_search_report(
@@ -1805,7 +1855,7 @@ pub fn format_search_report(
             format_ymdhms(h.end),
             h.msgs,
             h.tokens,
-            h.canonical_id
+            reference::display_id(&h.canonical_id)
         ));
         if h.cwd.is_empty() && h.original_cwd.is_some() {
             out.push_str("   通用对话（手动指定）\n");

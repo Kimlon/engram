@@ -13,6 +13,8 @@ pub struct RelatedDirectory {
     pub aliases: Vec<String>,
     pub rebindings: usize,
     pub source_copies: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_client_copies: Option<usize>,
     pub sessions: usize,
 }
 
@@ -29,6 +31,20 @@ pub fn related(
     root: &Path,
     cwd: &str,
     agent: Option<&str>,
+) -> Result<Vec<RelatedDirectory>> {
+    related_in(cfg, root, cwd, agent, false)
+}
+
+pub fn related_with_copies(cfg: &Config, root: &Path, cwd: &str) -> Result<Vec<RelatedDirectory>> {
+    related_in(cfg, root, cwd, None, true)
+}
+
+fn related_in(
+    cfg: &Config,
+    root: &Path,
+    cwd: &str,
+    agent: Option<&str>,
+    compare: bool,
 ) -> Result<Vec<RelatedDirectory>> {
     let _guard = KbReadLock::acquire(root)?;
     let db = Database::open_readonly(root)?;
@@ -120,6 +136,30 @@ pub fn related(
             }
         }
     }
+    if compare {
+        // Count each matching transcript once per destination. Only a direct
+        // match with the requested roots can add a directory.
+        for locations in transcripts(&db, &bindings, &eligible)?.into_values() {
+            let mut paths = BTreeSet::new();
+            let selected_locations = locations
+                .iter()
+                .filter(|(path, _)| selected(path).is_some());
+            for (a, first) in selected_locations {
+                for (b, second) in &locations {
+                    if first != second && a != b {
+                        paths.extend(peers(a, b));
+                    }
+                }
+            }
+            for path in paths {
+                *candidates
+                    .entry(path)
+                    .or_default()
+                    .cross_client_copies
+                    .get_or_insert(0) += 1;
+            }
+        }
+    }
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -150,4 +190,66 @@ pub fn related(
         out.push(item);
     }
     Ok(out)
+}
+
+// Group fingerprints only. Times, filenames and native IDs may legitimately
+// differ between clients. Preserve role and turn boundaries in the digest.
+type Locations = BTreeSet<(String, String)>;
+fn transcripts(
+    db: &Database,
+    bindings: &Bindings,
+    eligible: &impl Fn(&str) -> bool,
+) -> Result<BTreeMap<[u8; 32], Locations>> {
+    use crate::model::{Role, Turn};
+    use sha2::{Digest, Sha256};
+    let mut groups = BTreeMap::<[u8; 32], Locations>::new();
+    let mut stmt = db.conn.prepare(
+        "SELECT s.canonical_id,s.cwd,s.agent,r.timeline_json,r.prompts_json,r.asst_json
+        FROM sessions s JOIN source_records r USING(canonical_id,source_path)
+        WHERE s.cwd <> '' AND s.raw_chars>=128 AND r.truncated_messages=0
+        AND r.unsupported_messages=0 AND r.timeline_json <> '[]'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if bindings.get(row.get_ref(0)?.as_str()?).is_some() {
+            continue;
+        }
+        let Some(cwd) = evidence::directory(row.get_ref(1)?.as_str()?).filter(|p| eligible(p))
+        else {
+            continue;
+        };
+        let turns: Vec<Turn> = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+        let prompts: Vec<String> = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+        let replies: Vec<String> = serde_json::from_str(row.get_ref(5)?.as_str()?)?;
+        if prompts.is_empty() || replies.is_empty() || turns.len() != prompts.len() + replies.len()
+        {
+            continue;
+        }
+        let mut hash = Sha256::new();
+        let mut indices = [0, 0];
+        if !turns.iter().all(|turn| {
+            let (role, msgs) = match turn.role {
+                Role::Prompt => (0, &prompts),
+                Role::Assistant => (1, &replies),
+            };
+            let Some(msg) = msgs.get(turn.index) else {
+                return false;
+            };
+            if indices[role] != turn.index {
+                return false;
+            }
+            indices[role] += 1;
+            hash.update([role as u8]);
+            hash.update((msg.len() as u64).to_le_bytes());
+            hash.update(msg);
+            true
+        }) {
+            continue;
+        }
+        groups
+            .entry(hash.finalize().into())
+            .or_default()
+            .insert((cwd, row.get(2)?));
+    }
+    Ok(groups)
 }

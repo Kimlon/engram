@@ -1,0 +1,135 @@
+ts	id	event	commit	hash	note	result
+2026-12-24T11:27:10Z	answer	add	a5038b1	22045b7875defebf	Only an unchanged answer in the same project can suppress its text. Source edits and stale snapshots return full evidence.	unchecked
+2026-12-24T11:27:47Z	memory	add	a5038b1	8c21b2f071af384c	Health reports preserve existing lifecycle states and project scope.	unchecked
+2026-12-24T11:27:48Z	owners	add	a5038b1	f60cdc8bce55e314	Only the matching session owner may supply a directory hint.	unchecked
+2026-12-24T11:27:48Z	net	add	a5038b1	341346fba50ea147	Replay charges every call and counts each source once, retaining negative values.	unchecked
+2026-12-24T11:27:48Z	scope	add	a5038b1	e364c8bdc9532337	Cross-client hints exclude explicitly unassigned general conversations.	unchecked
+2026-12-24T11:27:48Z	quotes	add	a5038b1	65fb5af6ad3474fe	Given stable sources and adequate budget a query returns a recoverable quote including the relevant correction.	unchecked
+2026-12-24T11:27:48Z	bundle	add	a5038b1	acb104a6809afc1e	A different embedded reference or MCP bundle is reported as drift.	unchecked
+2026-12-24T11:27:48Z	answer	run	a5038b1	22045b7875defebf	exit 0, 1.7 s	holds
+2026-12-24T11:27:50Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.3 s	holds
+2026-12-24T11:27:51Z	owners	run	a5038b1	f60cdc8bce55e314	exit 0, 1 s	holds
+2026-12-24T11:27:52Z	net	run	a5038b1	341346fba50ea147	exit 0, 1.7 s	holds
+2026-12-24T11:27:54Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.2 s	holds
+2026-12-24T11:27:56Z	quotes	run	a5038b1	65fb5af6ad3474fe	exit 0, 2.1 s	holds
+2026-12-24T11:27:58Z	bundle	run	a5038b1	acb104a6809afc1e	exit 0, 0.8 s	holds
+2026-12-24T11:28:47Z	answer	mutate	a5038b1	22045b7875defebf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/answer.txt	killed 1 of 1
+2026-12-24T11:28:59Z	memory	mutate	a5038b1	8c21b2f071af384c	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/memory.txt	killed 1 of 1
+2026-12-24T11:29:13Z	owners	mutate	a5038b1	f60cdc8bce55e314	killed 0, survived 1, invalid 0. 1 planted. Report in verify/mutation/owners.txt	killed 0 of 1
+2026-12-24T11:29:26Z	net	mutate	a5038b1	341346fba50ea147	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/net.txt	killed 1 of 1
+2026-12-24T11:29:38Z	scope	mutate	a5038b1	e364c8bdc9532337	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/scope.txt	killed 1 of 1
+2026-12-24T11:29:50Z	quotes	mutate	a5038b1	65fb5af6ad3474fe	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/quotes.txt	killed 1 of 1
+2026-12-24T11:30:01Z	bundle	mutate	a5038b1	acb104a6809afc1e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bundle.txt	killed 1 of 1
+2026-12-24T11:31:37Z	owners	mutate	a5038b1	f60cdc8bce55e314	killed 0, survived 1, invalid 0. 1 planted. Report in verify/mutation/owners.txt	killed 0 of 1
+2026-12-24T11:31:37Z	answer	run	a5038b1	1fc957436d602f38	exit 0, 2.7 s	holds
+2026-12-24T11:31:40Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 2.1 s	holds
+2026-12-24T11:31:42Z	owners	run	a5038b1	f60cdc8bce55e314	exit 0, 0.9 s	holds
+2026-12-24T11:31:43Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 2.7 s	holds
+2026-12-24T11:31:45Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 3.7 s	holds
+2026-12-24T11:31:49Z	quotes	run	a5038b1	4c36a9681b8cd16e	exit 0, 3.8 s	holds
+2026-12-24T11:31:53Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 2 s	holds
+2026-12-24T11:32:00Z	answer	sync	a5038b1	1fc957436d602f38	Reviewed scope_key and byte-based evidence accounting, plus the alias reassignment and partial-result tests.	holds
+2026-12-24T11:32:00Z	net	sync	a5038b1	ab86150ce0307c41	Scope resolution changes receipts only. Confirmed signed overhead and distinct source accounting.	holds
+2026-12-24T11:32:00Z	quotes	sync	a5038b1	4c36a9681b8cd16e	Read correction followup using the unstripped question with short_correction revalidation.	holds
+2026-12-24T11:32:00Z	bundle	sync	a5038b1	9f58aa91d790d4bb	The MCP measurement branch uses the normalized request cwd. Bundle reporting unchanged.	holds
+2026-12-24T11:32:25Z	owners	mutate	a5038b1	f60cdc8bce55e314	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/owners.txt	killed 1 of 1
+2026-12-24T11:32:25Z	answer	run	a5038b1	1fc957436d602f38	exit 0, 2.5 s	holds
+2026-12-24T11:32:27Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 2.1 s	holds
+2026-12-24T11:32:29Z	owners	run	a5038b1	f60cdc8bce55e314	exit 101, 1.1 s	broken
+2026-12-24T11:32:31Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 1.7 s	holds
+2026-12-24T11:32:32Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.5 s	holds
+2026-12-24T11:32:35Z	quotes	run	a5038b1	4c36a9681b8cd16e	exit 0, 2.4 s	holds
+2026-12-24T11:32:37Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 1.2 s	holds
+2026-12-24T11:32:54Z	answer	run	a5038b1	1fc957436d602f38	exit 0, 2 s	holds
+2026-12-24T11:32:56Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.2 s	holds
+2026-12-24T11:32:57Z	owners	run	a5038b1	f60cdc8bce55e314	exit 0, 1 s	holds
+2026-12-24T11:32:58Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 1.7 s	holds
+2026-12-24T11:33:00Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2 s	holds
+2026-12-24T11:33:02Z	quotes	run	a5038b1	4c36a9681b8cd16e	exit 0, 2 s	holds
+2026-12-24T11:33:04Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 0.8 s	holds
+2026-12-24T11:34:49Z	answer	run	a5038b1	5c08c7743c077631	exit 0, 2.4 s	holds
+2026-12-24T11:34:51Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.9 s	holds
+2026-12-24T11:34:53Z	owners	run	a5038b1	f60cdc8bce55e314	exit 0, 1.1 s	holds
+2026-12-24T11:34:54Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 1.7 s	holds
+2026-12-24T11:34:56Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.8 s	holds
+2026-12-24T11:34:58Z	quotes	run	a5038b1	2694bc4bb6506703	exit 0, 3 s	holds
+2026-12-24T11:35:01Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 0.9 s	holds
+2026-12-24T11:35:13Z	answer	sync	a5038b1	5c08c7743c077631	Read plan routing for speaker queries. Same text assertions, validated on resolved workspaces.	holds
+2026-12-24T11:35:14Z	quotes	sync	a5038b1	2694bc4bb6506703	Checked the guarded short correction in context and brief at 90 and 240 tokens, plus both numeric question forms.	holds
+2026-12-24T11:35:14Z	answer	run	a5038b1	5c08c7743c077631	exit 0, 1.9 s	holds
+2026-12-24T11:35:16Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.4 s	holds
+2026-12-24T11:35:17Z	owners	run	a5038b1	f60cdc8bce55e314	exit 0, 1 s	holds
+2026-12-24T11:35:18Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 2.2 s	holds
+2026-12-24T11:35:20Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2 s	holds
+2026-12-24T11:35:22Z	quotes	run	a5038b1	2694bc4bb6506703	exit 0, 2 s	holds
+2026-12-24T11:35:24Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 1 s	holds
+2026-12-24T11:36:28Z	compatibility	add	a5038b1	e589b39cbc8f7bd8	Existing archives retain their read, redaction, evidence, paging and review behavior across the synthetic client and CLI compatibility suite.	unchecked
+2026-12-24T11:36:28Z	compatibility	run	a5038b1	e589b39cbc8f7bd8	exit 0, 58.7 s	holds
+2026-12-24T11:38:36Z	compatibility	mutate	a5038b1	e589b39cbc8f7bd8	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/compatibility.txt	killed 1 of 1
+2026-12-24T13:08:55Z	answer	run	a5038b1	379ceff19e51450a	exit 0, 2.2 s	holds
+2026-12-24T13:08:57Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 2.2 s	holds
+2026-12-24T13:08:59Z	owners	run	a5038b1	ffecdda41769bb26	exit 0, 1.5 s	holds
+2026-12-24T13:09:01Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 2.2 s	holds
+2026-12-24T13:09:03Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.5 s	holds
+2026-12-24T13:09:06Z	quotes	run	a5038b1	85e235ec0915a36d	exit 0, 2.6 s	holds
+2026-12-24T13:09:08Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 0.7 s	holds
+2026-12-24T13:09:09Z	compatibility	run	a5038b1	99169f657893aa3f	exit 0, 61.6 s	holds
+2026-12-24T13:10:15Z	answer	sync	a5038b1	379ceff19e51450a	Inspected source identity and display redaction across CLI and MCP. Repeat fingerprints remain bound to text and scope. Unified tests passed.	holds
+2026-12-24T13:10:15Z	owners	sync	a5038b1	ffecdda41769bb26	Checked legacy Gemini alias, duplicate owner rejection, Codex false and null markers, and child exclusion. Client continuity tests passed.	holds
+2026-12-24T13:10:15Z	quotes	sync	a5038b1	85e235ec0915a36d	Checked latest same-field corrections, distinct evidence, estimated excerpt budgets and references. Context efficiency and retrieval precision passed.	holds
+2026-12-24T13:10:15Z	compatibility	sync	a5038b1	99169f657893aa3f	Reviewed adapter and recall behavior. The existing compatibility suite passed against synthetic fixtures.	holds
+2026-12-24T13:20:51Z	answer	run	a5038b1	8fda3446ff8b4a2f	exit 0, 1.8 s	holds
+2026-12-24T13:20:52Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.7 s	holds
+2026-12-24T13:20:54Z	owners	run	a5038b1	ffecdda41769bb26	exit 0, 1.5 s	holds
+2026-12-24T13:20:56Z	net	run	a5038b1	ab86150ce0307c41	exit 0, 2.2 s	holds
+2026-12-24T13:20:58Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.4 s	holds
+2026-12-24T13:21:00Z	quotes	run	a5038b1	85e235ec0915a36d	exit 0, 3.4 s	holds
+2026-12-24T13:21:04Z	bundle	run	a5038b1	9f58aa91d790d4bb	exit 0, 0.8 s	holds
+2026-12-24T13:21:04Z	compatibility	run	a5038b1	56c6635a9392e82d	exit 0, 64.9 s	holds
+2026-12-24T13:22:15Z	answer	sync	a5038b1	8fda3446ff8b4a2f	Decision recall now accounts only for retained event source IDs. Inbox summary stays excluded by contract. Checked CLI and MCP metadata against a synthetic archive.	holds
+2026-12-24T13:22:15Z	compatibility	sync	a5038b1	56c6635a9392e82d	Confirmed skip-serialized source identities, reference validation, grouping and ordering. Compatibility suite passed.	holds
+2026-12-24T13:31:18Z	answer	run	a5038b1	16ffa0faaec7a7e7	exit 0, 3.3 s	holds
+2026-12-24T13:31:21Z	memory	run	a5038b1	8c21b2f071af384c	exit 0, 1.8 s	holds
+2026-12-24T13:31:23Z	owners	run	a5038b1	dbeb72d02d4e0efc	exit 0, 1.3 s	holds
+2026-12-24T13:31:24Z	net	run	a5038b1	58ead2db361897cf	exit 0, 1.7 s	holds
+2026-12-24T13:31:26Z	scope	run	a5038b1	e364c8bdc9532337	exit 0, 2.4 s	holds
+2026-12-24T13:31:28Z	quotes	run	a5038b1	85e235ec0915a36d	exit 0, 2.2 s	holds
+2026-12-24T13:31:31Z	bundle	run	a5038b1	1633a3753d9eb30a	exit 0, 0.8 s	holds
+2026-12-24T13:31:31Z	compatibility	run	a5038b1	3854b658faa82c02	exit 0, 52.4 s	holds
+2026-12-24T13:32:41Z	answer	sync	a5038b1	16ffa0faaec7a7e7	Checked unchanged lower-case SHA-256 fingerprint and prefix length in efficiency. CLI and MCP tests pass.	holds
+2026-12-24T13:32:41Z	owners	sync	a5038b1	dbeb72d02d4e0efc	Checked Gemini project hash and rolling Codex stream bytes. Directory evidence tests passed.	holds
+2026-12-24T13:32:41Z	net	sync	a5038b1	58ead2db361897cf	Retained source identities and fixed digest lengths. Replay regression passed.	holds
+2026-12-24T13:32:41Z	bundle	sync	a5038b1	1633a3753d9eb30a	Checked Skill digest prefix and matching client drift via clients tests.	holds
+2026-12-24T13:32:42Z	compatibility	sync	a5038b1	3854b658faa82c02	Checked sha2 stream writer and hex conversions, bundled SQLite and tokenizer cache invalidation. Full compatibility check and synthetic cross-version backup roundtrip passed.	holds
+2026-12-24T13:59:46Z	answer	run	a5038b1	57d8bd51d94d954f	exit 0, 4.1 s	holds
+2026-12-24T13:59:54Z	answer	sync	a5038b1	57d8bd51d94d954f	Compared the public search output, masked session lookup and canonical KB root against measured recall tests including symlink and distinct archive checks.	holds
+2026-12-24T13:59:55Z	memory	run	a5038b1	e8ea22653f1958f6	exit 0, 4.5 s	holds
+2026-12-24T13:59:59Z	net	run	a5038b1	622ff4df56729c8a	exit 0, 2.1 s	holds
+2026-12-24T14:00:10Z	memory	sync	a5038b1	e8ea22653f1958f6	Checked both Chinese verb combinations and English periods with negative, path and version controls, without changing memory state.	holds
+2026-12-24T14:00:10Z	net	sync	a5038b1	622ff4df56729c8a	Only the fingerprint uses the resolved directory. Checked source IDs, every lookup charge and distinct archive scopes.	holds
+2026-12-24T14:00:14Z	quotes	run	a5038b1	97225f0bc2ef8730	exit 0, 2.9 s	holds
+2026-12-24T14:00:17Z	compatibility	run	a5038b1	243498d874f9ea11	exit 0, 57.7 s	holds
+2026-12-24T14:01:34Z	quotes	sync	a5038b1	97225f0bc2ef8730	Checked final match retention and reference relocation, remaining-budget partial handling and explicit role correction matching against the new regressions.	holds
+2026-12-24T14:01:34Z	compatibility	sync	a5038b1	243498d874f9ea11	Reviewed masked reference selection and scoped ordered change links, verified existing archive and reference compatibility.	holds
+2026-12-24T14:07:32Z	quotes	run	a5038b1	2884cad14a8fc608	exit 0, 5.8 s	holds
+2026-12-24T14:07:38Z	memory	run	a5038b1	888565926d656867	exit 0, 1.5 s	holds
+2026-12-24T14:07:40Z	compatibility	run	a5038b1	d20f71776f11641c	exit 0, 58.3 s	holds
+2026-12-24T14:08:51Z	quotes	sync	a5038b1	2884cad14a8fc608	Verified the added adjustment phrasing alongside explicit role results and intact match anchors.	holds
+2026-12-24T14:08:51Z	memory	sync	a5038b1	888565926d656867	Retested compound words and uppercase verbs with literal path and version controls.	holds
+2026-12-24T14:08:51Z	compatibility	sync	a5038b1	d20f71776f11641c	Inspected exact full aliases, identifier fields and slash-separated field lists including a separate project path.	holds
+2026-12-24T14:17:31Z	memory	run	a5038b1	3a98a0dc2438f433	exit 0, 4 s	holds
+2026-12-24T14:17:35Z	compatibility	run	a5038b1	ae4ae517f8c00254	exit 0, 53.7 s	holds
+2026-12-24T14:18:43Z	memory	sync	a5038b1	3a98a0dc2438f433	Reviewed verb-only case folding and numeric periods with literal path, value, version and identifier controls.	holds
+2026-12-24T14:18:44Z	compatibility	sync	a5038b1	ae4ae517f8c00254	Reviewed scoped ASCII field lists, explicit change chains and path/URL guards. Verified archive compatibility.	holds
+2026-12-24T14:34:16Z	quotes	run	a5038b1	dca062ba8d61509e	exit 0, 4.5 s	holds
+2026-12-24T14:34:20Z	compatibility	run	a5038b1	6bfb2397e5b8a655	exit 0, 53.9 s	holds
+2026-12-24T14:35:19Z	quotes	sync	a5038b1	dca062ba8d61509e	Checked latest field values, assistant ownership, exact lookups and intact match references across budgets.	holds
+2026-12-24T14:35:19Z	compatibility	sync	a5038b1	6bfb2397e5b8a655	Checked mixed-case identifiers and prefix controls across decisions CLI/MCP and archive compatibility.	holds
+2026-12-24T14:37:21Z	compatibility	run	a5038b1	5bf36d14b9744433	exit 0, 56.8 s	holds
+2026-12-24T14:38:27Z	compatibility	sync	a5038b1	5bf36d14b9744433	Rechecked field-only, component-only and prefix queries with and without 的, including slash lists.	holds
+2026-12-24T14:44:39Z	quotes	run	a5038b1	34e31555fe67e33e	exit 0, 5.2 s	holds
+2026-12-24T14:44:44Z	compatibility	run	a5038b1	ed5641e56160a430	exit 0, 60.9 s	holds
+2026-12-24T14:46:00Z	quotes	sync	a5038b1	34e31555fe67e33e	Verified literal assistant evidence when prompt also matches, missing separator, and question punctuation.	holds
+2026-12-24T14:46:00Z	compatibility	sync	a5038b1	ed5641e56160a430	Reviewed separate component names and whole field names in plain and punctuated requests.	holds
+2026-12-24T14:50:43Z	quotes	run	a5038b1	d2afc678760ae83a	exit 0, 3 s	holds
+2026-12-24T14:50:53Z	quotes	sync	a5038b1	d2afc678760ae83a	Checked shared context and brief literal matching for Chinese and ASCII question marks, plus timeout exclusion. Search scope and original query remain intact.	holds

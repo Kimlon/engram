@@ -47,6 +47,7 @@ pub fn review(root: &Path, agent: Option<&str>) -> Result<Review> {
     let db = Database::open_readonly(root)?;
     db.ensure_consistent_for_read(root)?;
     let missing = list_records(&db, &Bindings::load(&db)?, true, agent)?;
+    let privacy = crate::privacy::Policy::load(root)?;
     let mut evidence = evidence::collect(&db, &missing)?;
     let mut lookup = db.conn.prepare(
         "SELECT end_ts, coalesce(json_extract(prompts_json, '$[0]'), ''), content_hash
@@ -58,7 +59,11 @@ pub fn review(root: &Path, agent: Option<&str>) -> Result<Review> {
             .query_row([&item.session_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-        let hint = evidence.remove(&item.session_id).unwrap_or_default().hint();
+        let hint = evidence
+            .remove(&item.session_id)
+            .unwrap_or_default()
+            .respect_exclusions(&privacy)
+            .hint();
         let request = clip_str(&Redactor::redact_inplace(&prompt), 160);
         sessions.push(ReviewItem {
             session_id: item.session_id,

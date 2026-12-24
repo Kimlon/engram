@@ -98,6 +98,9 @@ pub struct Event {
     // Temporary evidence for a failed conjunction. Never serialize word bits.
     #[serde(skip)]
     partial_terms: u64,
+    // The display ID can be redacted and need not identify a unique record.
+    #[serde(skip)]
+    source_id: String,
     pub session_id: String,
     pub cwd: String,
     pub ordered: bool,
@@ -350,6 +353,11 @@ impl DecisionReport {
         })
     }
 
+    // Count only the events retained on this page, never all candidates.
+    pub(super) fn source_ids(&self) -> impl Iterator<Item = &str> {
+        self.events.iter().map(|event| event.source_id.as_str())
+    }
+
     pub fn selected(&self, id: &str) -> bool {
         self.candidates.iter().any(|candidate| candidate == id)
     }
@@ -359,10 +367,7 @@ impl DecisionReport {
     pub fn verified_references(&self, db: &Database) -> Result<usize> {
         let mut sources = std::collections::BTreeMap::new();
         for e in &self.events {
-            sources
-                .entry(&e.session_id)
-                .or_insert_with(Vec::new)
-                .push(e);
+            sources.entry(&e.source_id).or_insert_with(Vec::new).push(e);
         }
         let mut verified = 0;
         for (id, events) in sources {
@@ -452,7 +457,7 @@ impl DecisionReport {
 
     fn groups(&self) -> impl Iterator<Item = &[Event]> {
         // Group adjacent rows only. Interleaved sessions must stay chronological.
-        self.events.chunk_by(|a, b| a.session_id == b.session_id)
+        self.events.chunk_by(|a, b| a.source_id == b.source_id)
     }
 
     fn kind_totals(&self, selected: impl IntoIterator<Item = Kind>) -> BTreeMap<Kind, usize> {
@@ -470,7 +475,7 @@ impl DecisionReport {
                 .ts
                 .unwrap_or(f64::INFINITY)
                 .total_cmp(&b.origin.ts.unwrap_or(f64::INFINITY))
-                .then_with(|| a.session_id.cmp(&b.session_id))
+                .then_with(|| a.source_id.cmp(&b.source_id))
         });
         self.check_order();
     }
@@ -480,7 +485,7 @@ impl DecisionReport {
             || self
                 .events
                 .windows(2)
-                .any(|w| w[0].origin.ts == w[1].origin.ts && w[0].session_id != w[1].session_id);
+                .any(|w| w[0].origin.ts == w[1].origin.ts && w[0].source_id != w[1].source_id);
     }
 }
 
@@ -740,30 +745,180 @@ pub(super) fn sentences(text: &str, mut visit: impl FnMut(usize, &str)) {
     }
 }
 
-pub(super) fn short_correction(text: &str, previous: &str) -> bool {
+// None is not a self-contained change. An empty subject means "change it".
+fn correction_subject(text: &str) -> Option<&str> {
     static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?ix)^(?:不对[，,\s]*|更正[，,\s]*|还是|那就|请|把它|把这个|actually[,\s]*)*
-            ([\p{Han}]{2,12})??(?:改成|改为|改回|换成|改用|默认|change\s+(?:it\s+|this\s+)?to\s+)
+            ([\p{Han}]{2,12}|[把将]?\s*[a-z_][a-z0-9_-]*)??\s*(?:改成|改为|改回|换成|改用|默认|change\s+(?:it\s+|this\s+)?to\s+)
             \s*(?:默认)?(?:打开|关闭|启用|禁用|开启|on|off|true|false|enabled|disabled|[0-9]+\s*(?:ms|s|秒|毫秒)?)[吧。.!！]?$").unwrap()
     });
-    let Some(captures) = CORRECTION.captures(text.trim()) else {
-        return false;
-    };
-    // A named setting needs a shared term, even in a very short instruction.
-    let Some(name) = captures.get(1) else {
-        return true;
-    };
-    let subject = name
-        .as_str()
-        .rsplit('的')
-        .next()
-        .unwrap_or_default()
-        .trim_start_matches(['把', '将']);
+    let captures = CORRECTION.captures(text.trim())?;
+    let name = captures.get(1).map_or("", |name| name.as_str());
+    Some(
+        name.rsplit('的')
+            .next()?
+            .trim_start_matches(['把', '将'])
+            .trim(),
+    )
+}
+
+pub(super) fn contains_identifier(text: &str, name: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .any(|word| word.eq_ignore_ascii_case(name))
+}
+
+// Require a complete list, not a substring of /work/demo, ./src/config,
+// a URL or a filename. Keep the names separate from the component prefix.
+fn slash_identifiers(text: &str) -> Option<&str> {
+    static LIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)(?:^|[\s\p{Han}（(,，:：])
+            ([a-zA-Z_][a-zA-Z0-9_-]*(?:(?:/|[\x20\t]+/[\x20\t]+)[a-zA-Z_][a-zA-Z0-9_-]*)+)
+            (?:$|[\s\p{Han}）),，。!！?？;；:：]|\.(?:\s|$))",
+        )
+        .unwrap()
+    });
+    if !text.contains('/') {
+        return None;
+    }
+    LIST.captures_iter(text).find_map(|caps| {
+        let names = caps.get(1)?;
+        // "timeout in src/config" names one setting and its location.
+        let prefix = text[..names.start()].trim_end();
+        let location = prefix.split_whitespace().next_back().is_some_and(|word| {
+            ["in", "under", "from", "at"]
+                .iter()
+                .any(|p| word.eq_ignore_ascii_case(p))
+        });
+        (!location).then_some(names.as_str())
+    })
+}
+
+fn shares_subject(subject: &str, previous: &str) -> bool {
+    if subject.is_ascii() {
+        return subject.is_empty() || contains_identifier(previous, subject);
+    }
     subject
         .char_indices()
         .skip(1)
         .zip(subject.char_indices())
         .any(|((end, ch), (start, _))| previous.contains(&subject[start..end + ch.len_utf8()]))
+}
+
+fn short_correction(text: &str, previous: &str, topic: &str) -> bool {
+    correction_subject(text).is_some_and(|subject| {
+        shares_subject(subject, previous) && applies_to_field(subject, topic, previous)
+    })
+}
+
+pub(super) struct Correction<'a> {
+    pub request: usize,
+    field: &'a str,
+}
+
+impl Correction<'_> {
+    // A component name alone can retrieve the change. A question naming
+    // one of its fields must not inherit a change to a sibling field.
+    pub fn applies(&self, topic: &str, request: &str) -> bool {
+        applies_to_field(self.field, topic, request)
+    }
+}
+
+pub(super) fn field_topic(topic: &str) -> &str {
+    topic.trim().trim_end_matches(['?', '？', '。']).trim_end()
+}
+
+fn applies_to_field(subject: &str, topic: &str, request: &str) -> bool {
+    let topic = field_topic(topic);
+    // Slashes in a leading project path are not a list of settings.
+    let (owner, fields) = request.split_once('的').unwrap_or(("", request));
+    let identifiers = slash_identifiers(fields);
+    let multiple = identifiers.is_some()
+        || request.contains(['和', '与', '、', '及'])
+        || request.contains("还有")
+        || fields.contains('／')
+        || fields.split_once('/').is_some_and(|(left, right)| {
+            left.trim_end().ends_with(crate::tokenizer::is_cjk)
+                || right.trim_start().starts_with(crate::tokenizer::is_cjk)
+        });
+    if multiple && subject.is_empty() {
+        return false;
+    }
+    // A query may omit 的 or name just the field. Keep a component-only
+    // lookup broad, but never treat a partial field as the component.
+    let field = topic.rsplit_once('的').map_or_else(
+        || {
+            let last = topic.split_whitespace().next_back().unwrap_or("");
+            // With no list or 的, a standalone name in the request may be
+            // the component. A fragment of a longer identifier never is.
+            let component = identifiers
+                .and_then(|names| request.split_once(names))
+                .map_or(
+                    if owner.is_empty() { request } else { owner },
+                    |(prefix, _)| prefix,
+                );
+            if last.is_ascii() && !contains_identifier(component, last) {
+                return last;
+            }
+            topic
+                .rsplit(|c| !crate::tokenizer::is_cjk(c))
+                .next()
+                .unwrap_or("")
+        },
+        |(_, field)| field.trim(),
+    );
+    // The query is folded, but the correction and request retain their spelling.
+    // Compare complete identifiers so timeout does not inherit timeout_ms.
+    if !field.is_empty()
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return if subject.is_empty() {
+            contains_identifier(fields, field)
+        } else {
+            subject.eq_ignore_ascii_case(field)
+        };
+    }
+    if field.chars().count() < 2 || (field == topic && owner.trim_end().ends_with(field)) {
+        return true;
+    }
+    if subject.is_empty() {
+        return request.contains(field);
+    }
+    subject == field || (!multiple && (subject.contains(field) || field.contains(subject)))
+}
+
+// Follow adjacent user changes through acknowledgements. Each ordinary
+// prompt starts a new exchange, even if a previous request used the same name.
+pub(super) fn corrections(rec: &SourceRecordRow) -> BTreeMap<usize, Correction<'_>> {
+    let mut links = BTreeMap::new();
+    let mut root: Option<(usize, &str)> = None;
+    let mut field = "";
+    for turn in rec.timeline.iter().filter(|t| t.role == Role::Prompt) {
+        let Some(text) = rec.prompts.get(turn.index) else {
+            root = None;
+            continue;
+        };
+        if let Some(((index, prior), name)) = root.zip(correction_subject(text)) {
+            if shares_subject(name, prior) {
+                if !name.is_empty() {
+                    field = name;
+                }
+                links.insert(
+                    turn.index,
+                    Correction {
+                        request: index,
+                        field,
+                    },
+                );
+                continue;
+            }
+        }
+        root = Some((turn.index, text));
+        field = "";
+    }
+    links
 }
 
 // An explicitly labelled new task ends inherited relevance. Ordinary
@@ -931,6 +1086,7 @@ impl Pick {
             since_checkpoint: None,
             query_match: None,
             partial_terms: 0,
+            source_id: rec.canonical_id.clone(),
             session_id: session_id.to_owned(),
             cwd: cwd.to_owned(),
             ordered: !rec.timeline.is_empty(),
@@ -953,8 +1109,10 @@ impl Topic {
         status: bool,
     ) {
         let ordered = !rec.timeline.is_empty();
-        let session_id = Redactor::redact_inplace(&rec.canonical_id);
+        let session_id = crate::recall::reference::display_id(&rec.canonical_id);
         let mut matched_prompt = None;
+        let links = corrections(rec);
+        let mut matched_request = None;
         let mut linked = false;
         let mut visit = |mut turn: Turn| {
             let is_prompt = turn.role == Role::Prompt;
@@ -965,13 +1123,28 @@ impl Topic {
                 None
             };
             let Some(text) = source_text(rec, &mut turn, range) else {
+                if is_prompt {
+                    matched_request = None;
+                }
                 return;
             };
-            // The previous topic can carry through a single short correction
-            // or commit request. Never infer an exchange from two role arrays.
-            let followup = previous.is_some_and(|prior| {
-                short_correction(text, prior) || super::artifacts::commit_followup(text)
-            });
+            // Only propagate a request that actually matched in this window.
+            // Keep its identity through changes to other fields, but do not
+            // quote those changes or their acknowledgements for this field.
+            let mut followup = previous.is_some() && super::artifacts::commit_followup(text);
+            if is_prompt {
+                if let Some(link) = links
+                    .get(&turn.index)
+                    .filter(|link| Some(link.request) == matched_request)
+                {
+                    if !link.applies(&self.raw, &rec.prompts[link.request]) {
+                        return;
+                    }
+                    followup = true;
+                } else {
+                    matched_request = None;
+                }
+            }
             if !linked && !followup && !self.matches(text) {
                 return;
             }
@@ -991,7 +1164,8 @@ impl Topic {
                     }
                 }
                 let relevant = if is_prompt {
-                    let correction = prompt_subject.is_some_and(|prior| short_correction(s, prior));
+                    let correction =
+                        prompt_subject.is_some_and(|prior| short_correction(s, prior, &self.raw));
                     prompt_subject = direct.then_some(&text[start..start + s.len()]);
                     if ordered && direct {
                         matched_prompt = Some(text);
@@ -1071,6 +1245,9 @@ impl Topic {
             });
             if is_prompt {
                 linked = matched_prompt.is_some() || followup;
+                if matched_prompt.is_some() && matched_request.is_none() {
+                    matched_request = Some(turn.index);
+                }
             }
             report.events.extend(
                 picks

@@ -25,7 +25,7 @@ pub(super) struct Plan {
 pub(super) struct Plans(BTreeMap<String, Plan>);
 
 fn key(path: &str) -> String {
-    format!("{:x}", Sha256::digest(path.as_bytes()))
+    hex::encode(Sha256::digest(path.as_bytes()))
 }
 
 impl Plans {
@@ -74,7 +74,7 @@ fn seal(hash: &Sha256, lines: &[u64], through: u64) -> String {
     for line in lines {
         state.update(line.to_le_bytes());
     }
-    format!("{:x}", state.finalize())
+    hex::encode(state.finalize())
 }
 
 pub(super) fn read(
@@ -135,7 +135,7 @@ pub(super) fn read(
         });
         let cursor = JsonlCursor {
             offset: end,
-            prefix_sha256: format!("{:x}", hash.finalize()),
+            prefix_sha256: hex::encode(hash.finalize()),
         };
         return Ok(Log {
             cursor,

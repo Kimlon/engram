@@ -458,8 +458,8 @@ impl Tokenizer {
             run.clear();
         };
 
-        for w in jieba.cut_for_search(text, true) {
-            let trimmed = w.trim();
+        for token in jieba.cut_for_search(text, true) {
+            let trimmed = token.word.trim();
             if trimmed.is_empty() {
                 flush_oov(&mut oov_cjk_run, &mut tokens);
                 continue;

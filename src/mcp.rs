@@ -458,6 +458,8 @@ fn handle_rpc_inner(
 
 fn tool_definitions() -> Value {
     let kinds = recall::DecisionKind::ALL;
+    let measure = json!({"type":"boolean","description":"Estimates in _meta.engram"});
+    let known = json!({"type":"string","description":"Fingerprint of retained text"});
     let project = json!({"type":"string","minLength":1,"description":"Absolute path or alias"});
     let role = json!({"type":"string","enum":[Role::Prompt, Role::Assistant]});
     let since = json!({"type":"string","description":"e.g. 30d or YYYY-MM-DD"});
@@ -493,7 +495,7 @@ fn tool_definitions() -> Value {
             "description":"Start here for one project. Omit query to resume. Memory and resume fold rules linked to unchanged files. This does not verify test results. Role requires a query and auto or search intent.",
             "annotations":{"readOnlyHint":true},
             "inputSchema":{"type":"object","properties":{
-                "cwd":project,
+                "cwd":project,"measure":measure,"if_known":known,
                 "query":{"type":"string","maxLength":512},
                 "role":role,
                 "intent":{"type":"string","enum":["auto","resume","decisions","inbox","search","memory"],"default":"auto"},
@@ -528,7 +530,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type":"object",
                 "properties": {
-                    "cwd":project,
+                    "cwd":project,"measure":measure,"if_known":known,
                     "query":{"type":"string"},
                     "since":since,
                     "agent":{"type":"string"},
@@ -828,6 +830,43 @@ fn project_directory(cfg: &Config, cwd: &str) -> std::result::Result<(), RpcErro
     }
 }
 
+fn measurement(args: &Value) -> std::result::Result<(bool, Option<&str>), RpcError> {
+    let known = if args.get("if_known").is_some() {
+        let token = req_nonempty_str(args, "if_known")?;
+        crate::efficiency::validate_known(token)
+            .map_err(|e| RpcError::new(JSONRPC_INVALID_PARAMS, e.to_string()))?;
+        Some(token)
+    } else {
+        None
+    };
+    Ok((flag(args, "measure")? || known.is_some(), known))
+}
+
+fn measured_text(
+    cfg: &Config,
+    root: &Path,
+    cwd: &str,
+    mut text: String,
+    sources: &[String],
+    known: Option<&str>,
+) -> Value {
+    match crate::efficiency::measure(
+        cfg,
+        root,
+        cwd,
+        &mut text,
+        sources.iter().map(String::as_str).collect(),
+        known,
+    ) {
+        Ok(usage) => {
+            let mut result = text_ok(text);
+            result["_meta"] = json!({"engram":usage});
+            result
+        }
+        Err(e) => text_err(format!("measurement failed: {e}")),
+    }
+}
+
 fn dispatch_tool(
     cfg: &Config,
     kb_root: &Path,
@@ -883,6 +922,7 @@ fn dispatch_tool(
                 .map_err(|e| internal_err(e.to_string()))?;
             let mut payload = json!({
                 "server_version": env!("CARGO_PKG_VERSION"),
+                "skill_bundle":crate::clients::bundle(),
                 "kb_root": shorten_home(kb_root),
                 "gate": gate,
                 "has_unindexed_changes": has_unindexed,
@@ -984,8 +1024,18 @@ fn dispatch_tool(
         "engram_recall" => {
             validate_allowed_keys(
                 args,
-                &["cwd", "intent", "query", "role", "max_tokens", "force_gate"],
+                &[
+                    "cwd",
+                    "intent",
+                    "query",
+                    "role",
+                    "max_tokens",
+                    "force_gate",
+                    "measure",
+                    "if_known",
+                ],
             )?;
+            let (measure, known) = measurement(args)?;
             let cwd = req_nonempty_str(args, "cwd")?;
             project_directory(cfg, cwd)?;
             let query = opt_str(args, "query")?.unwrap_or_default();
@@ -1018,7 +1068,16 @@ fn dispatch_tool(
                 Ok(lock) => lock,
                 Err(blocked) => return Ok(blocked),
             };
+            let resolved_cwd = request.cwd().to_owned();
             match request.run(cfg, kb_root) {
+                Ok(answer) if measure => Ok(measured_text(
+                    cfg,
+                    kb_root,
+                    &resolved_cwd,
+                    answer.text,
+                    &answer.sources,
+                    known,
+                )),
                 Ok(answer) => Ok(text_ok(answer.text)),
                 Err(e) => Ok(text_err(format!("recall failed: {e}"))),
             }
@@ -1132,9 +1191,10 @@ fn dispatch_tool(
                     "any_term",
                 ]
             } else {
-                &["query", "brief"]
+                &["query", "brief", "measure", "if_known"]
             };
             validate_allowed_keys(args, &[shared, specific].concat())?;
+            let (measure, known) = measurement(args)?;
             let brief = flag(args, "brief")?;
             let cwd = req_nonempty_str(args, "cwd")?.to_owned();
             if brief {
@@ -1269,6 +1329,21 @@ fn dispatch_tool(
                 force_gate,
                 ..SearchOptions::default()
             };
+            if measure {
+                return match crate::efficiency::context_answer(
+                    cfg, kb_root, &opts, max_tokens, brief,
+                ) {
+                    Ok(answer) => Ok(measured_text(
+                        cfg,
+                        kb_root,
+                        opts.cwd.as_deref().unwrap(),
+                        answer.text,
+                        &answer.sources,
+                        known,
+                    )),
+                    Err(e) => Ok(text_err(format!("context failed: {e}"))),
+                };
+            }
             if brief {
                 return match recall::project_brief(cfg, kb_root, &opts, max_tokens) {
                     Ok(report) => Ok(text_ok(report.render(max_tokens))),

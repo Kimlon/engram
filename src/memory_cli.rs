@@ -24,6 +24,8 @@ pub struct MemoryArgs {
 enum Edit {
     /// Review all records and their current status
     List,
+    /// Inspect conflicts, expiry and possible duplicate rules without editing memory (JSON)
+    Health,
     /// Rank candidate user quotes and show their sources without saving them
     Suggest {
         /// Only count dated user messages since e.g. 30d, 2w or YYYY-MM-DD
@@ -151,6 +153,10 @@ impl MemoryArgs {
             Edit::List => {
                 let records = memory::list(cfg, root, cwd)?;
                 return print_receipt(&records.into_iter().map(Receipt::from).collect::<Vec<_>>());
+            }
+            Edit::Health => {
+                let records = memory::list(cfg, root, cwd)?;
+                return print_receipt(&memory::health(&records));
             }
             Edit::Suggest {
                 since,

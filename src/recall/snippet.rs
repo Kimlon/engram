@@ -2,11 +2,13 @@
 //! context first and a result much later, quote both from that same message.
 use super::{decisions, match_position, SourceMatch};
 use crate::extract::{DONE, PENDING, USER_CHANGE};
+use crate::tokenizer::QueryConcept;
 use crate::{db::SourceRecordRow, model::Role};
 use regex::Regex;
 use std::sync::LazyLock;
 
 const MAX: usize = 240;
+const LONG_BYTES: usize = 6000;
 
 /// A pasted log may contain a correction about an entirely different topic.
 /// Only a correction in the sentence containing the hit can displace the
@@ -43,7 +45,7 @@ pub(super) fn literal_prompt<'a>(rec: &'a SourceRecordRow, query: &str) -> Optio
     })
 }
 
-// Numeric changes are often reported in the next user turn, with only a
+// Short changes are often reported in the next user turn, with only a
 // setting name and its new value. Never bridge an intervening task.
 pub(super) fn corrected_value<'a>(
     rec: &'a SourceRecordRow,
@@ -51,13 +53,7 @@ pub(super) fn corrected_value<'a>(
     query: &str,
     terms: &[String],
 ) -> Option<SourceMatch<'a>> {
-    if !query.contains("多少")
-        || !["改为", "改成", "改到", "调整"]
-            .iter()
-            .any(|w| query.contains(w))
-    {
-        return None;
-    }
+    let topic = change_topic(query)?;
     let i = rec
         .timeline
         .iter()
@@ -66,24 +62,30 @@ pub(super) fn corrected_value<'a>(
         .iter()
         .rev()
         .find(|t| t.role == Role::Prompt)?;
-    let next = rec.timeline[i + 1..]
-        .iter()
-        .find(|t| t.role == Role::Prompt)?;
-    let prior = rec.prompts.get(previous.index)?;
-    let text = rec.prompts.get(next.index)?;
+    let links = decisions::corrections(rec);
+    let root = links
+        .get(&previous.index)
+        .map_or(previous.index, |link| link.request);
+    let prior = rec.prompts.get(root)?;
     let folded = prior.to_lowercase();
-    if !decisions::short_correction(text, prior)
-        || !terms.iter().any(|word| {
-            !["调整", "改为", "改成", "改到", "多少", "最后"].contains(&word.as_str())
-                && folded.contains(word)
-        })
-    {
+    if !terms.iter().any(|word| {
+        !["调整", "改为", "改成", "改到", "多少", "最后"].contains(&word.as_str())
+            && folded.contains(word)
+    }) {
         return None;
     }
-    let start = text.chars().position(|c| c.is_ascii_digit())?;
+    let (&index, _) = links
+        .iter()
+        .rev()
+        .find(|(_, link)| link.request == root && link.applies(topic, prior))?;
+    let text = rec.prompts.get(index)?;
+    let start = text
+        .chars()
+        .position(|c| c.is_ascii_digit())
+        .or_else(|| query.contains("什么").then_some(0))?;
     Some(SourceMatch {
         role: "prompt",
-        index: next.index,
+        index,
         start,
         length: 1,
         text,
@@ -173,10 +175,52 @@ fn supporting_cluster(text: &str, primary: &[String], at: usize) -> Option<usize
 }
 
 impl SourceMatch<'_> {
+    /// On long answers the longest term often first occurs in an introduction.
+    /// Keep that same term, but prefer an occurrence close to more concepts.
+    /// Only the returned page pays for this pass; ties keep the first position.
+    pub(super) fn focus_long_answer(&mut self, query: &str, groups: &[QueryConcept]) {
+        if self.role != "assistant"
+            || self.text.len() <= LONG_BYTES
+            || groups.len() < 2
+            || !super::artifacts::requested(query).is_empty()
+        {
+            return;
+        }
+        let anchor = self.value().to_lowercase();
+        if anchor.is_empty() || anchor == query {
+            return;
+        }
+        let folded = self.text.to_lowercase();
+        let mut best = (0, 0);
+        for (byte, _) in folded.match_indices(&anchor).take(16) {
+            let lo = folded[..byte]
+                .char_indices()
+                .rev()
+                .nth(47)
+                .map_or(0, |(i, _)| i);
+            let end = byte + anchor.len();
+            let hi = folded[end..]
+                .char_indices()
+                .nth(96)
+                .map_or(folded.len(), |(i, _)| end + i);
+            let window = &folded[lo..hi];
+            let score = groups.iter().filter(|g| g.matches(window)).count();
+            if score > best.0 {
+                best = (score, byte);
+            }
+            if score == groups.len() {
+                break;
+            }
+        }
+        if best.0 >= 2 && best.1 > 0 {
+            self.start = match_position(self.text, &folded, best.1);
+        }
+    }
+
     pub(super) fn snippet(&self, query: &str, primary: &[String]) -> String {
         // Keep search bounded for giant logs. Do not scan unrelated sections
         // of a large document for a generic completion statement.
-        if self.text.len() > 6000 {
+        if self.text.len() > LONG_BYTES {
             return self.excerpt(MAX);
         }
         // Keep the original reference in message coordinates, even when a
@@ -269,10 +313,25 @@ impl SourceMatch<'_> {
     }
 }
 
+// Normalize the field even if the question doesn't name a speaker. In that
+// case keep the ordinary answer ranking if no correction can be found.
+fn change_topic(query: &str) -> Option<&str> {
+    static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:我后来把|我上次把)?(.+?)(?:最后|后来)?(?:改成|改为|改到|调整为|调整到|调整成)了?(?:多少|什么)[？?。]?$").unwrap()
+    });
+    let topic = CHANGE.captures(query.trim())?.get(1)?.as_str().trim();
+    (topic.chars().count() >= 2).then_some(topic)
+}
+
 /// Recognize first/second person questions only when a subject remains.
 /// A quoted sentence containing "我" or "你" alone carries no speaker intent.
 pub(super) fn speaker_query(query: &str) -> Option<(Role, &str)> {
     let q = query.trim().trim_end_matches(['？', '?', '。']);
+    if q.starts_with("我后来把") || q.starts_with("我上次把") {
+        if let Some(topic) = change_topic(q) {
+            return Some((Role::Prompt, topic));
+        }
+    }
     for (role, markers) in [
         (
             Role::Prompt,
@@ -292,6 +351,10 @@ pub(super) fn speaker_query(query: &str) -> Option<(Role, &str)> {
         (
             Role::Assistant,
             &[
+                "你当时是如何处理",
+                "你上次是如何处理",
+                "你当时是如何解决",
+                "你上次是如何解决",
                 "你上次是怎么解决",
                 "你上次怎么解决",
                 "你当时是怎么解决",

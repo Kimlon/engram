@@ -17,7 +17,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 mod enforcement;
+mod health;
 pub use enforcement::{Enforcement, EnforcementKind, EnforcementState};
+pub use health::health;
 
 const FILE: &str = "_system/memory.json";
 const VERSION: u32 = 1;

@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test clients
+# defect: src/clients.rs:71 edit: A different embedded reference or MCP bundle is reported as drift.
+# exit: 101
+# digest: 1f087f01a8b274c0
+FAIL  bundle. a planted defect made the check fail at src/clients.rs:71: edit: A different embedded reference or MCP bundle is reported as drift. (exit 101)
+Compiling engram v2.6.0-dev (<project>)
+    Finished `test` profile [unoptimized] target(s) in 1.75s
+     Running tests/clients.rs (<project>/target/engram-verification-1798111694/debug/build/engram/8a6b79defff74496/out/clients-8a6b79defff74496)
+
+running 1 test
+test compare_embedded_references_without_installing_or_assuming_a_live_server ... FAILED
+
+failures:
+
+---- compare_embedded_references_without_installing_or_assuming_a_live_server stdout ----
+
+thread 'compare_embedded_references_without_installing_or_assuming_a_live_server' (3945154) panicked at tests/clients.rs:64:5:
+assertion `left == right` failed
+  left: String("match")
+ right: "drift"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    compare_embedded_references_without_installing_or_assuming_a_live_server
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+error: test failed, to rerun pass `--test clients`

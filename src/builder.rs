@@ -375,7 +375,7 @@ pub fn raw_snapshot_rel_path(canonical_id: &str, end_ts: f64) -> String {
     let ym = format_ym(end_ts);
     let mut h = Sha256::new();
     h.update(canonical_id.as_bytes());
-    let hex = format!("{:x}", h.finalize());
+    let hex = hex::encode(h.finalize());
     format!("raw/{ym}/s-{}.md", &hex[..16])
 }
 
@@ -760,7 +760,7 @@ fn ensure_redact_salt(db: &Database, kb_root: &Path) -> Result<String> {
     h.update(kb_root.to_string_lossy().as_bytes());
     h.update(nanos.to_le_bytes());
     h.update(std::process::id().to_le_bytes());
-    let salt = format!("{:x}", h.finalize())[..16].to_string();
+    let salt = hex::encode(h.finalize())[..16].to_string();
     db.set_meta("redact_salt", &salt)?;
     Ok(salt)
 }
@@ -2263,7 +2263,7 @@ fn merge_and_extract_winner(
         hasher.update(a.value.len().to_le_bytes());
         hasher.update(a.value.as_bytes());
     }
-    let content_hash = format!("{:x}", hasher.finalize())[..16].to_string();
+    let content_hash = hex::encode(hasher.finalize())[..16].to_string();
 
     Some(CleanSession {
         canonical_id: winner.canonical_id.clone(),
@@ -2794,7 +2794,7 @@ fn rebuild_wiki_and_graph(
         if let Ok(j) = serde_json::to_string(&(&graph_edges, &all_pages)) {
             h.update(j.as_bytes());
         }
-        format!("{:x}", h.finalize())[..16].to_string()
+        hex::encode(h.finalize())[..16].to_string()
     };
     let prev_gt_hash = db.get_meta("graph_topics_hash")?.unwrap_or_default();
     if prev_gt_hash != gt_hash {

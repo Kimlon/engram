@@ -175,7 +175,7 @@ fn dsh_sqlite_verifies_cold_locator_checksum_and_identity() {
     fs::write(&archive, &bytes).unwrap();
     db.execute(
         "INSERT INTO cold_segments VALUES (1,?1,?2,?3)",
-        params![uuid, format!("{:x}", Sha256::digest(&bytes)), bytes.len()],
+        params![uuid, hex::encode(Sha256::digest(&bytes)), bytes.len()],
     )
     .unwrap();
     let raw = iter_sessions_checked(&path, Some("dsh")).unwrap();
@@ -206,7 +206,7 @@ fn dsh_sqlite_verifies_cold_locator_checksum_and_identity() {
     }
     db.execute(
         "UPDATE cold_segments SET archive='../other', sha256=?1",
-        [format!("{:x}", Sha256::digest(&bytes))],
+        [hex::encode(Sha256::digest(&bytes))],
     )
     .unwrap();
     let err = iter_sessions_checked(&path, Some("dsh")).unwrap_err();

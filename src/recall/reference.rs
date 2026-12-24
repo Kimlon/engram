@@ -14,6 +14,50 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+// Keep database keys for checksums and accounting. A display mask like
+// "codex:***" is neither unique nor a usable key for opening a citation.
+const ALIAS: &str = "@engram-";
+
+fn alias(id: &str) -> String {
+    format!("{ALIAS}{}", hex::encode(&Sha256::digest(id)[..16]))
+}
+
+pub(super) fn display_id(id: &str) -> String {
+    let safe = Redactor::redact_inplace(id);
+    if safe == id {
+        safe
+    } else {
+        alias(id)
+    }
+}
+
+pub(super) fn lookup(db: &Database, input: &str) -> Result<Option<crate::db::StoredSession>> {
+    let key = input.trim();
+    let Some(digest) = key.strip_prefix(ALIAS) else {
+        return db.get_session_by_id_or_prefix(key);
+    };
+    // Only a complete alias can select a masked session. Stream the ID
+    // index on this rare path, without loading bodies or persisting a map.
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let key = key.to_ascii_lowercase();
+    let mut stmt = db.conn.prepare("SELECT canonical_id FROM sessions")?;
+    let mut rows = stmt.query([])?;
+    let mut found = None;
+    while let Some(row) = rows.next()? {
+        let id = row.get_ref(0)?.as_str()?;
+        if alias(id) == key && display_id(id) == key {
+            ensure!(found.is_none(), "会话代号不唯一，请重新检索");
+            found = Some(id.to_owned());
+        }
+    }
+    match found {
+        Some(id) => db.get_session_by_id_or_prefix(&id),
+        None => Ok(None),
+    }
+}
+
 #[derive(Debug)]
 pub struct Reference {
     role: Role,
@@ -53,7 +97,7 @@ fn checksum(id: &str, location: &str, text: &str) -> String {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
-    format!("{:x}", h.finalize())[..16].to_owned()
+    hex::encode(h.finalize())[..16].to_owned()
 }
 
 pub(super) fn seal(id: &str, location: &str, text: &str) -> String {
@@ -151,7 +195,7 @@ fn render(rec: &SourceRecordRow, at: &Reference, budget: usize) -> Result<String
     } else {
         ""
     };
-    let header = format!("{} · {state}{note}\n", rec.canonical_id);
+    let header = format!("{} · {state}{note}\n", display_id(&rec.canonical_id));
     let label = format!("**[{} @ char {}]**\n", marker(target.turn), at.offset);
     let room = budget.saturating_sub(est_tokens(&header) + est_tokens(&label) + 1);
     let mut before = String::new();
@@ -215,7 +259,7 @@ pub fn show_at(
     let _lock = KbReadLock::acquire(root)?;
     let db = Database::open_readonly(root)?;
     db.ensure_consistent_for_read(root)?;
-    let Some(session) = db.get_session_by_id_or_prefix(session_id)? else {
+    let Some(session) = lookup(&db, session_id)? else {
         return Ok(None);
     };
     let rec = db

@@ -128,7 +128,7 @@ impl Pattern {
             text: first.text.clone(),
             session_id: first.session_id.clone(),
             reference: first.reference.clone(),
-            pattern_key: format!("p1-{:x}", Sha256::digest(key.as_bytes())),
+            pattern_key: format!("p1-{}", hex::encode(Sha256::digest(key.as_bytes()))),
             level,
             recurrence_count: self.evidence.len(),
             session_count,

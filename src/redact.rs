@@ -641,7 +641,7 @@ impl Redactor {
             h.update(b"|");
             h.update(s.as_bytes());
         }
-        format!("{:x}", h.finalize())[..16].to_string()
+        hex::encode(h.finalize())[..16].to_string()
     }
 
     pub fn merge_from(&mut self, other: &Redactor) {

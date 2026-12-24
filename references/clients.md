@@ -1,6 +1,6 @@
 # 支持的 AI 客户端与全平台发现
 
-运行 `engram probe` 可零写入查看本机已发现的所有客户端与会话数。
+运行 `engram probe` 可只读查看本机已发现的客户端与来源。从 2.6.0 起，同一客户端的根目录重叠时，相同文件路径只在最先发现它的根目录下计数，仍列出其他来源根目录。不同文件中同一会话可能重复计数，建库时按完整会话 ID 去重。
 
 | 客户端 | 标识 | 默认发现路径（macOS / Linux / Windows） |
 |---|---|---|
@@ -23,6 +23,29 @@
 | **任意自定义 Agent** | `generic` | 含 `role`/`sender` + `content`/`text` 的 JSON / JSONL |
 
 用表中的标识限定客户端，例如 `engram inbox --agent codex --view review`。回查近期会话范围外的[个人标记](./commands.md#管理个人标记)时，同样遵守客户端筛选条件。若保存检查点时指定了 `--agent codex`，下次用 `engram inbox --agent codex --since-last` [查看待办变化](./commands.md#查看待办变化)。省略 `--agent` 时，跨客户端查询使用独立的检查点。
+
+## 核对客户端版本
+
+```bash
+engram clients
+engram clients --home /path/to/test-home
+# 从目标客户端的同一次 engram_status 取 server_version 和 skill_bundle
+engram clients --mcp-version "$server_version" --mcp-bundle "$skill_bundle"
+```
+
+`clients` 只读比较当前 CLI 内嵌的 `SKILL.md`、`references/clients.md`、`references/commands.md` 与本机副本，不启动 MCP、不安装或更新文件。返回 JSON 中的 `cli_version` 和 `skill_bundle` 标识当前 CLI 及内嵌文档。
+
+- `skills` 检查 `~/.<客户端>/skills/engram` 下的 Codex、Claude、Gemini、WorkBuddy、CodeBuddy、DSH 副本，另以 `gemini_config` 检查 `~/.gemini/config/skills/engram`。默认读取 `CODEX_HOME` 和 `DSH_HOME` 的自定义目录。指定 `--home` 后只查该主目录下的标准位置。
+- 各副本列出 `version`、`files` 及整体 `status`。三份文件完全一致为 `match`，全部缺失为 `missing`，读取异常为 `unreadable`，部分缺失或内容不同为 `drift`。副本存在不能证明客户端已加载它。
+- `mcp` 默认为 `unknown`。仅传版本且一致为 `version_only`，版本和内嵌文档指纹都一致为 `match`，不同为 `drift`。`--mcp-bundle` 必须搭配 `--mcp-version`。替换 CLI 后，已运行的 MCP 可能仍是旧版，重启后从目标客户端重新核实。
+
+## 目录核对依据
+
+`engram workspace review` 只读核对未归属会话，不刷新索引。多个候选目录标为 `conflict`，来源签名变化、目录证据不可靠或涉及已排除项目时标为 `unavailable`。需要人工核对并批准后，才用 [`workspace apply --confirm`](./commands.md#批量核对) 写入绑定。
+
+- Codex JSONL 要求唯一的 `session_meta`，优先核对 `payload.id`，缺失时核对 `payload.session_id`，排除子代理。`payload.source.subagent` 为 `false` 或 `null` 时可继续核对。目录取自 `turn_context.payload.cwd` 等结构化元数据。
+- Gemini 的 `chats/*.json` 主会话须匹配 `sessionId` 或旧字段 `session_id`。两者同时存在时不推荐目录。核对 `chats` 父目录下 `.project_root` 内的绝对路径，要求其 SHA-256 与 `projectHash` 一致。无标记时不推荐，不匹配时标为 `unavailable`。
+- Antigravity 建库时仅以一致、具体的会话目录声明作为原始目录。已完成的工具调用中的工作目录只供复核。
 
 ## Codex
 

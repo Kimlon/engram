@@ -253,12 +253,66 @@ impl IndexSnapshot {
 
 #[derive(Serialize)]
 struct Evidence {
+    #[serde(skip)]
+    request: Option<usize>,
+    #[serde(skip)]
+    matched: Option<String>,
     kind: String,
     origin: Option<Turn>,
     text: String,
 }
 
 impl Evidence {
+    fn corrected_request<'a>(&self, rec: &'a SourceRecordRow) -> Option<&'a str> {
+        rec.prompts.get(self.request?).map(String::as_str)
+    }
+
+    // The final allowance may shrink after headings and earlier evidence.
+    // Fall back to a slice starting at the hit, never to a partial identifier.
+    // Return whether the start changed so the brief can switch references.
+    fn shorten(&mut self, limit: usize) -> Option<bool> {
+        let len = budget_prefix(&self.text, limit).len();
+        if let Some(needle) = &self.matched {
+            let start = self.text.find(needle)?;
+            if start + needle.len() <= len {
+                self.text.truncate(len);
+                return Some(false);
+            }
+            let slice = budget_prefix(&self.text[start..], limit);
+            if slice.len() < needle.len() {
+                return None;
+            }
+            self.text = slice.to_owned();
+            return Some(true);
+        }
+        self.text.truncate(len);
+        Some(false)
+    }
+
+    // A fixed per-item cap can cut the condition or exception off a correction.
+    // Allow a focused rule or conclusion up to half the session's allocation.
+    fn text_budget(&self, allowance: usize, normal: usize) -> usize {
+        if matches!(
+            self.kind.as_str(),
+            "user_update" | "decision" | "earlier_decision" | "pending"
+        ) {
+            normal.max((allowance / 2).min(240))
+        } else {
+            normal
+        }
+    }
+
+    fn repeats(&self, previous: &Self) -> bool {
+        self.kind != "user_update"
+            && self.origin.is_some()
+            && self.origin.map(|t| t.role) == previous.origin.map(|t| t.role)
+            && self.kind == previous.kind
+            && self.text == previous.text
+            && !self.text.starts_with("...")
+            && !self.text.ends_with("...")
+            && !self.text.ends_with('…')
+    }
+
     fn title(&self) -> &'static str {
         match self.kind.as_str() {
             "user_update" => "用户修正",
@@ -290,6 +344,9 @@ impl Evidence {
 
 #[derive(Serialize)]
 struct SessionContext {
+    // Meter by the database key, never by its possibly non-unique display mask.
+    #[serde(skip)]
+    source_id: String,
     session_id: String,
     cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -319,16 +376,30 @@ pub struct ContextReport {
     #[serde(flatten)]
     snapshot: IndexSnapshot,
     sessions: Vec<SessionContext>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    folded_sources: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
 }
 
+const PARTIAL: &str = "部分摘录因预算不足未显示。\n";
 const DISCLAIMER: &str = "历史对话摘录，未核对当前代码和执行结果。\n";
 
 impl ContextReport {
+    /// Sessions with evidence in this budget, excluding heading-only matches.
+    pub fn source_ids(&self) -> Vec<&str> {
+        self.sessions
+            .iter()
+            .filter(|s| !s.evidence.is_empty())
+            .map(|s| s.source_id.as_str())
+            .collect()
+    }
+
     /// Match only evidence in the requested session, never another session's
     /// text or a heading, path or notice in the formatted report.
     pub fn contains_evidence(&self, session_id: &str, needle: &str) -> bool {
         self.sessions.iter().any(|session| {
-            session.session_id == session_id
+            session.source_id == session_id
                 && session.evidence.iter().any(|e| e.text.contains(needle))
         })
     }
@@ -348,18 +419,97 @@ impl ContextReport {
                 }
             }
         }
+        for id in &self.folded_sources {
+            body.push_str(&folded_note(id));
+        }
+        if self.partial && est_tokens(&body) + est_tokens(PARTIAL) <= max_tokens {
+            body.push_str(PARTIAL);
+        }
         enforce_token_budget(&body, max_tokens)
     }
 }
 
-fn candidates(s: &StoredSession, rec: &SourceRecordRow, terms: &[String]) -> Vec<Evidence> {
+fn folded_note(id: &str) -> String {
+    format!("重复摘录另见 {id}\n")
+}
+
+// Search offsets are characters. Allocate context in estimated tokens, keeping
+// a third of the spare window before the match and the rest after it.
+fn match_excerpt(hit: &SourceMatch<'_>, budget: usize) -> String {
+    let full = hit.excerpt(340.max(hit.length));
+    if est_tokens(&full) <= budget {
+        return full;
+    }
+    let start = hit
+        .text
+        .char_indices()
+        .nth(hit.start)
+        .map_or(hit.text.len(), |(i, _)| i);
+    let after = &hit.text[start..];
+    let anchor = after
+        .char_indices()
+        .nth(hit.length)
+        .map_or(after.len(), |(i, _)| i);
+    let margin = budget.saturating_sub(est_tokens(&after[..anchor]) + 2);
+    let before: String = hit.text[..start].chars().rev().take(340).collect();
+    let lead = budget_prefix(&before, margin / 3).len();
+    let lo = start - lead;
+    let prefix = if lo > 0 { "..." } else { "" };
+    let room = budget.saturating_sub(est_tokens(prefix) + 1);
+    let body = budget_prefix(&hit.text[lo..], room);
+    let suffix = if lo + body.len() < hit.text.len() {
+        "..."
+    } else {
+        ""
+    };
+    format!("{prefix}{body}{suffix}")
+}
+
+// "ThetaRead timeout" and "ThetaRead 的 retry" can both name fields
+// in "ThetaRead 的 timeout/retry". Require every identifier in the request.
+fn request_matches(request: &str, query: &str) -> bool {
+    let query = super::decisions::field_topic(query);
+    if query.is_empty() {
+        return false;
+    }
+    request.to_lowercase().contains(query)
+        || (query.bytes().any(|b| b.is_ascii_alphanumeric())
+            && query
+                .split('的')
+                .flat_map(str::split_whitespace)
+                .all(|part| {
+                    part.is_ascii() && super::decisions::contains_identifier(request, part)
+                }))
+}
+
+fn candidates(
+    s: &StoredSession,
+    rec: &SourceRecordRow,
+    terms: &[String],
+    match_budget: usize,
+) -> Vec<Evidence> {
     let mut items = Vec::<Evidence>::new();
+    let mut matched = None;
     let mut push = |kind: &str, origin: Option<Turn>, text: &str| {
         let text = text.trim();
-        if text.is_empty() || items.iter().any(|e| e.origin == origin && e.text == text) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|e| e.origin == origin && e.text == text)
+        {
+            // A verbatim match may also be a structured conclusion.
+            if matches!(existing.kind.as_str(), "match" | "answer")
+                && matches!(kind, "decision" | "earlier_decision" | "pending")
+            {
+                existing.kind = kind.to_owned();
+            }
             return;
         }
         items.push(Evidence {
+            request: None,
+            matched: None,
             kind: kind.to_owned(),
             origin,
             text: Redactor::redact_inplace(&clip_str(text, 560)),
@@ -416,7 +566,11 @@ fn candidates(s: &StoredSession, rec: &SourceRecordRow, terms: &[String]) -> Vec
             if let Some(hit) = super::text_matches(rec, terms, 1).first() {
                 let pos = locate(rec, hit);
                 let origin = pos.map(|i| rec.timeline[i]);
-                push("match", origin, &hit.excerpt(340));
+                // Centre the excerpt before sealing its reference. A prefix
+                // cut on the original 340 characters can lose the match itself.
+                let excerpt = match_excerpt(hit, match_budget);
+                push("match", origin, &excerpt);
+                matched = Some((origin, hit.value()));
                 if let Some(i) = pos.and_then(|i| reply_after(rec, i)) {
                     let reply = rec.timeline[i];
                     if let Some(txt) = message(rec, reply) {
@@ -484,6 +638,88 @@ fn candidates(s: &StoredSession, rec: &SourceRecordRow, terms: &[String]) -> Vec
             push("answer", None, answer);
         }
     }
+    if let Some(query) = terms.first() {
+        let links = super::decisions::corrections(rec);
+        // An acknowledgement can itself become a decision or a completion
+        // record. Give it the same field scope as its preceding correction.
+        let mut reply_to = BTreeMap::new();
+        if !links.is_empty() {
+            let mut owner = None;
+            for turn in &rec.timeline {
+                match turn.role {
+                    Role::Prompt => owner = links.get(&turn.index),
+                    Role::Assistant => {
+                        if let Some(link) = owner {
+                            reply_to.insert(turn.index, link);
+                        }
+                    }
+                }
+            }
+        }
+        items.retain_mut(|item| {
+            // Deduplication can keep the request or decision label instead
+            // of "match". The anchor belongs to the source turn either way.
+            if let Some((origin, needle)) = &matched {
+                if (item.kind == "match" || (origin.is_some() && item.origin == *origin))
+                    && item.text.contains(needle)
+                {
+                    item.matched = Some(needle.clone());
+                }
+            }
+            if item.kind == "match" && item.matched.is_none() {
+                return false;
+            }
+            let Some(turn) = item.origin else {
+                return true;
+            };
+            let link = match turn.role {
+                Role::Prompt => links.get(&turn.index),
+                Role::Assistant => reply_to.get(&turn.index).copied(),
+            };
+            let Some(link) = link else {
+                return true;
+            };
+            let request = &rec.prompts[link.request];
+            if !link.applies(query, request) {
+                // A literal reply can be relevant on its own even when the
+                // request won the single match slot. Reject partial names.
+                return turn.role == Role::Assistant
+                    && item.text.to_lowercase().contains(query)
+                    && query.split_whitespace().all(|part| {
+                        !part.is_ascii() || super::decisions::contains_identifier(&item.text, part)
+                    });
+            }
+            if turn.role == Role::Prompt && item.kind == "user_update" {
+                item.request = Some(link.request);
+            }
+            true
+        });
+        // A correction to a different subject is still useful history but
+        // must not displace a literal answer in a tight budget.
+        items.sort_by_cached_key(|item| {
+            let lower = item.text.to_lowercase();
+            let focused = lower.contains(query)
+                || matches!(item.kind.as_str(), "match" | "answer")
+                || item
+                    .corrected_request(rec)
+                    .is_some_and(|prev| request_matches(prev, query));
+            let related = focused || terms.iter().any(|term| lower.contains(term));
+            (
+                !related,
+                !focused,
+                match item.kind.as_str() {
+                    "user_update" => 0,
+                    "decision" | "pending" => 1,
+                    _ => 2,
+                },
+                std::cmp::Reverse(
+                    item.origin
+                        .filter(|_| item.kind == "user_update")
+                        .map(|t| t.index),
+                ),
+            )
+        });
+    }
     items
 }
 
@@ -533,7 +769,11 @@ fn context_selection(
     let lock = KbReadLock::acquire(root)?;
     let page = search(cfg, root, opts, super::SearchMode::Context)?;
     let query: String = opts.query.trim().chars().take(512).collect();
-    let terms = collect_search_terms(&query.to_lowercase(), &page.primary, &page.synonyms);
+    // Match the same literal phrase in candidates and brief anchors, even
+    // when the question ends in punctuation. Keep the original search intact.
+    let topic = super::decisions::field_topic(&query);
+    let raw = if topic.is_empty() { &query } else { topic };
+    let terms = collect_search_terms(&raw.to_lowercase(), &page.primary, &page.synonyms);
     let snapshot = IndexSnapshot::read(cfg, root)?;
     Ok((lock, page.hits, terms, snapshot))
 }
@@ -546,7 +786,9 @@ pub fn project_context(
 ) -> Result<ContextReport> {
     let (_lock, hits, terms, snapshot) = context_selection(cfg, root, opts, budget)?;
     let mut left = budget.saturating_sub(est_tokens(&snapshot.notice()) + est_tokens(DISCLAIMER));
-    let mut sessions = Vec::new();
+    let mut sessions: Vec<SessionContext> = Vec::new();
+    let mut folded_sources = Vec::new();
+    let mut partial = false;
     let db = Database::open_readonly(root)?;
     let n = hits.len();
     for (idx, hit) in hits.into_iter().enumerate() {
@@ -557,7 +799,8 @@ pub fn project_context(
             continue;
         };
         let mut session = SessionContext {
-            session_id: Redactor::redact_inplace(&hit.canonical_id),
+            session_id: crate::recall::reference::display_id(&hit.canonical_id),
+            source_id: hit.canonical_id,
             cwd: hit.cwd,
             original_cwd: hit.original_cwd,
             ended_at: format_ymdhms(hit.end),
@@ -568,24 +811,52 @@ pub fn project_context(
         // more than an equal share, and return unused space to the next one.
         let allowance = left.min((left / (n - idx)).max(left / 2).max(150));
         let mut room = allowance.saturating_sub(est_tokens(&session.heading()));
-        for mut item in candidates(&s, &rec, &terms) {
-            let overhead = est_tokens(&item.label()) + 1;
-            let available = room.saturating_sub(overhead);
-            if available < 6 {
+        let normal = (allowance / 5).clamp(42, 240);
+        let mut folded = false;
+        let mut omitted = false;
+        for mut item in candidates(&s, &rec, &terms, normal) {
+            if sessions.iter().any(|previous| {
+                previous.cwd == session.cwd && previous.evidence.iter().any(|e| item.repeats(e))
+            }) {
+                folded = true;
                 continue;
             }
-            let limit = available.min((allowance / 5).clamp(42, 240));
+            let overhead = est_tokens(&item.label()) + 1;
+            let available = room.saturating_sub(overhead);
+            let limit = available.min(item.text_budget(allowance, normal));
             if est_tokens(&item.text) > limit {
-                item.text = format!("{}…", budget_prefix(&item.text, limit - 1));
+                if (available < 6 && item.matched.is_none())
+                    || item.shorten(limit.saturating_sub(1)).is_none()
+                {
+                    omitted = true;
+                    continue;
+                }
+                item.text.push('…');
             }
             room = room.saturating_sub(overhead + est_tokens(&item.text));
             session.evidence.push(item);
         }
+        // Do not charge a heading for a fully folded session. Retain the
+        // first heading in JSON when even one quote would exceed the budget.
+        if session.evidence.is_empty() && !sessions.is_empty() {
+            if omitted {
+                partial = true;
+            } else if folded {
+                let cost = est_tokens(&folded_note(&session.session_id));
+                if cost <= left {
+                    left -= cost;
+                    folded_sources.push(session.session_id);
+                }
+            }
+            continue;
+        }
         left -= allowance - room;
         sessions.push(session);
-        if left < 65 {
-            break;
-        }
     }
-    Ok(ContextReport { snapshot, sessions })
+    Ok(ContextReport {
+        snapshot,
+        sessions,
+        folded_sources,
+        partial,
+    })
 }

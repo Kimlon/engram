@@ -1,8 +1,10 @@
 pub mod adapters;
 pub mod bindings;
 pub mod builder;
+pub mod clients;
 pub mod config;
 pub mod db;
+pub mod efficiency;
 pub mod extract;
 pub mod feedback;
 pub mod inspect;

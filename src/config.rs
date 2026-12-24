@@ -326,18 +326,20 @@ impl Config {
         )) {
             h.update(j.as_bytes());
         }
-        format!("{:x}", h.finalize())[..16].to_string()
+        hex::encode(h.finalize())[..16].to_string()
     }
 
     /// Stable hash of tokenizer-affecting configuration & indexing rules for clustering term caching.
     pub fn tokenizer_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"tok-");
+        // Rebuild FTS and clustering terms after a segmenter change, while
+        // retaining the cleaned source records and their content hashes.
+        h.update(b"tok-jieba-0.12-");
         h.update(INDEX_RULES_VERSION.as_bytes());
         if let Ok(j) = serde_json::to_string(&self.domain_words) {
             h.update(j.as_bytes());
         }
-        format!("{:x}", h.finalize())[..16].to_string()
+        hex::encode(h.finalize())[..16].to_string()
     }
 }
 

@@ -218,7 +218,7 @@ impl InboxUpdate {
             };
             alerts.push((time, digest(&[&event.reference]), reason));
         }
-        let revision = format!("{:x}", revision.finalize());
+        let revision = hex::encode(revision.finalize());
         Self {
             through,
             item_id: InboxId(format!("i1-{key}-{}", &revision[..24])),

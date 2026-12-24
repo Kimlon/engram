@@ -1,12 +1,18 @@
 use super::{normalize, WorkspaceRecord};
+use crate::adapters::{
+    codex_subagent, dependency_signature, read_bounded_lines, MAX_JSONL_BYTES,
+    MAX_JSONL_LINE_BYTES, MAX_JSON_BYTES,
+};
 use crate::config::workspace_root;
 use crate::db::Database;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Component, Path};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +37,11 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub(super) fn respect_exclusions(mut self, privacy: &crate::privacy::Policy) -> Self {
+        self.unavailable |= self.paths.keys().any(|path| privacy.project(path));
+        self
+    }
+
     pub(super) fn hint(self) -> Hint {
         let distinct = self.paths.len();
         let observations = self.paths.values().sum();
@@ -121,6 +132,185 @@ fn history(path: &Path) -> bool {
         .is_some_and(|version| !version.is_empty())
 }
 
+fn checked_directory(raw: &str) -> Result<String> {
+    ensure!(
+        raw.trim() == raw
+            && !raw.contains(['\u{fffd}', '…'])
+            && !raw.contains("<truncated")
+            && !raw.ends_with("...")
+            && !raw.split(['/', '\\']).any(|part| part == ".."),
+        "incomplete workspace path"
+    );
+    directory(raw).context("invalid workspace path")
+}
+
+// Only typed, top-level rollout events are evidence. In particular an embedded
+// tool result or a user's pasted JSON cannot contribute a directory.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Rollout {
+    SessionMeta {
+        payload: Owner,
+    },
+    TurnContext {
+        payload: TurnDirectory,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    id: Option<String>,
+    session_id: Option<String>,
+    source: Option<OwnerSource>,
+    cwd: Option<String>,
+}
+
+// A typed field rejects duplicate subagent keys instead of taking the last one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OwnerSource {
+    Name(String),
+    Metadata { subagent: Option<serde_json::Value> },
+}
+
+#[derive(Deserialize)]
+struct TurnDirectory {
+    cwd: String,
+}
+
+fn rollout_directories(path: &Path, native: &str) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut owner_seen = false;
+    let mut read = |line: &[u8]| -> Result<()> {
+        match serde_json::from_slice::<Rollout>(line)? {
+            Rollout::SessionMeta { payload } => {
+                let id = payload.id.filter(|v| !v.is_empty()).or(payload.session_id);
+                ensure!(
+                    !owner_seen && id.as_deref() == Some(native),
+                    "wrong rollout owner"
+                );
+                let (source, marker) = match &payload.source {
+                    Some(OwnerSource::Name(name)) => (Some(name.as_str()), None),
+                    Some(OwnerSource::Metadata { subagent }) => (None, subagent.as_ref()),
+                    None => (None, None),
+                };
+                ensure!(
+                    codex_subagent(source, marker) == Some(false),
+                    "unverified rollout owner"
+                );
+                owner_seen = true;
+                if let Some(cwd) = payload.cwd.filter(|s| !s.is_empty()) {
+                    paths.push(checked_directory(&cwd)?);
+                }
+            }
+            Rollout::TurnContext { payload } => {
+                ensure!(owner_seen, "context before owner");
+                paths.push(checked_directory(&payload.cwd)?);
+            }
+            Rollout::Other => {}
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    read_bounded_lines(
+        fs::File::open(path)?,
+        MAX_JSONL_BYTES,
+        MAX_JSONL_LINE_BYTES,
+        |line| {
+            if result.is_ok() && !line.iter().all(u8::is_ascii_whitespace) {
+                result = read(line);
+            }
+        },
+    )?;
+    result?;
+    ensure!(owner_seen, "missing rollout owner");
+    Ok(paths)
+}
+
+/// A moved Gemini transcript must not inherit the new parent's project.
+/// Require both the recorded session ID and the stored hash of the marker.
+fn gemini_directories(path: &Path, native: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Chat {
+        #[serde(alias = "session_id")]
+        session_id: String,
+        project_hash: String,
+        kind: Option<String>,
+    }
+    let chats = path.parent().context("missing chat directory")?;
+    if !chats.ends_with("chats") {
+        return Ok(vec![]);
+    }
+    let project = chats.parent().context("missing project directory")?;
+    ensure!(
+        fs::symlink_metadata(project)?.is_dir(),
+        "invalid project directory"
+    );
+    let marker = project.join(".project_root");
+    match fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        meta => ensure!(meta?.is_file(), "invalid root marker"),
+    }
+    let chat: Chat =
+        serde_json::from_reader(BufReader::new(fs::File::open(path)?.take(MAX_JSON_BYTES)))?;
+    ensure!(
+        chat.session_id == native && chat.kind.as_deref().is_none_or(|k| k == "main"),
+        "wrong chat owner"
+    );
+    let mut raw = String::new();
+    fs::File::open(marker)?
+        .take(4097)
+        .read_to_string(&mut raw)?;
+    ensure!(raw.len() <= 4096, "oversize root marker");
+    let cwd = raw.trim_end_matches(['\r', '\n']);
+    ensure!(
+        hex::encode(Sha256::digest(cwd)) == chat.project_hash,
+        "moved chat"
+    );
+    Ok(vec![checked_directory(cwd)?])
+}
+
+fn file_directories(
+    path: &Path,
+    agent: &str,
+    native: &str,
+    signature: Option<&str>,
+) -> Result<Vec<String>> {
+    let signature = signature.context("missing source signature")?;
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        path.is_absolute()
+            && !path.components().any(|part| part == Component::ParentDir)
+            && meta.is_file()
+            && path
+                .parent()
+                .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+            && dependency_signature(path, agent) == signature,
+        "invalid or changed source"
+    );
+    let paths = if agent == "gemini" {
+        ensure!(
+            path.extension().is_some_and(|e| e == "json") && meta.len() <= MAX_JSON_BYTES,
+            "invalid chat"
+        );
+        gemini_directories(path, native)?
+    } else {
+        ensure!(
+            path.extension().is_some_and(|e| e == "jsonl") && meta.len() <= MAX_JSONL_BYTES,
+            "invalid rollout"
+        );
+        rollout_directories(path, native)?
+    };
+    ensure!(
+        dependency_signature(path, agent) == signature,
+        "source changed during review"
+    );
+    Ok(paths)
+}
+
 fn read_history(path: &Path, ids: &[String]) -> Result<HashMap<String, Evidence>> {
     ensure!(
         path.is_absolute() && fs::symlink_metadata(path)?.is_file(),
@@ -209,7 +399,9 @@ pub(super) fn collect(
             r.available
                 && !r.bound
                 && r.cwd.trim().is_empty()
-                && (r.session_id.starts_with("codex:") || r.session_id.starts_with("antigravity:"))
+                && (r.session_id.starts_with("codex:")
+                    || r.session_id.starts_with("antigravity:")
+                    || r.session_id.starts_with("gemini:"))
         })
         .map(|r| &r.session_id)
         .collect();
@@ -219,8 +411,9 @@ pub(super) fn collect(
     let mut sources = HashMap::<String, Vec<String>>::new();
     let mut evidence = HashMap::<String, Evidence>::new();
     let mut stmt = db.conn.prepare(
-        "SELECT canonical_id, native_id, source_path, agent FROM source_records
-         WHERE agent IN ('codex','antigravity') AND canonical_id IN (SELECT value FROM json_each(?1))",
+        "SELECT r.canonical_id, r.native_id, r.source_path, r.agent, f.dep_sig
+         FROM source_records r LEFT JOIN file_cache f ON f.path=r.source_path AND f.agent=r.agent
+         WHERE r.agent IN ('codex','antigravity','gemini') AND r.canonical_id IN (SELECT value FROM json_each(?1))",
     )?;
     let mut rows = stmt.query([serde_json::to_string(&targets)?])?;
     while let Some(row) = rows.next()? {
@@ -233,9 +426,13 @@ pub(super) fn collect(
             evidence.entry(canonical).or_default().unavailable = true;
             continue;
         }
-        if agent == "antigravity" {
-            let item = evidence.entry(canonical).or_default();
-            let path = Path::new(&path);
+        if agent == "codex" && history(Path::new(&path)) {
+            sources.entry(path).or_default().push(native);
+            continue;
+        }
+        let item = evidence.entry(canonical).or_default();
+        let path = Path::new(&path);
+        let dirs = if agent == "antigravity" {
             let sid = path
                 .ancestors()
                 .nth(3)
@@ -245,17 +442,19 @@ pub(super) fn collect(
                 item.unavailable = true;
                 continue;
             }
-            match crate::adapters::antigravity_directories(path) {
-                Err(_) => item.unavailable = true,
-                Ok(paths) => {
-                    item.empty_source |= paths.is_empty();
-                    for cwd in paths {
-                        *item.paths.entry(cwd).or_default() += 1;
-                    }
+            crate::adapters::antigravity_directories(path)
+        } else {
+            let signature: Option<String> = row.get(4)?;
+            file_directories(path, &agent, &native, signature.as_deref())
+        };
+        match dirs {
+            Err(_) => item.unavailable = true,
+            Ok(paths) => {
+                item.empty_source |= paths.is_empty();
+                for cwd in paths {
+                    *item.paths.entry(cwd).or_default() += 1;
                 }
             }
-        } else if history(Path::new(&path)) {
-            sources.entry(path).or_default().push(native);
         }
     }
     for (path, ids) in sources {

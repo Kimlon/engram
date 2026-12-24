@@ -1360,6 +1360,57 @@ fn a_numeric_change_links_only_a_single_unambiguous_setting() {
         );
     }
     run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    let opts = engram::recall::SearchOptions {
+        query: "MangoRefresh".into(),
+        cwd: Some(a.cwd.display().to_string()),
+        limit: 1,
+        ..Default::default()
+    };
+    let kb = Path::new(&a.cfg.kb_root);
+    let context = engram::recall::project_context(&a.cfg, kb, &opts, 90)
+        .unwrap()
+        .render(90);
+    let brief = engram::recall::project_brief(&a.cfg, kb, &opts, 240)
+        .unwrap()
+        .render(240);
+    assert!(
+        context.contains("250ms") && brief.contains("250ms"),
+        "{context} / {brief}"
+    );
+    for (topic, expected) in [
+        ("MangoRefresh", true),
+        ("BayRefresh", false),
+        ("PineRefresh", false),
+        ("ElmRefresh", false),
+    ] {
+        for suffix in ["改成了多少", "的刷新周期改成了多少", "的刷新周期改成了什么"]
+        {
+            let query = format!("我后来把 {topic} {suffix}？");
+            let results = engram::recall::run_search(
+                &a.cfg,
+                kb,
+                &engram::recall::SearchOptions {
+                    query: query.clone(),
+                    ..opts.clone()
+                },
+            )
+            .unwrap()
+            .0;
+            let hit = &results[0];
+            let origin = if expected {
+                "prompt #1 @"
+            } else {
+                "prompt #0 @"
+            };
+            assert_eq!(hit.id, topic);
+            assert!(
+                hit.reference.as_deref().unwrap().starts_with(origin),
+                "{query}: {}",
+                hit.snippet
+            );
+            assert_eq!(hit.snippet.contains("250ms"), expected);
+        }
+    }
     for (topic, expected) in [
         ("MangoRefresh", "250ms"),
         ("BayRefresh", "500ms"),
@@ -1450,4 +1501,424 @@ fn long_status_sentences_keep_the_verifiable_clause_at_the_reported_offset() {
         .skip(pos)
         .collect::<String>()
         .starts_with(quote));
+}
+
+#[test]
+fn correction_chain_keeps_the_last_revision_and_stops_at_a_new_task() {
+    let report = follow_up_report(
+        "MangoRefresh 的刷新周期",
+        &[
+            ("user", "请优化 MangoRefresh 的刷新周期。"),
+            (
+                "final_answer",
+                "最终决定，MangoRefresh 的刷新周期采用 500ms。",
+            ),
+            ("user", "将这里的刷新周期改为 250ms。"),
+            ("final_answer", "已经改成 250ms。"),
+            ("user", "不对，改为 100ms。"),
+            ("final_answer", "确认更新为 100ms。"),
+            ("user", "请检查别的组件的图标宽度。"),
+            ("user", "不对，改为 777。"),
+        ],
+    );
+    let updates: Vec<_> = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "user_update")
+        .map(|e| {
+            (
+                e["origin"]["index"].as_u64().unwrap(),
+                e["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            (1, "将这里的刷新周期改为 250ms。"),
+            (2, "不对，改为 100ms。")
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn correction_chain_separates_sibling_fields_even_without_a_component_or_spaces() {
+    let a = Archive::build(true);
+    session(
+        &a.root.path().join("sessions"),
+        "siblings",
+        &a.cwd,
+        500,
+        &[
+            ("user", "请检查 TangoRead 的刷新周期和请求超时。"),
+            ("final_answer", "刷新周期采用 500ms，请求超时为 5s。"),
+            ("user", "将请求超时改为 8s。"),
+            ("final_answer", "已更新。"),
+        ],
+    );
+    let kb = Path::new(&a.cfg.kb_root);
+    run_build(&a.cfg, kb, &BuildOptions::default()).unwrap();
+    for (topic, expected) in [
+        ("刷新周期", false),
+        ("TangoRead刷新周期", false),
+        ("TangoRead 的刷新周期", false),
+        ("请求超时", true),
+        ("TangoRead请求超时", true),
+    ] {
+        let opts = engram::recall::SearchOptions {
+            query: topic.into(),
+            cwd: Some(a.cwd.display().to_string()),
+            limit: 1,
+            ..Default::default()
+        };
+        let question = format!("我后来把{topic}改成了多少？");
+        let recall = handle_rpc_checked(
+            &a.cfg,
+            kb,
+            "tools/call",
+            &json!({"name":"engram_recall","arguments":{"cwd":a.cwd,"query":question}}),
+        )
+        .unwrap();
+        assert_ne!(recall["isError"], true, "{recall}");
+        let history = a.mcp(json!({"query":topic,"cwd":a.cwd})).unwrap();
+        let context = engram::recall::project_context(&a.cfg, kb, &opts, 180)
+            .unwrap()
+            .render(180);
+        let brief = engram::recall::project_brief(&a.cfg, kb, &opts, 180)
+            .unwrap()
+            .render(180);
+        for text in [
+            recall["content"][0]["text"].as_str().unwrap(),
+            &history,
+            &context,
+            &brief,
+        ] {
+            assert_eq!(text.contains("8s"), expected, "{topic}: {text}");
+        }
+    }
+}
+
+#[test]
+fn correction_chain_requires_an_ordered_and_unambiguous_field() {
+    let a = Archive::build(true);
+    session(
+        &a.root.path().join("sessions"),
+        "fields",
+        &a.cwd,
+        500,
+        &[
+            ("user", "请检查 TangoRead 的刷新周期和请求超时。"),
+            ("final_answer", "刷新周期采用 500ms，请求超时为 5s。"),
+            ("user", "改为 77s。"),
+            ("user", "将刷新周期改为 250ms。"),
+            ("user", "将请求超时改为 8s。"),
+            ("user", "不对，改为 9s。"),
+            ("user", "将刷新周期改为 100ms。"),
+        ],
+    );
+    let kb = Path::new(&a.cfg.kb_root);
+    run_build(&a.cfg, kb, &BuildOptions::default()).unwrap();
+    let all = a.cli(&["TangoRead"]);
+    assert!(!all.contains("77s"), "{all}");
+    let period = a.cli(&["TangoRead 的刷新周期"]);
+    assert!(
+        period.contains("250ms") && period.contains("100ms"),
+        "{period}"
+    );
+    assert!(!period.contains("8s") && !period.contains("9s"), "{period}");
+    let timeout = a.cli(&["TangoRead 的请求超时"]);
+    assert!(
+        timeout.contains("8s") && timeout.contains("9s"),
+        "{timeout}"
+    );
+    assert!(
+        !timeout.contains("250ms") && !timeout.contains("100ms"),
+        "{timeout}"
+    );
+    let db = rusqlite::Connection::open(kb.join("_system/engram.db")).unwrap();
+    db.execute(
+        "UPDATE source_records SET timeline_json='[]' WHERE canonical_id='codex:fields'",
+        [],
+    )
+    .unwrap();
+    let unordered = a.cli(&["TangoRead"]);
+    assert!(
+        !unordered.contains("250ms") && !unordered.contains("9s"),
+        "{unordered}"
+    );
+}
+
+#[test]
+fn correction_chain_guards_alternative_lists_and_identifier_fields() {
+    let a = Archive::build(true);
+    for (id, req, change) in [
+        (
+            "slash",
+            "请检查 DeltaRead 的刷新周期/请求超时。",
+            "改为 77s。",
+        ),
+        (
+            "also",
+            "请检查 OmegaRead 的刷新周期还有请求超时。",
+            "改为 88s。",
+        ),
+        (
+            "symbol",
+            "请检查 ThetaRead 的 max_tokens 和请求超时。",
+            "将请求超时改为 8s。",
+        ),
+        (
+            "path",
+            "请检查 /work/demo 下的 ZetaRead 的刷新周期。",
+            "改为 250ms。",
+        ),
+    ] {
+        session(
+            &a.root.path().join("sessions"),
+            id,
+            &a.cwd,
+            500,
+            &[
+                ("user", req),
+                ("final_answer", "检查完毕。"),
+                ("user", change),
+            ],
+        );
+    }
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    for topic in [
+        "DeltaRead 的刷新周期",
+        "OmegaRead 的请求超时",
+        "max_tokens",
+        "ThetaRead max_tokens",
+    ] {
+        let text = a.cli(&[topic]);
+        assert!(text.contains("请检查"), "{topic}: {text}");
+        assert!(!text.contains("改为"), "{topic}: {text}");
+    }
+    assert!(a.cli(&["ThetaRead"]).contains("改为 8s"));
+    assert!(a.cli(&["ZetaRead 的刷新周期"]).contains("改为 250ms"));
+}
+
+#[test]
+fn ascii_slash_lists_do_not_assign_an_unnamed_change_to_either_field() {
+    let a = Archive::build(true);
+    let cases = [
+        (
+            "ThetaRead",
+            "请检查 ThetaRead 的 timeout/retry。",
+            "改为 77s。",
+            "timeout",
+            "retry",
+        ),
+        (
+            "PiperRead",
+            "Inspect PiperRead max_tokens / retry_count.",
+            "Change it to 77s.",
+            "max_tokens",
+            "retry_count",
+        ),
+        (
+            "MonoRead",
+            "请检查 MonoRead 的 max-wait/retry-limit/pool_size。",
+            "改为 77s。",
+            "max-wait",
+            "pool_size",
+        ),
+    ];
+    for (component, request, change, _, _) in cases {
+        session(
+            &a.root.path().join("sessions"),
+            component,
+            &a.cwd,
+            500,
+            &[
+                ("user", request),
+                ("final_answer", "已检查。"),
+                ("user", change),
+            ],
+        );
+    }
+    let kb = Path::new(&a.cfg.kb_root);
+    run_build(&a.cfg, kb, &BuildOptions::default()).unwrap();
+    for (component, _, _, first, second) in cases {
+        let report = a.cli(&[component]);
+        assert!(
+            report.contains(component) && !report.contains("77s"),
+            "{report}"
+        );
+        for field in [first, second] {
+            let query = format!("{component} {field}");
+            let opts = engram::recall::SearchOptions {
+                query: query.clone(),
+                cwd: Some(a.cwd.display().to_string()),
+                limit: 1,
+                ..Default::default()
+            };
+            let recall = handle_rpc_checked(&a.cfg,kb,"tools/call",
+                &json!({"name":"engram_recall","arguments":{"cwd":a.cwd,"query":format!("我后来把{query}改成了多少？")}})).unwrap();
+            assert_ne!(recall["isError"], true);
+            for text in [
+                a.mcp(json!({"cwd":a.cwd,"query":query})).unwrap(),
+                recall["content"][0]["text"].as_str().unwrap().to_owned(),
+                engram::recall::project_context(&a.cfg, kb, &opts, 240)
+                    .unwrap()
+                    .render(240),
+                engram::recall::project_brief(&a.cfg, kb, &opts, 240)
+                    .unwrap()
+                    .render(240),
+            ] {
+                assert!(
+                    text.contains(component) && !text.contains("77s"),
+                    "{query}: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ascii_slash_lists_keep_named_corrections_and_their_followups_separate() {
+    let a = Archive::build(true);
+    session(
+        &a.root.path().join("sessions"),
+        "fields",
+        &a.cwd,
+        500,
+        &[
+            ("user", "请检查 ThetaRead 的 timeout/retry。"),
+            ("final_answer", "已检查。"),
+            ("user", "将 timeout 改为 8s。"),
+            ("user", "不对，改为 9s。"),
+            ("user", "把 retry 改为 3。"),
+        ],
+    );
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    let all = a.cli(&["ThetaRead"]);
+    assert!(
+        all.contains("8s") && all.contains("9s") && all.contains("改为 3"),
+        "{all}"
+    );
+    for field in ["ThetaRead 的 timeout", "timeout"] {
+        let text = a.cli(&[field]);
+        assert!(
+            text.contains("8s") && text.contains("9s") && !text.contains("改为 3"),
+            "{text}"
+        );
+    }
+    for (field, value) in [("timeout", "9s"), ("retry", "改为 3")] {
+        let reply = handle_rpc_checked(
+            &a.cfg, Path::new(&a.cfg.kb_root), "tools/call",
+            &json!({"name":"engram_recall","arguments":{"cwd":a.cwd,"query":format!("我后来把 ThetaRead 的 {field} 改成了多少？")}}),
+        ).unwrap();
+        assert_ne!(reply["isError"], true);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(value), "{field}: {text}");
+    }
+    let text = a.cli(&["ThetaRead retry"]);
+    assert!(
+        text.contains("改为 3") && !text.contains("8s") && !text.contains("9s"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ascii_slash_lists_ignore_paths_and_urls_in_single_setting_requests() {
+    let a = Archive::build(true);
+    let paths = [
+        "/work/demo",
+        "./config/key",
+        "src/config",
+        "src/config.toml",
+        "https://host/settings",
+        "C:/work/demo",
+    ];
+    for (i, path) in paths.iter().enumerate() {
+        let name = format!("FileRead{i}");
+        session(
+            &a.root.path().join("sessions"),
+            &name,
+            &a.cwd,
+            500,
+            &[
+                ("user", &format!("Inspect {name} timeout in {path}.")),
+                ("user", "改为 27s。"),
+            ],
+        );
+    }
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    for (i, path) in paths.iter().enumerate() {
+        let text = a
+            .mcp(json!({"cwd":a.cwd,"query":format!("FileRead{i}")}))
+            .unwrap();
+        assert!(
+            text.contains(path) && text.contains("27s"),
+            "{path}: {text}"
+        );
+    }
+}
+
+#[test]
+fn single_ascii_fields_match_whole_identifiers_regardless_of_case() {
+    let a = Archive::build(true);
+    let src = a.root.path().join("sessions");
+    for (component, field, change) in [
+        ("ThetaRead", "readTimeout", "将 readTimeout 改为 8s。"),
+        ("OtherRead", "MaxTokens", "改为 8s。"),
+        ("GuardRead", "timeout_ms", "将 timeout_ms 改为 8s。"),
+        ("LimitRead", "max-tokens", "改为 8s。"),
+    ] {
+        session(
+            &src,
+            component,
+            &a.cwd,
+            500,
+            &[
+                ("user", &format!("请检查 {component} 的 {field}。")),
+                ("final_answer", "已检查。"),
+                ("user", change),
+                ("final_answer", "收到。"),
+                ("user", "不对，改为 9s。"),
+            ],
+        );
+    }
+    session(
+        &src,
+        "WideRead",
+        &a.cwd,
+        500,
+        &[
+            ("user", "请检查 WideRead deadline_ms/retry_count。"),
+            ("final_answer", "已检查。"),
+            ("user", "将 deadline_ms 改为 8s。"),
+            ("user", "不对，改为 9s。"),
+        ],
+    );
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    for (query, applies) in [
+        ("ThetaRead 的 readTimeout", true),
+        ("ThetaRead 的 readTimeout?", true),
+        ("ThetaRead 的 readTimeout？", true),
+        ("OtherRead 的 MaxTokens", true),
+        ("GuardRead", true),
+        ("GuardRead timeout_ms", true),
+        ("GuardRead 的 timeout", false),
+        ("GuardRead timeout", false),
+        ("timeout", false),
+        ("LimitRead 的 max", false),
+        ("LimitRead max", false),
+        ("WideRead deadline", false),
+        ("WideRead deadline_ms", true),
+        ("WideRead", true),
+    ] {
+        let cli = a.cli(&[query]);
+        let mcp = a.mcp(json!({"cwd": a.cwd, "query": query})).unwrap();
+        assert_eq!(cli.trim_end(), mcp.trim_end());
+        assert!(cli.contains("请检查"), "{query}: {cli}");
+        for value in ["8s", "9s"] {
+            assert_eq!(cli.contains(value), applies, "{query}: {cli}");
+        }
+    }
 }

@@ -16,7 +16,7 @@ use crate::recall::{
     Workspace,
 };
 use crate::redact::Redactor;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use regex::{Regex, RegexSet};
 use serde::Serialize;
@@ -89,6 +89,8 @@ fn user_notes(rec: &SourceRecordRow, matches: &impl Fn(&str) -> bool) -> Vec<Evi
                 continue;
             }
             notes.push(Evidence {
+                request: None,
+                matched: None,
                 kind: "user_note".to_owned(),
                 origin: origin.copied(),
                 text: Redactor::redact_inplace(sentence),
@@ -115,10 +117,14 @@ pub struct ProjectBrief {
 struct BriefItem {
     #[serde(flatten)]
     evidence: Evidence,
+    #[serde(skip)]
+    source_id: String,
     session_id: String,
     date: Option<String>,
     ordered: bool,
     reference: String,
+    #[serde(skip)]
+    match_reference: Option<String>,
     clipped: bool,
 }
 
@@ -127,8 +133,8 @@ impl BriefItem {
         match self.evidence.kind.as_str() {
             "user_update" | "user_note" => 0,
             "pending" => 1,
-            "reported_done" | "fix" => 2,
-            "decision" => 3,
+            "decision" => 2,
+            "reported_done" | "fix" => 3,
             "request" => 4,
             "commit" | "path" | "version" => 5,
             "pitfall" | "finding" => 6,
@@ -160,6 +166,18 @@ impl BriefItem {
 const PARTIAL: &str = "部分历史未显示。\n";
 
 impl ProjectBrief {
+    /// Count each quoted session once, regardless of the number of references.
+    pub fn source_ids(&self) -> Vec<&str> {
+        let mut ids = Vec::new();
+        for item in &self.items {
+            let id = item.source_id.as_str();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     fn header(&self, empty: bool) -> String {
         let mut body = self.snapshot.notice();
         if let Some(current) = &self.current {
@@ -273,9 +291,9 @@ fn anchor(
                 .find(|(_, s)| !folded(s) && matches(s))?;
         }
     }
-    // A reply or artifact can belong to the matching exchange without
-    // repeating its subject. Do not inherit across user messages.
-    if !matches(quote) {
+    // A short, unambiguous correction can refer to the preceding request.
+    // Replies and artifacts otherwise stay within a single exchange.
+    if !matches(quote) && !evidence.corrected_request(rec).is_some_and(matches) {
         let artifact = matches!(evidence.kind.as_str(), "commit" | "path" | "version");
         if !(artifact && matches(text)) {
             let pos = rec.timeline.iter().position(|t| *t == turn)?;
@@ -289,6 +307,18 @@ fn anchor(
     }
     let offset = text[..byte].chars().count();
     let location = format!("{} #{} @ char {offset}", turn.label(), turn.index);
+    // Seal the fallback while the source is available. Only the approved
+    // quote can supply an alternate position, never a hidden sentence.
+    let match_reference = if let Some(needle) = &evidence.matched {
+        let start = quote.find(needle)?;
+        (start > 0).then(|| {
+            let offset = offset + quote[..start].chars().count();
+            let position = format!("{} #{} @ char {offset}", turn.label(), turn.index);
+            seal(&rec.canonical_id, &position, text)
+        })
+    } else {
+        None
+    };
     let date = turn
         .ts
         .filter(|t| t.is_finite() && *t > 0.)
@@ -300,8 +330,10 @@ fn anchor(
         evidence,
         date,
         ordered: !rec.timeline.is_empty(),
-        session_id: Redactor::redact_inplace(&rec.canonical_id),
+        source_id: rec.canonical_id.clone(),
+        session_id: crate::recall::reference::display_id(&rec.canonical_id),
         reference: seal(&rec.canonical_id, &location, text),
+        match_reference,
         clipped,
     })
 }
@@ -336,6 +368,7 @@ pub(in crate::recall) fn brief_with_memories(
         None => FoldedQuotes::load(cfg, root, &db, opts.cwd.as_deref().unwrap())?,
     };
     let mut quotes = Vec::new();
+    let normal = (budget / 6).clamp(40, 160);
     for hit in &hits {
         let Some(session) = db.get_session_by_id_or_prefix(&hit.canonical_id)? else {
             continue;
@@ -345,12 +378,13 @@ pub(in crate::recall) fn brief_with_memories(
         };
         let hidden = folded.in_project(cfg, &hit.cwd);
         quotes.extend(
-            candidates(&session, &rec, &terms)
+            candidates(&session, &rec, &terms, normal)
                 .into_iter()
                 .chain(user_notes(&rec, &|s| {
                     matches(s) && (hidden.is_empty() || !hidden.contains(normalize(s).as_str()))
                 }))
-                .filter_map(|e| anchor(&rec, e, &matches, &hidden)),
+                .filter_map(|e| anchor(&rec, e, &matches, &hidden))
+                .map(|item| (&hit.cwd, item)),
         );
     }
     drop(db);
@@ -358,20 +392,25 @@ pub(in crate::recall) fn brief_with_memories(
 
     // Give each kind of evidence a turn before spending the rest of a small
     // budget on repetitions of a frequent category. Keep the newest duplicate.
-    quotes.sort_by_key(|item| {
+    quotes.sort_by_key(|(_, item)| {
         let time = item
             .evidence
             .origin
             .and_then(|t| t.ts)
             .map(|ts| (ts * 1000.) as i64);
-        (item.category(), Reverse(time))
+        (
+            item.category(),
+            item.evidence.kind != "user_update",
+            Reverse(time),
+        )
     });
     let mut seen = HashSet::new();
     let mut counts = BTreeMap::new();
     let mut ranked = Vec::new();
-    for item in quotes {
+    for (cwd, item) in quotes {
         let user = item.evidence.origin.is_some_and(|t| t.role == Role::Prompt);
-        if !seen.insert((user, item.evidence.text.clone())) {
+        // Equal prefixes are not evidence that the rest of a statement agrees.
+        if !item.clipped && !seen.insert((cwd, user, item.evidence.text.clone())) {
             continue;
         }
         let count = counts.entry(item.category()).or_insert(0);
@@ -400,16 +439,23 @@ pub(in crate::recall) fn brief_with_memories(
         budget.saturating_sub(est_tokens(&report.header(ranked.is_empty())) + est_tokens(PARTIAL));
     for (_, mut item) in ranked {
         let available = left.saturating_sub(est_tokens(&item.prefix()) + 2);
-        let limit = available.min((budget / 6).clamp(40, 160));
+        let limit = available.min(item.evidence.text_budget(budget, normal));
         let cost = est_tokens(&item.evidence.text);
-        if limit < cost.min(12) {
+        if limit < cost.min(12) && item.evidence.matched.is_none() {
             report.truncated = true;
             continue;
         }
         if cost > limit {
-            item.evidence
-                .text
-                .truncate(budget_prefix(&item.evidence.text, limit).len());
+            let Some(moved) = item.evidence.shorten(limit) else {
+                report.truncated = true;
+                continue;
+            };
+            if moved {
+                item.reference = item
+                    .match_reference
+                    .take()
+                    .context("missing match reference")?;
+            }
             item.clipped = true;
         }
         let cost = est_tokens(&item.line());

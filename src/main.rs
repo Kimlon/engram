@@ -4,12 +4,12 @@ use engram::adapters;
 use engram::builder::{self, BuildOptions, KbReadLock};
 use engram::config::{abs_path, Config, SourceConfig};
 use engram::db::Database;
-use engram::mcp;
 use engram::model::Role;
 use engram::recall::{
     self, enforce_token_budget, gate_for_read, load_gate, read_topic_page, show_session_with_query,
     GateCheck, SearchOptions,
 };
+use engram::{efficiency, mcp};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -24,6 +24,25 @@ mod eval;
 mod memory_cli;
 mod privacy_cli;
 mod workspace_cli;
+
+#[derive(clap::Args)]
+struct Measurement {
+    /// Return JSON with the rendered text, fingerprint and estimated token costs
+    #[arg(long)]
+    measure: bool,
+    /// Omit repeated text only if its scoped fingerprint still matches (implies --measure)
+    #[arg(long)]
+    if_known: Option<String>,
+}
+
+impl Measurement {
+    fn requested(&self) -> Result<bool> {
+        if let Some(known) = &self.if_known {
+            efficiency::validate_known(known)?;
+        }
+        Ok(self.measure || self.if_known.is_some())
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -259,8 +278,41 @@ enum Commands {
     },
     /// Review, confirm, change and forget long-term project memories (JSON)
     Memory(memory_cli::MemoryArgs),
+    /// Check local Skill files and compare an observed engram_status result (JSON)
+    Clients {
+        /// Use only standard client paths under this home
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// server_version from the client's running MCP process
+        #[arg(long)]
+        mcp_version: Option<String>,
+        /// skill_bundle from the same engram_status
+        #[arg(long, requires = "mcp_version")]
+        mcp_bundle: Option<String>,
+    },
+    /// Replay context lookups against a read-only snapshot. Estimates only, no history stored (JSON)
+    Savings {
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// Repeat for up to 64 lookups. Default: recent project context
+        #[arg(long)]
+        query: Vec<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        limit: usize,
+        #[arg(long, default_value_t = 1200)]
+        max_tokens: usize,
+    },
     /// Choose a single project lookup from a natural question or explicit intent
     Recall {
+        /// Suggest whether to look up history without opening or refreshing the archive (JSON)
+        #[arg(long,conflicts_with_all=["force_gate","measure","if_known"])]
+        plan: bool,
+        #[command(flatten)]
+        measurement: Measurement,
         #[arg(default_value = "")]
         query: String,
         #[arg(long, default_value = ".")]
@@ -280,6 +332,8 @@ enum Commands {
     },
     /// Resume a project from archived requests, decisions and pending checks
     Context {
+        #[command(flatten)]
+        measurement: Measurement,
         /// Include a cross-session handoff and check local Git and package metadata
         #[arg(long)]
         brief: bool,
@@ -522,6 +576,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return run_benchmark(sessions);
     }
 
+    if let Commands::Clients {
+        home,
+        mcp_version,
+        mcp_bundle,
+    } = &cli.command
+    {
+        return print_receipt(&engram::clients::report(
+            home.as_deref(),
+            mcp_version.as_deref(),
+            mcp_bundle.as_deref(),
+        )?);
+    }
+
     let is_init = matches!(
         cli.command,
         Commands::Init { .. } | Commands::Install { .. }
@@ -531,7 +598,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let kb_root = abs_path(&cfg.kb_dir(cli.kb.as_deref()));
 
     match cli.command {
-        Commands::Bench { .. } => unreachable!(),
+        Commands::Bench { .. } | Commands::Clients { .. } => unreachable!(),
         Commands::Backup { dest } => print_receipt(&engram::maintenance::backup(&kb_root, &dest)?),
         Commands::Restore { source, to } => {
             print_receipt(&engram::maintenance::restore(&source, &to)?)
@@ -700,9 +767,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let refs_dir = skill_dir.join("references");
                     if !dry_run {
                         fs::create_dir_all(&refs_dir)?;
-                        atomic_write_file(&skill_dir.join("SKILL.md"), EMBEDDED_SKILL_MD)?;
-                        atomic_write_file(&refs_dir.join("clients.md"), EMBEDDED_CLIENTS_MD)?;
-                        atomic_write_file(&refs_dir.join("commands.md"), EMBEDDED_COMMANDS_MD)?;
+                        for (name, content) in engram::clients::FILES {
+                            atomic_write_file(&skill_dir.join(name), content)?;
+                        }
                     }
                     actions.push(serde_json::json!({
                         "target": t,
@@ -796,7 +863,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
         Commands::Probe { json } => {
             let discovery = adapters::discover_with_report(&cfg.sources, !cfg.sources_only);
-            let srcs = &discovery.sources;
+            let srcs = &adapters::probe_sources(discovery.sources);
             let mut rows = Vec::new();
             let mut total_sessions = 0usize;
             let mut parse_errors = 0usize;
@@ -986,7 +1053,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "primary_terms": page.primary,
                     "synonym_terms": page.synonyms,
                     "empty_hint": page.empty_hint,
-                    "hits": page.hits
+                    "hits": page.into_public_hits()
                 }))?)?;
             } else {
                 let report = snapshot.notice() + &page.report(elapsed);
@@ -1010,7 +1077,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Privacy { action } => action.run(&cfg, &kb_root),
         Commands::Memory(args) => args.run(&cfg, &kb_root),
+        Commands::Savings {
+            cwd,
+            mut query,
+            agent,
+            since,
+            limit,
+            max_tokens,
+        } => {
+            let _lock =
+                match cli_gate_result(recall::gate_for_snapshot(&kb_root, false)?, true, &[])? {
+                    ControlFlow::Continue(lock) => lock,
+                    ControlFlow::Break(code) => return Ok(code),
+                };
+            if query.is_empty() {
+                query.push(String::new());
+            }
+            let opts = SearchOptions {
+                cwd: Some(cwd),
+                agent,
+                since,
+                limit,
+                ..Default::default()
+            };
+            print_receipt(&efficiency::replay(
+                &cfg,
+                &kb_root,
+                opts,
+                query,
+                max_tokens.min(12000),
+            )?)
+        }
         Commands::Recall {
+            plan,
+            measurement,
             query,
             cwd,
             intent,
@@ -1019,6 +1119,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            let measure = measurement.requested()?;
             let request = recall::Request::new_with_role(
                 &cfg,
                 &cwd,
@@ -1027,11 +1128,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 role,
                 max_tokens.map(|n| n.min(12000)),
             )?;
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &[])? {
+            if plan {
+                return print_receipt(&request.plan(intent != recall::Intent::Auto));
+            }
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json || measure, &[])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
-            let answer = request.run(&cfg, &kb_root)?;
+            let resolved_cwd = request.cwd().to_owned();
+            let mut answer = request.run(&cfg, &kb_root)?;
+            if measure {
+                let usage = efficiency::measure(
+                    &cfg,
+                    &kb_root,
+                    &resolved_cwd,
+                    &mut answer.text,
+                    answer.sources.iter().map(String::as_str).collect(),
+                    measurement.if_known.as_deref(),
+                )?;
+                return print_receipt(
+                    &serde_json::json!({"intent":answer.intent,"text":answer.text,"usage":usage}),
+                );
+            }
             if json {
                 return print_receipt(&answer);
             }
@@ -1039,6 +1157,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Context {
+            measurement,
             brief,
             query,
             cwd,
@@ -1049,8 +1168,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            let measure = measurement.requested()?;
             let key = if brief { "items" } else { "sessions" };
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &[key])? {
+            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json || measure, &[key])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -1064,6 +1184,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 force_gate,
                 ..SearchOptions::default()
             };
+            if measure {
+                let mut answer = efficiency::context_answer(&cfg, &kb_root, &opts, budget, brief)?;
+                let usage = efficiency::measure(
+                    &cfg,
+                    &kb_root,
+                    opts.cwd.as_deref().unwrap(),
+                    &mut answer.text,
+                    answer.sources.iter().map(String::as_str).collect(),
+                    measurement.if_known.as_deref(),
+                )?;
+                return print_receipt(&serde_json::json!({"text":answer.text,"usage":usage}));
+            }
             if brief {
                 let report = recall::project_brief(&cfg, &kb_root, &opts, budget)?;
                 if json {
@@ -1495,10 +1627,6 @@ fn print_receipt(report: &impl serde::Serialize) -> Result<ExitCode> {
     writeln_stdout(&serde_json::to_string_pretty(report)?)?;
     Ok(ExitCode::SUCCESS)
 }
-
-const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
-const EMBEDDED_CLIENTS_MD: &str = include_str!("../references/clients.md");
-const EMBEDDED_COMMANDS_MD: &str = include_str!("../references/commands.md");
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
