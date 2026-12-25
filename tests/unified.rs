@@ -900,3 +900,37 @@ fn context_cli_and_mcp_keep_field_evidence_and_whole_matches_with_or_without_mea
         assert!(symbol.contains("AtlasBatch"), "{symbol}");
     }
 }
+
+#[test]
+fn natural_release_question_cli_and_mcp_recover_the_latest_final_turn() {
+    let a = Archive::new(true);
+    let file = a.dir.path().join("sessions/rollout-inside.jsonl");
+    let mut rows = fs::read_to_string(&file).unwrap();
+    for (i, (phase, text)) in [
+        ("final_answer", "CedarBoard v8.0.1 已正式发布。"),
+        ("final_answer", "更正，CedarBoard v8.0.1 已回滚。"),
+        ("commentary", "我会确认 CedarBoard v8.0.1 已正式发布。"),
+        ("final_answer", "计划重新发布 CedarBoard v8.0.1。"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = json!({"type":"response_item","timestamp":1796083210+i,"payload":{
+            "type":"message","role":"assistant","phase":phase,"content":text}});
+        rows.push_str(&format!("{row}\n"));
+    }
+    fs::write(file, rows).unwrap();
+    run_build(&a.cfg, Path::new(&a.cfg.kb_root), &BuildOptions::default()).unwrap();
+    let q = "CedarBoard 8.0.1 最终发布了吗？";
+    let out = a.cli(&["recall", q, "--json", "--max-tokens", "300"]);
+    assert!(out.status.success());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = a.text(json!({"cwd":"cedar","query":q,"max_tokens":300}));
+    assert_eq!(answer["text"], text);
+    assert!(
+        text.contains("已回滚") && text.contains("assistant #2 @ char"),
+        "{text}"
+    );
+    assert!(!text.contains("已正式发布"));
+    assert!(est_tokens(&text) <= 300);
+}

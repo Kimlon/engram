@@ -20,6 +20,7 @@ mod memories;
 pub use memories::{
     suggest, suggest_in, RuleReview, Suggestion, SuggestionEvidence, SuggestionLevel,
 };
+mod question;
 mod quote;
 mod snippet;
 mod substring;
@@ -944,6 +945,28 @@ fn search(
             scored[..=i].rotate_right(1);
         }
     }
+    // Inspect a fixed, page-independent prefix. Keep offsets stable and
+    // retain only coordinates, never a second copy of the transcript.
+    let mut answers = HashMap::new();
+    if keyword_search {
+        if let Some(question) = question::Question::parse(&opts.query, speaker)
+            .filter(|q| opts.role.is_none_or(|role| role == q.role()))
+        {
+            for rank in scored.iter().filter(|r| r.tier > 1).take(8) {
+                if let Some(evidence) = db
+                    .load_winning_source_record(&rank.canonical_id)?
+                    .and_then(|rec| question.best(&rec))
+                {
+                    answers.insert(rank.doc_id, evidence);
+                }
+            }
+            if !answers.is_empty() {
+                scored.sort_by_key(|rank| {
+                    std::cmp::Reverse(answers.get(&rank.doc_id).map(|e| e.score))
+                });
+            }
+        }
+    }
     if let Some(role) = opts.role {
         // A header, tag, discarded copy or opposite speaker cannot fill a role
         // slot. Stop after the requested page and one lookahead for preview.
@@ -1057,7 +1080,11 @@ fn search(
             continue;
         }
         let source = db.load_winning_source_record(&s.canonical_id)?;
+        let answer = answers.get(&rank.doc_id);
         let mut found = source.as_ref().and_then(|rec| {
+            if let Some(evidence) = answer {
+                return evidence.resolve(rec);
+            }
             if let Some(role) = preferred {
                 if let Some(hit) = role_matches(rec, &terms, 1, Some(role)).into_iter().next() {
                     if role == Role::Prompt {
@@ -1095,12 +1122,16 @@ fn search(
             continue;
         }
         if let Some(m) = &mut found {
-            m.focus_long_answer(&raw_low, &groups);
+            if answer.is_none() {
+                m.focus_long_answer(&raw_low, &groups);
+            }
         }
         let (field, snippet) = if let Some(m) = &found {
             // A literal preview only needs the surrounding words. Keep full
             // answer windows for questions and explicit detailed lists.
-            let snippet = if preview
+            let snippet = if answer.is_some() {
+                m.excerpt(240)
+            } else if preview
                 && rank.literal
                 && preferred.is_none()
                 && !raw_low.contains(char::is_whitespace)

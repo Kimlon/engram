@@ -208,3 +208,210 @@ fn correction_chain_understands_unprefixed_questions_and_explicit_prompt_filters
         assert!(assistant[0].snippet.contains("500ms"));
     }
 }
+
+#[test]
+fn natural_questions_rank_the_named_subject_and_actual_answer_before_chatter() {
+    let (_root, cfg) = archive(&[
+        ("release", PROJECT, "发包", "Maple v4.12.3 已正式发布。"),
+        (
+            "definition",
+            PROJECT,
+            "简介",
+            "桦树（MapleKit）负责校验上传文件的格式。",
+        ),
+        (
+            "features",
+            PROJECT,
+            "功能表",
+            "扫描检查，可以识别重复、过期和残缺的条目。",
+        ),
+        ("policy", PROJECT, "Orchid 平台先不处理。", "收到"),
+        ("copies", PROJECT, "旧文件", "12 份导出副本已移入回收站。"),
+        (
+            "noise",
+            PROJECT,
+            "你们支持哪个平台？",
+            "新项目 MapleKit 的进展。扫描检查遗漏的问题已修复。之前保留的导出副本无需处理。",
+        ),
+        (
+            "wrong",
+            PROJECT,
+            "Maple 最后发布了吗？",
+            "Maple v4.12.30 已正式发布。",
+        ),
+        (
+            "other",
+            "/demo/jasper-other",
+            "Orchid 现在启动。",
+            "Maple v4.12.3 已撤回。",
+        ),
+    ]);
+    for (q, id, phrase) in [
+        (
+            "Maple 4.12.3 最后发布了吗？",
+            "release",
+            "4.12.3 已正式发布",
+        ),
+        ("新项目 MapleKit 是做什么的？", "definition", "负责校验"),
+        ("扫描检查能发现哪些问题？", "features", "识别重复"),
+        ("我之前对 Orchid 支持有什么要求？", "policy", "先不处理"),
+        ("之前保留的导出副本有多少，怎么处理了？", "copies", "12 份"),
+    ] {
+        let page = hits(&cfg, q, None, 0, 10);
+        assert_eq!(page[0].id, id, "{q}: {page:?}");
+        assert!(page[0].snippet.contains(phrase), "{q}");
+        let opened = show_at(
+            Path::new(&cfg.kb_root),
+            &page[0].canonical_id,
+            &page[0].reference.as_ref().unwrap().parse().unwrap(),
+            240,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(opened.contains(phrase), "{q}: {opened}");
+        for (i, h) in page.iter().enumerate() {
+            assert_eq!(hits(&cfg, q, None, i, 1)[0].id, h.id);
+        }
+    }
+}
+
+#[test]
+fn natural_status_prefers_a_later_reversal_over_success_and_ignores_plans() {
+    let (_root, cfg) = archive(&[
+        (
+            "success",
+            PROJECT,
+            "Nova 3.5.1 最后发布了吗？",
+            "Nova v3.5.1 已正式发布。",
+        ),
+        ("reversal", PROJECT, "确认", "更正，Nova 3.5.1 已撤回。"),
+        ("future", PROJECT, "确认", "下一步计划重新发布 Nova 3.5.1。"),
+        ("unrelated", PROJECT, "确认", "NovaNext 3.5.1 已正式发布。"),
+    ]);
+    let query = "Nova 3.5.1 最后发布了吗？";
+    let page = hits(&cfg, query, None, 0, 10);
+    assert_eq!(page[0].id, "reversal", "{page:?}");
+    assert!(page[0].snippet.contains("已撤回"));
+    assert_eq!(
+        hits(&cfg, query, Some(Role::Prompt), 0, 1)[0].match_field,
+        "prompt"
+    );
+    assert_eq!(
+        hits(&cfg, "Nova v3.5.1 已正式发布", None, 0, 1)[0].id,
+        "success"
+    );
+}
+
+#[test]
+fn natural_status_checks_the_actual_turn_and_version_not_the_session_end() {
+    let (root, cfg) = archive(&[
+        ("old", PROJECT, "确认", "Nimbus 6.2.1 已经上线。"),
+        ("corrected", PROJECT, "确认", "Nimbus 6.2.1 尚未上线。"),
+        ("candidate", PROJECT, "确认", "Nimbus 6.2.1-rc.1 已上线。"),
+        ("patch", PROJECT, "确认", "Nimbus 6.2.1.5 已上线。"),
+        (
+            "other_action",
+            PROJECT,
+            "确认",
+            "Nimbus 6.2.1 已完成归档，其他项目已上线。",
+        ),
+    ]);
+    let path = root.path().join("rollout-old.jsonl");
+    let later = json!({"type":"response_item","timestamp":1765100000,
+        "payload":{"type":"message","role":"assistant","phase":"final_answer","content":"已完成其他任务。"}});
+    fs::write(
+        &path,
+        format!("{}{later}\n", fs::read_to_string(&path).unwrap()),
+    )
+    .unwrap();
+    run_build(&cfg, Path::new(&cfg.kb_root), &BuildOptions::default()).unwrap();
+    for q in ["Nimbus 6.2.1 上线了没？", "Nimbus 6.2.1 现在上线了吗？"] {
+        let page = hits(&cfg, q, None, 0, 1);
+        assert_eq!(page[0].id, "corrected", "{q} {page:?}");
+    }
+}
+
+#[test]
+fn natural_capability_prefers_a_description_over_an_audit_note() {
+    let (_root, cfg) = archive(&[
+        (
+            "usage",
+            PROJECT,
+            "简介",
+            "扫描检查，识别重复、过期和残缺的条目。",
+        ),
+        ("audit", PROJECT, "复查", "扫描检查 | 发现遗漏。"),
+    ]);
+    assert_eq!(
+        hits(&cfg, "扫描检查可以识别什么风险？", None, 0, 1)[0].id,
+        "usage"
+    );
+}
+
+#[test]
+fn natural_requirement_does_not_promote_a_repeated_question_or_a_quoted_answer() {
+    let (_root, cfg) = archive(&[
+        ("policy", PROJECT, "Orchid 暂缓，等下次评估。", "好的"),
+        (
+            "repeat",
+            PROJECT,
+            "我之前对 Orchid 支持有什么要求",
+            "Orchid 必须马上启用。",
+        ),
+    ]);
+    let q = "我之前对 Orchid 支持有什么要求";
+    for role in [None, Some(Role::Prompt)] {
+        let page = hits(&cfg, q, role, 0, 2);
+        assert_eq!(page[0].id, "policy");
+        assert!(page[0].snippet.contains("暂缓"));
+    }
+}
+
+#[test]
+fn natural_status_binds_the_predicate_to_its_subject_not_a_neighbour() {
+    let cases = [
+        ("Fjord 4.7.2，已撤回。", "new"),
+        ("原计划推迟，Fjord 4.7.2 已正式发布。", "new"),
+        ("Fjord 4.7.2 已回滚，下一步重新测试。", "new"),
+        ("Fjord 4.7.2 尚未发布，旧版已发布。", "new"),
+        ("Fjord 4.7.2 待 FjordKit 已发布后上线。", "old"),
+        ("Fjord 4.7.2 | FjordKit 已发布", "old"),
+        ("Fjord 4.7.2，FjordKit 已发布。", "old"),
+        ("Fjord 4.7.2 的说明文档已发布。", "old"),
+        ("Fjord 4.7.2 已发布吗？", "old"),
+        ("如果 Fjord 4.7.2 已发布，请告知。", "old"),
+        ("Fjord 4.7.2 发布失败。", "new"),
+        ("Fjord 4.7.2 已经撤回。", "new"),
+        ("Fjord 4.7.2 已全部回滚。", "new"),
+        ("Fjord 4.7.2 已经撤销。", "new"),
+        ("假设 Fjord 4.7.2 已发布，请检查。", "old"),
+        ("等 Fjord 4.7.2 已发布后，再确认。", "old"),
+    ];
+    let mut mismatches = Vec::new();
+    for (line, want) in cases {
+        let (_root, cfg) = archive(&[
+            ("old", PROJECT, "核对", "Fjord v4.7.2 已发布。"),
+            ("new", PROJECT, "更新", line),
+        ]);
+        let page = hits(&cfg, "Fjord 4.7.2 最后发布了吗？", None, 0, 2);
+        if page[0].id != want {
+            mismatches.push(line);
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn natural_status_does_not_borrow_a_version_suffix_or_unrelated_action() {
+    for (query, old, new) in [
+        (
+            "4.7.2 最后发布了吗？",
+            "4.7.2 尚未发布。",
+            "1.4.7.2 已发布。",
+        ),
+        ("Fjord 通过了吗？", "Fjord 已通过。", "Fjord 已下架。"),
+    ] {
+        let (_root, cfg) = archive(&[("old", PROJECT, "核对", old), ("new", PROJECT, "更新", new)]);
+        assert_eq!(hits(&cfg, query, None, 0, 2)[0].id, "old", "{query}");
+    }
+}

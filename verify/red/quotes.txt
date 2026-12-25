@@ -1,49 +1,80 @@
 # made by 100x verify mutate
 # command: cargo test --locked --test retrieval_precision --test context_efficiency
-# defect: src/recall/context.rs:269 edit: Given stable sources and adequate budget a query returns a recoverable quote including the relevant correction.
+# defect: src/recall/question.rs:219 edit: A later withdrawal must supersede the earlier release.
 # exit: 101
-# digest: fc60fe7cc734f56e
-FAIL  quotes. a planted defect made the check fail at src/recall/context.rs:269: edit: Given stable sources and adequate budget a query returns a recoverable quote including the relevant correction. (exit 101)
-Compiling engram v2.6.0-dev (<project>)
-warning: unused variable: `allowance`
-   --> src/recall/context.rs:264:27
-    |
-264 |     fn text_budget(&self, allowance: usize, normal: usize) -> usize {
-    |                           ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_allowance`
-    |
-    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+# digest: dc6c89245e25571c
+FAIL  quotes. a planted defect made the check fail at src/recall/question.rs:219: edit: A later withdrawal must supersede the earlier release. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.78s
+     Running tests/context_efficiency.rs (<tmp>/engram-v271.uFr08zT3/mutation/debug/build/engram/4b96bafad283abd4/out/context_efficiency-4b96bafad283abd4)
 
-warning: `engram` (lib) generated 1 warning (run `cargo fix --lib -p engram` to apply 1 suggestion)
-    Finished `test` profile [unoptimized] target(s) in 1.70s
-     Running tests/context_efficiency.rs (<project>/target/engram-verification-1798111694/debug/build/engram/96a4962151a8bee4/out/context_efficiency-96a4962151a8bee4)
-
-running 6 tests
+running 20 tests
 test an_unrelated_revision_does_not_crowd_out_the_requested_decision ... ok
-test shared_truncated_prefixes_are_not_proof_of_equal_evidence ... ok
+test a_duplicate_that_fits_only_as_a_note_is_not_a_missing_answer ... ok
+test ascii_match_uses_token_budget_instead_of_character_count ... ok
+test partial_duplicate_with_distinct_answer_is_not_a_folded_source ... ok
 test a_small_excerpt_keeps_the_matched_text_and_its_original_reference ... ok
-test a_tight_budget_spends_more_on_the_relevant_correction_than_on_unrelated_history ... FAILED
 test repeated_evidence_is_shared_without_erasing_speakers_or_opposing_decisions ... ok
+test a_tight_budget_spends_more_on_the_relevant_correction_than_on_unrelated_history ... ok
+test field_context_does_not_promote_identifier_fragments_without_a_separator ... ok
+test final_context_budget_does_not_clip_the_matching_symbol ... ok
+test final_brief_budget_keeps_the_whole_symbol_and_reanchors_the_quote ... ok
+test small_remaining_budget_checks_the_actual_cost_of_the_next_answer ... ok
+test field_context_preserves_camel_case_corrections_in_both_views ... ok
+test shared_truncated_prefixes_are_not_proof_of_equal_evidence ... ok
+test field_context_filters_assistant_decisions_with_their_owning_prompt ... ok
+test field_context_preserves_match_when_also_the_latest_request ... ok
+test corrections_do_not_cross_parameters_of_the_same_request ... ok
+test successive_corrections_keep_the_last_value_until_the_next_task ... ok
 test only_rendered_evidence_contributes_to_source_accounting ... ok
+test field_context_retains_literal_reply_even_when_the_request_also_matches ... ok
+test field_context_ranks_the_latest_linked_value_above_partial_matches ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.36s
+
+     Running tests/retrieval_precision.rs (<tmp>/engram-v271.uFr08zT3/mutation/debug/build/engram/691c33e61a6d4444/out/retrieval_precision-691c33e61a6d4444)
+
+running 11 tests
+test natural_status_prefers_a_later_reversal_over_success_and_ignores_plans ... FAILED
+test natural_requirement_does_not_promote_a_repeated_question_or_a_quoted_answer ... ok
+test natural_capability_prefers_a_description_over_an_audit_note ... ok
+test natural_status_checks_the_actual_turn_and_version_not_the_session_end ... FAILED
+test natural_status_does_not_borrow_a_version_suffix_or_unrelated_action ... ok
+test speaker_paraphrases_keep_the_latest_user_correction_ahead_of_stale_quotes ... ok
+test correction_chain_understands_unprefixed_questions_and_explicit_prompt_filters ... ok
+test an_assistant_answer_in_the_middle_outranks_an_unanswered_prompt_for_the_symbol ... ok
+test natural_questions_rank_the_named_subject_and_actual_answer_before_chatter ... ok
+test a_long_answer_anchors_the_shared_topic_and_keeps_a_recoverable_unicode_reference ... ok
+test natural_status_binds_the_predicate_to_its_subject_not_a_neighbour ... FAILED
 
 failures:
 
----- a_tight_budget_spends_more_on_the_relevant_correction_than_on_unrelated_history stdout ----
+---- natural_status_prefers_a_later_reversal_over_success_and_ignores_plans stdout ----
 
-thread 'a_tight_budget_spends_more_on_the_relevant_correction_than_on_unrelated_history' (3943184) panicked at tests/context_efficiency.rs:135:9:
-历史对话摘录，未核对当前代码和执行结果。
-
-## codex:switch · 2026-12-01 08:00
-- 用户修正 [prompt #0 · 2026-12-01 08:00] 改一下，AtlasCache 在用户已经显式选择了离线模式的情况下需要继续等待网络恢复且必须经过二次人工确认…
-- 匹配原文 [prompt #0 · 2026-12-01 08:00] 改一下，AtlasCache 在用户已经显式选择了离线模式的情况下需要继...
-- 助手答复 [assistant #0 · 2026-12-01 08:00] 已核对。
-- 用户修正 [prompt #1 · 2026-12-01 08:00] 改一下，LogStream 默认启用。
-
+thread 'natural_status_prefers_a_later_reversal_over_success_and_ignores_plans' (6027175) panicked at tests/retrieval_precision.rs:293:5:
+assertion `left == right` failed: [SearchHit { tier: 3, score: 1.2354297174946427e-5, bm25: 4.0808856904953005e-6, recency_boost: 1.35, cwd_boost: 1.15, id: "success", canonical_id: "codex:success", agent: "codex", title: "Nova 3.5.1 最后发布了吗？", cwd: "/demo/jasper", original_cwd: None, start: 1765000000.0, end: 1765000002.0, msgs: 2, tokens: 18, tags: [], wiki_pages: ["archive-2025-12"], conclusions: [], match_field: "assistant", also_in_other_role: false, snippet: "Nova v3.5.1 已正式发布。", match_location: Some("assistant #0 @ char 0"), reference: Some("assistant #0 @ char 0~40bca23f474574cf"), raw_path: "raw/2025-12/s-fefcaf402653aa67.md", matched_terms: ["发布", "nova", "3.5.1"] }, SearchHit { tier: 3, score: 3.005627974784145e-6, bm25: 1.936e-6, recency_boost: 1.35, cwd_boost: 1.15, id: "reversal", canonical_id: "codex:reversal", agent: "codex", title: "确认", cwd: "/demo/jasper", original_cwd: None, start: 1765000060.0, end: 1765000062.0, msgs: 2, tokens: 11, tags: [], wiki_pages: ["archive-2025-12"], conclusions: [], match_field: "assistant", also_in_other_role: false, snippet: "更正，Nova 3.5.1 已撤回。", match_location: Some("assistant #0 @ char 3"), reference: Some("assistant #0 @ char 3~8bd3b15fc1fa6ec6"), raw_path: "raw/2025-12/s-4dde06d59f89b1c2.md", matched_terms: ["nova", "3.5.1"] }, SearchHit { tier: 3, score: 8.091680185090829e-6, bm25: 3.860772408717614e-6, recency_boost: 1.35, cwd_boost: 1.15, id: "future", canonical_id: "codex:future", agent: "codex", title: "确认", cwd: "/demo/jasper", original_cwd: None, start: 1765000120.0, end: 1765000122.0, msgs: 2, tokens: 14, tags: [], wiki_pages: ["archive-2025-12"], conclusions: [Conclusion { kind: "pending", text: "下一步计划重新发布 Nova 3.5.1。", origin: Some(Turn { role: Assistant, index: 0, ts: Some(1765000122.0), phase: FinalAnswer }) }], match_field: "assistant", also_in_other_role: false, snippet: "下一步计划重新发布 Nova 3.5.1。", match_location: Some("assistant #0 @ char 15"), reference: Some("assistant #0 @ char 15~28427cbc1d00ce18"), raw_path: "raw/2025-12/s-37c1853e32c7cad8.md", matched_terms: ["发布", "nova", "3.5.1"] }, SearchHit { tier: 3, score: 4.877094746295465e-6, bm25: 3.141445891333633e-6, recency_boost: 1.35, cwd_boost: 1.15, id: "unrelated", canonical_id: "codex:unrelated", agent: "codex", title: "确认", cwd: "/demo/jasper", original_cwd: None, start: 1765000180.0, end: 1765000182.0, msgs: 2, tokens: 12, tags: [], wiki_pages: ["archive-2025-12"], conclusions: [], match_field: "assistant", also_in_other_role: false, snippet: "NovaNext 3.5.1 已正式发布。", match_location: Some("assistant #0 @ char 9"), reference: Some("assistant #0 @ char 9~4e1c82d0aed55028"), raw_path: "raw/2025-12/s-4d75cd151a8fc0a1.md", matched_terms: ["发布", "nova", "3.5.1"] }]
+  left: "success"
+ right: "reversal"
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
+---- natural_status_checks_the_actual_turn_and_version_not_the_session_end stdout ----
+
+thread 'natural_status_checks_the_actual_turn_and_version_not_the_session_end' (6027173) panicked at tests/retrieval_precision.rs:330:9:
+assertion `left == right` failed: Nimbus 6.2.1 上线了没？ [SearchHit { tier: 3, score: 4.487090572577084e-6, bm25: 2.8902354734796033e-6, recency_boost: 1.35, cwd_boost: 1.15, id: "old", canonical_id: "codex:old", agent: "codex", title: "确认", cwd: "/demo/jasper", original_cwd: None, start: 1765000000.0, end: 1765100000.0, msgs: 3, tokens: 17, tags: [], wiki_pages: ["archive-2025-12"], conclusions: [Conclusion { kind: "reported_done", text: "已完成其他任务。", origin: Some(Turn { role: Assistant, index: 1, ts: Some(1765100000.0), phase: FinalAnswer }) }], match_field: "assistant", also_in_other_role: false, snippet: "Nimbus 6.2.1 已经上线。", match_location: Some("assistant #0 @ char 0"), reference: Some("assistant #0 @ char 0~da71aa5bf39307a3"), raw_path: "raw/2025-12/s-cdd5cbcceec8e284.md", matched_terms: ["上线", "nimbus", "6.2.1"] }]
+  left: "old"
+ right: "corrected"
+
+---- natural_status_binds_the_predicate_to_its_subject_not_a_neighbour stdout ----
+
+thread 'natural_status_binds_the_predicate_to_its_subject_not_a_neighbour' (6027172) panicked at tests/retrieval_precision.rs:401:5:
+["Fjord 4.7.2，已撤回。", "原计划推迟，Fjord 4.7.2 已正式发布。", "Fjord 4.7.2 已回滚，下一步重新测试。", "Fjord 4.7.2 尚未发布，旧版已发布。", "Fjord 4.7.2 发布失败。", "Fjord 4.7.2 已经撤回。", "Fjord 4.7.2 已全部回滚。", "Fjord 4.7.2 已经撤销。"]
+
 
 failures:
-    a_tight_budget_spends_more_on_the_relevant_correction_than_on_unrelated_history
+    natural_status_binds_the_predicate_to_its_subject_not_a_neighbour
+    natural_status_checks_the_actual_turn_and_version_not_the_session_end
+    natural_status_prefers_a_later_reversal_over_success_and_ignores_plans
 
-test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+test result: FAILED. 8 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.78s
 
-error: test failed, to rerun pass `--test context_efficiency`
+error: test failed, to rerun pass `--test retrieval_precision`

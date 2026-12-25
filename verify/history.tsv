@@ -180,3 +180,14 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:26:06Z	transcripts	mutate	75600c1	ddb87e57a28d398b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
 2026-12-24T16:27:32Z	transcripts	run	75600c1	205425b29bc04846	exit 0, 5.5 s	holds
 2026-12-24T16:27:38Z	transcripts	sync	75600c1	205425b29bc04846	Review confirmed non-JSON ZIP readme files must be ignored. Split numbering, privacy and missing-ID guards unchanged.	holds
+2026-12-25T04:22:29Z	quotes	amend	428336a	8423268034dfaf37	was {"property":"Given stable sources and adequate budget a query returns a recoverable quote including the relevant correction.","covers":"src/recall.rs,src/recall/snippet.rs,src/recall/context.rs,src/recall/context/brief.rs,src/bench_quality.rs","command":"cargo test --locked --test retrieval_precision --test context_efficiency","level":"sampled"} evidence: The existing quote recovery check now exercises subject and version matching, message dates and recoverable anchors in tests/retrieval_precision.rs.	unchecked
+2026-12-25T04:22:29Z	quotes	run	428336a	8423268034dfaf37	exit 0, 3.5 s	holds
+2026-12-25T04:22:33Z	answer	run	428336a	dd84dd0f76d3fec0	exit 0, 4.1 s	holds
+2026-12-25T04:22:46Z	answer	sync	428336a	dd84dd0f76d3fec0	Read the auto-route change in unified.rs. Only a direct question with a question mark skips the generic timeline suffix. Measured text, scoped fingerprints and stale handling are unchanged. The measured_recall CLI and MCP check passed.	holds
+2026-12-25T04:23:23Z	quotes	mutate	428336a	8423268034dfaf37	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/quotes.txt	killed 2 of 2
+2026-12-25T04:42:55Z	quotes	run	428336a	81bf2237a0d7b5b9	exit 0, 4.4 s	holds
+2026-12-25T04:42:59Z	quotes	sync	428336a	81bf2237a0d7b5b9	Reviewed direct predicate matching, comma-separated status clauses and consistent question parsing. Both retrieval suites passed.	holds
+2026-12-25T04:43:42Z	quotes	mutate	428336a	81bf2237a0d7b5b9	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-25T04:45:29Z	quotes	run	428336a	3f0dace549882d9b	exit 0, 18.8 s	holds
+2026-12-25T04:45:48Z	quotes	sync	428336a	3f0dace549882d9b	Guard conditional predicates and exact version suffixes, recognize completed reversals.	holds
+2026-12-25T04:46:34Z	quotes	mutate	428336a	3f0dace549882d9b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3

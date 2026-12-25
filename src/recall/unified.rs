@@ -146,9 +146,10 @@ fn route(query: &str) -> (Intent, String) {
             return (intent, topic.to_owned());
         }
     }
+    // A direct question still asks for one answer when it ends with a question mark.
     // Reuse the decision engine's history-question grammar. Keep the full
     // question for ranking; it separates the topic from the requested evidence.
-    if super::decisions::subject(query) != query {
+    if !super::question::is_direct(query) && super::decisions::subject(query) != query {
         return (Intent::Decisions, query.to_owned());
     }
     (Intent::Search, query.to_owned())

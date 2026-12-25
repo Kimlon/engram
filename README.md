@@ -9,7 +9,9 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**Engram 2.7.0** 新增[日志覆盖统计与格式提示](./references/clients.md#日志覆盖)，支持 Claude Code 追加解析和 ChatGPT、Claude Web 导出 ZIP 直读。可直接读取 Codex 的 `rollout-*.jsonl.zst`，无需另存解压副本。已有副本请先按[升级步骤](#从旧版升级)核对原文。归档目录默认关闭，详见 [Codex 来源说明](./references/clients.md#codex)。
+**Engram 2.7.1** 改进中文问句检索。询问某个版本是否发布时，Engram 会核对版本和答复，优先展示较新的明确结果，包括撤回或失败。仍可通过引用展开原文。[查看检索说明](./references/commands.md#跨客户端检索与展开)
+
+2.7.0 新增[日志覆盖统计与格式提示](./references/clients.md#日志覆盖)，支持 Claude Code 追加解析和 ChatGPT、Claude Web 导出 ZIP 直读。可直接读取 Codex 的 `rollout-*.jsonl.zst`，无需另存解压副本。已有副本请先按[升级步骤](#从旧版升级)核对原文。归档目录默认关闭，详见 [Codex 来源说明](./references/clients.md#codex)。
 
 **Engram 2.6.0** 合并了 2.4 和 2.5 的改进。你可以在检索前判断是否需要历史记录，在检索后查看返回了多少内容。已有 2.3.0 知识库可沿用 SQLite 结构版本 5。[下载预编译程序](#下载预编译程序) · [查看升级步骤](#从旧版升级)
 
@@ -129,10 +131,10 @@ engram search "SQLITE_BUSY" --cwd .
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x64 | 本版暂未验证，建议暂缓升级 |
 
-以下以 2.7.0 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
+以下以 2.7.1 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.7.0-aarch64-apple-darwin.tar.gz
+archive=engram-v2.7.1-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -148,7 +150,7 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.1`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
 cargo build --release --locked
@@ -165,6 +167,10 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.7.0 升级到 2.7.1
+
+沿用 SQLite 结构版本 5，无需重建索引。先备份知识库和旧程序，再更新 CLI 和各客户端的 Skill 及 references，重启 MCP。用 `engram clients` 核对 Skill，用 `engram_status` 核对运行中的服务版本。
 
 ### 从 2.6.0 升级到 2.7.0
 
