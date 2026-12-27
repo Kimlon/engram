@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use engram::adapters;
 use engram::builder::{self, BuildOptions, KbReadLock};
@@ -744,31 +744,44 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 mcp_entry["serverName"] = "engram".into();
                 mcp_entry["env"] = serde_json::json!({ "DSH_HOME": dsh_dir });
             }
-            // Preflight the entire patch before writing the config or the Skill.
-            let dsh_patch = if is_dsh && !no_mcp {
-                Some(dsh_install::Patch::prepare(&dsh_dir, &mcp_entry)?)
-            } else {
-                None
-            };
-
-            if !dry_run && !cfg_path.exists() {
-                cfg.save(Some(&cfg_path))?;
-            }
-
-            let mut actions = Vec::new();
-            for t in &targets {
-                let dot_dir = if is_dsh {
+            // Validate every target, then secure all originals before changing
+            // either the Skill or a configuration (including install all).
+            let mut clients = Vec::new();
+            for t in targets {
+                let dir = if is_dsh {
                     dsh_dir.clone()
                 } else {
                     home_dir.join(format!(".{t}"))
                 };
+                let patch = if no_mcp {
+                    None
+                } else if is_dsh {
+                    Some(McpPatch::prepare_dsh(&dir, &mcp_entry)?)
+                } else {
+                    Some(prepare_mcp_json(dir.join("mcp.json"), &mcp_entry)?)
+                };
+                clients.push((t, dir, patch));
+            }
+            if !dry_run {
+                for (_, _, patch) in &clients {
+                    if let Some(patch) = patch {
+                        patch.backup()?;
+                    }
+                }
+                if !cfg_path.exists() {
+                    cfg.save(Some(&cfg_path))?;
+                }
+            }
+
+            let mut actions = Vec::new();
+            for (t, dot_dir, patch) in clients {
                 if !no_skill {
                     let skill_dir = dot_dir.join("skills").join("engram");
                     let refs_dir = skill_dir.join("references");
                     if !dry_run {
                         fs::create_dir_all(&refs_dir)?;
                         for (name, content) in engram::clients::FILES {
-                            atomic_write_file(&skill_dir.join(name), content)?;
+                            builder::atomic_write_durable(&skill_dir.join(name), content)?;
                         }
                     }
                     actions.push(serde_json::json!({
@@ -778,29 +791,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         "applied": !dry_run
                     }));
                 }
-                if !no_mcp {
-                    let mcp_path = if let Some(patch) = &dsh_patch {
-                        if !dry_run {
-                            patch.apply()?;
-                        }
-                        patch.path.clone()
-                    } else {
-                        let path = dot_dir.join("mcp.json");
-                        let merged = merge_mcp_json(&path, "engram", &mcp_entry)?;
-                        if !dry_run {
-                            fs::create_dir_all(&dot_dir)?;
-                            if path.exists() {
-                                let bak = path.with_extension("json.bak");
-                                let _ = fs::copy(&path, &bak);
-                            }
-                            atomic_write_file(&path, &serde_json::to_string_pretty(&merged)?)?;
-                        }
-                        path
-                    };
+                if let Some(patch) = patch {
+                    if !dry_run {
+                        patch.apply()?;
+                    }
                     actions.push(serde_json::json!({
                         "target": t,
                         "kind": "mcp",
-                        "path": mcp_path,
+                        "path": patch.path,
                         "applied": !dry_run
                     }));
                 }
@@ -1641,54 +1639,94 @@ fn print_receipt(report: &impl serde::Serialize) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let result = file.write_all(content.as_bytes()).and_then(|_| {
-        drop(file);
-        fs::rename(&tmp, path)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(result?)
+struct McpPatch {
+    path: PathBuf,
+    original: Option<String>,
+    updated: String,
 }
 
-/// Safely merge a single entry into `<client>/mcp.json` under `mcpServers` without clobbering
-/// any existing MCP servers or other top-level fields.
-fn merge_mcp_json(
-    mcp_path: &PathBuf,
-    server_name: &str,
-    entry: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let mut root: serde_json::Value = if mcp_path.exists() {
-        let raw = fs::read_to_string(mcp_path)?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(trimmed).map_err(|e| {
-                anyhow::anyhow!(
-                    "existing {} contains invalid JSON (refusing to overwrite): line {}, col {}",
-                    mcp_path.display(),
-                    e.line(),
-                    e.column()
-                )
-            })?
+fn read_mcp_config(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(meta) if !meta.is_file() => bail!("refusing to replace non-regular {}", path.display()),
+        Ok(_) => Ok(Some(fs::read_to_string(path)?)),
+    }
+}
+
+impl McpPatch {
+    fn backup(&self) -> Result<()> {
+        let Some(original) = &self.original else {
+            return Ok(());
+        };
+        if original == &self.updated {
+            return Ok(());
         }
-    } else {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for n in 0u64.. {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(".bak");
+            if n != 0 {
+                name.push(format!(".{n}"));
+            }
+            let mut file = match options.open(&name) {
+                Ok(file) => file,
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&name)?.is_file() =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e).context("cannot create MCP configuration backup"),
+            };
+            let result = file
+                .write_all(original.as_bytes())
+                .and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(e) = result {
+                let _ = fs::remove_file(&name);
+                return Err(e).context("cannot save MCP configuration backup");
+            }
+            return Ok(());
+        }
+        bail!("no available MCP configuration backup name")
+    }
+
+    fn apply(&self) -> Result<()> {
+        if self.original != read_mcp_config(&self.path)? {
+            bail!(
+                "{} changed during installation; please retry",
+                self.path.display()
+            );
+        }
+        if self.original.as_ref() != Some(&self.updated) {
+            builder::atomic_write_durable(&self.path, &self.updated)?;
+        }
+        Ok(())
+    }
+}
+
+/// Merge the server without replacing unrelated MCP servers or top-level fields.
+fn prepare_mcp_json(mcp_path: PathBuf, entry: &serde_json::Value) -> Result<McpPatch> {
+    let original = read_mcp_config(&mcp_path)?;
+    let trimmed = original.as_deref().unwrap_or_default().trim();
+    let mut root: serde_json::Value = if trimmed.is_empty() {
         serde_json::json!({})
+    } else {
+        serde_json::from_str(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "existing {} contains invalid JSON (refusing to overwrite): line {}, col {}",
+                mcp_path.display(),
+                e.line(),
+                e.column()
+            )
+        })?
     };
     let Some(obj) = root.as_object_mut() else {
         bail!("existing {} root must be a JSON object", mcp_path.display());
@@ -1702,8 +1740,17 @@ fn merge_mcp_json(
             mcp_path.display()
         );
     };
-    servers.insert(server_name.to_string(), entry.clone());
-    Ok(root)
+    let updated = if servers.get("engram") == Some(entry) {
+        original.clone().unwrap_or_default()
+    } else {
+        servers.insert("engram".to_owned(), entry.clone());
+        serde_json::to_string_pretty(&root)?
+    };
+    Ok(McpPatch {
+        path: mcp_path,
+        original,
+        updated,
+    })
 }
 
 fn print_build_summary(s: &engram::model::BuildSummary) -> Result<()> {
@@ -1713,7 +1760,7 @@ fn print_build_summary(s: &engram::model::BuildSummary) -> Result<()> {
     ))?;
     if s.files_appended > 0 {
         writeln_stdout(&format!(
-            "追加解析 {} 个 Codex 日志，已校验并跳过重复解码 {} 字节",
+            "追加解析 {} 个日志文件，已校验并跳过重复解码 {} 字节",
             s.files_appended, s.jsonl_bytes_reused
         ))?;
     }

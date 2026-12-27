@@ -6,35 +6,26 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Test & Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Windows remains in CI, but is not a release target pending validation.
       matrix:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
-            bin: engram
           - os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: engram
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            bin: engram
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            bin: engram.exe
 
     steps:
       - name: Checkout
@@ -44,48 +35,60 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run integration & unit tests
+        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+
+      - name: Verify embedded tokenizer models
+        if: runner.os == 'Linux'
+        run: python3 verify/repack.py
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package archive (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Check version and smoke test the release binary
+        shell: bash
+        run: |
+          binary="./target/${{ matrix.target }}/release/engram"
+          test "$("$binary" --version)" = "engram ${GITHUB_REF_NAME#v}"
+          "$binary" bench --sessions 100
+
+      - name: Package verified archive
         shell: bash
         run: |
           STAGE="engram-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "${STAGE}/references"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          mkdir "${STAGE}" "${STAGE}/references"
+          cp "target/${{ matrix.target }}/release/engram" "${STAGE}/"
           cp README.md LICENSE SKILL.md "${STAGE}/"
           cp references/*.md "${STAGE}/references/"
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          COPYFILE_DISABLE=1 tar -czf "${STAGE}.tar.gz" "${STAGE}"
           echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
-
-      - name: Package archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $stage = "engram-$env:GITHUB_REF_NAME-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$stage\references" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "$stage\"
-          Copy-Item README.md, LICENSE, SKILL.md "$stage\"
-          Copy-Item references\*.md "$stage\references\"
-          Compress-Archive -Path "$stage" -DestinationPath "$stage.zip"
-          Add-Content -Path $env:GITHUB_ENV -Value "ASSET=$stage.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET }}
           path: ${{ env.ASSET }}
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -96,13 +99,21 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum * > SHA256SUMS.txt
+        shell: bash
+        run: |
+          targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu)
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq "${#targets[@]}"
+          for target in "${targets[@]}"; do
+            test -s "engram-${GITHUB_REF_NAME}-${target}.tar.gz"
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Engram ${GITHUB_REF_NAME}" \
             --generate-notes

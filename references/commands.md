@@ -4,14 +4,16 @@
 
 用 `engram probe --json` 查看实际解析的 `coverage`。它与 `engram report --json`、MCP `engram_status` 都提供未支持压缩日志的 `unsupported_logs` 汇总，详见[日志覆盖](./clients.md#日志覆盖)。
 
-本页适用于 Engram 2.7.2。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
+本页适用于 Engram 2.7.3。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
 
 全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认[原始来源](./clients.md)可用，执行备份和升级预检。核对结果后，沿用原配置运行 `engram build` 和 `engram lint`。数据库升级到 schema 5 时先在临时目录建库，成功后备份旧库并切换。遇到来源离线、解析失败或删除保护时，先排查原因再重试。
 
 ```bash
 engram backup ~/engram-backup                # 整库备份到新目录
-engram upgrade-check                         # 隔离预演，核对 ready 和差异
 engram restore ~/engram-backup --to ~/engram-restored  # 校验后恢复到新目录
+engram --kb ~/engram-restored upgrade-check  # 临时副本预演，核对 ready 和差异
+engram --kb ~/engram-restored build --json   # 预检通过后更新测试库
+engram --kb ~/engram-restored lint --json    # 核对测试库中的归档和疑似凭据
 engram probe --json                          # 查看来源、会话数和超限跳过的文件
 engram init                                  # 初始化配置、首次建库并打印 MCP 接入片段
 engram install workbuddy --dry-run           # 预览安装，也可选 codebuddy
@@ -27,8 +29,10 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 ```
 
 - `install dsh` 也可写作 `install deepseek-harness`。去掉 `--dry-run` 执行安装。`install all` 只包含 WorkBuddy 和 CodeBuddy。
+- `install workbuddy` 和 `install codebuddy` 修改已有 `mcp.json` 前先写 `mcp.json.bak`。保留既有备份，后续按 `.bak.1`、`.bak.2` 递增。配置未变化时不重复备份，备份失败时不覆盖原配置。
 - `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
 - `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
+- 从 2.7.2 升级到 2.7.3 沿用 SQLite 结构版本 5。确认原始日志完整且在线，用旧版备份，用新版恢复到测试库。`upgrade-check` 在临时副本上运行，不更新指定的库。核对 `ready`、会话差异和警告后，再对测试库执行 `build` 和 `lint --json`。首次构建会按新规则重新扫描相邻凭据和手机号。旧备份不会随构建更新，离线来源和无标签引用中的明文也可能保留。验证通过后再更新正式库，同步各客户端 Skill 和 references，重启 MCP。
 - 从 2.0.x 升到 2.1.0 沿用 SQLite 结构版本 5。运行普通的 `engram build` 即可补解析旧版收录的 Antigravity 记录。首次标记[通用对话](#手工指定会话所属项目)前，请保留升级前的备份。
 - 从 2.3.0 升到 2.6.0 仍沿用 SQLite 结构版本 5。更新分词器后，首次 `build` 会刷新全文索引和聚类缓存。先用旧版备份，再用新版预检，确认 `ready` 为真且会话差异符合预期后再切换。
 - 从 2.1.0 升到 2.3.0 可以沿用已有索引和记忆，SQLite 结构版本仍为 5。脚本读取 `memory suggest` 时请留意新增字段和排序变化。使用 2.2.0 开发版的用户也可直接升级。
@@ -514,7 +518,7 @@ CLI 可加 `--profile --json`。预算不足时按 `min_tokens` 提高预算，�
 
 ### 管理个人标记
 
-个人标记只影响待办清单，保留原有的历史状态和引用。MCP 只读。由用户明确选定事项和操作后，用 CLI 写入标记。完整 ID 也可从[单项历史](#展开单个事项)或操作回执中取得。先执行 `engram inbox --cwd /work/reader --view all --json`，核对证据并把目标事项的 `item_id` 赋给 `id`。
+个人标记只影响待办清单，保留原有的历史状态和引用。MCP 不能修改标记。由用户明确选定事项和操作后，用 CLI 写入标记。完整 ID 也可从[单项历史](#展开单个事项)或操作回执中取得。先执行 `engram inbox --cwd /work/reader --view all --json`，核对证据并把目标事项的 `item_id` 赋给 `id`。
 
 | 操作 | CLI 示例 |
 |---|---|
@@ -548,7 +552,7 @@ CLI 可加 `--profile --json`。预算不足时按 `min_tokens` 提高预算，�
 
 ### 查看待办变化
 
-`engram inbox --since-last` 等同于 `engram inbox --view changes`，两种写法任选一种。MCP 用 `engram_inbox(cwd="/work/reader", view="changes")`，只读。可配合 `--state` 筛选历史状态，例如用 `--state verified` 查看新增的验证通过记录。按[分页规则](#逐页查看证据)续查。查询、翻页和切换视图都不会保存进度。
+`engram inbox --since-last` 等同于 `engram inbox --view changes`，两种写法任选一种。MCP 用 `engram_inbox(cwd="/work/reader", view="changes")`。可配合 `--state` 筛选历史状态，例如用 `--state verified` 查看新增的验证通过记录。按[分页规则](#逐页查看证据)续查。查询、翻页和切换视图都不会保存进度。
 
 ```bash
 engram inbox --cwd /work/reader --since-last --json
@@ -591,7 +595,7 @@ engram inbox --cwd /work/reader --catch-up --cursor "$cursor" --json
 engram inbox --cwd /work/reader --catch-up --reason user_update --json
 ```
 
-查询时，`--catch-up` 和 `--reason` 都会自动选择变化视图。可显式加 `--since-last` 或 `--view changes`，不能与其他视图同用。MCP 中的 `catch_up=true` 和 `reason` 遵循相同规则，例如 `engram_inbox(cwd="/work/reader", catch_up=true, reason="user_update")`。`engram_inbox` 始终只读。
+查询时，`--catch-up` 和 `--reason` 都会自动选择变化视图。可显式加 `--since-last` 或 `--view changes`，不能与其他视图同用。MCP 中的 `catch_up=true` 和 `reason` 遵循相同规则，例如 `engram_inbox(cwd="/work/reader", catch_up=true, reason="user_update")`。`engram_inbox` 不会修改检查点。
 
 Engram 保留近期窗口，只补查同一范围内指纹新增或变化的较早会话。按 `--limit` 分批读取会话，合并各批证据并判断状态。完整清单按事项分页，同一事项的证据不会拆开。[展开单个事项](#展开单个事项)后按证据分页。例如检查点的 `--limit` 为 3 时，补查会保留最近 3 个会话，再每批读取至多 3 个发生变化的较早会话。完整清单每页可以显示多个事项。翻页时按[分页规则](#逐页查看证据)继续使用原参数。
 
@@ -1059,18 +1063,20 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 
 ## MCP 工具（`engram mcp`）
 
+`engram_recall`、`engram_context`（含 `brief=false`）、`engram_decisions` 和 `engram_inbox` 必须用项目根目录绝对路径或已配置的别名作为 `cwd`。传 `.`、相对目录或未配置的短名称会在自动刷新前返回 `-32602`。`engram_search` 仍允许路径片段，省略 `cwd` 时跨项目检索。
+
 | 工具名 | 参数与返回内容 |
 |---|---|
 | `engram_status` | 无参数。返回 `server_version`、`skill_bundle`、`gate`、`has_unindexed_changes`、`health`、统计与客户端来源 |
 | `engram_refresh` | 默认增量刷新，`force=true` 强制重建。每批 JSON-RPC 请求最多刷新一次，含休眠时的自动刷新 |
 | `engram_recall` | 首选项目入口。必填 `cwd`，可选 `query`、`intent`、`role`、`max_tokens`、`force_gate`、`measure`、`if_known`。省略问题时接续项目。带 `role` 时须提供 `query`，意图限 `auto` 或 `search` |
-| `engram_context` | 必填 `cwd`，建议传项目绝对路径。可选 `brief`、`query`、`limit`（默认 3，1–8）、`since`、`agent`、`max_tokens`、`force_gate`、`measure`、`if_known` |
-| `engram_inbox` | 必填 `cwd`。可选 [`query`](#按关键词查找待办)、`all_terms`、`any_term`、`summary`、`compact`、`show_ids`、`item`、`view`（含 [`changes`](#查看待办变化)）、`catch_up`、`reason`、`state`、`deep`、`cursor`、`limit`（近期会话数，1–64，补查时也控制每批读取的会话数）、`since`、`agent`、`max_tokens`、`force_gate`。只读返回[项目待办](#盘点项目待办)文本。用 `compact=true` [逐页浏览精简清单](#逐页浏览精简清单)，用 `item` [展开单个事项](#展开单个事项)，用 `summary=true` 查看[摘要](#查看项目待办摘要)。三种模式互斥，摘要不传 `cursor` |
+| `engram_context` | 必填 `cwd`。可选 `brief`、`query`、`limit`（默认 3，1–8）、`since`、`agent`、`max_tokens`、`force_gate`、`measure`、`if_known` |
+| `engram_inbox` | 必填 `cwd`。可选 [`query`](#按关键词查找待办)、`all_terms`、`any_term`、`summary`、`compact`、`show_ids`、`item`、`view`（含 [`changes`](#查看待办变化)）、`catch_up`、`reason`、`state`、`deep`、`cursor`、`limit`（近期会话数，1–64，补查时也控制每批读取的会话数）、`since`、`agent`、`max_tokens`、`force_gate`。返回[项目待办](#盘点项目待办)文本。用 `compact=true` [逐页浏览精简清单](#逐页浏览精简清单)，用 `item` [展开单个事项](#展开单个事项)，用 `summary=true` 查看[摘要](#查看项目待办摘要)。三种模式互斥，摘要不传 `cursor` |
 | `engram_decisions` | 必填 `cwd` 和 `query`。可选 `overview`、`by_day`、`kind`、`kinds`、`status`、`deep`、`cursor`、`limit`（候选会话数，1–12）、`since`、`before`、`agent`、`max_tokens`、`force_gate`。传 `overview=true` [查看分类概览](#查看决策证据分类概览)，再加 `by_day=true` 可[按日统计](#按日查看决策证据)。传 `kind` 或 `kinds` [按类型回查](#按类型回查决策证据)，或传 `status=true` [按事项查看历史状态](#按事项查看历史状态)。均可配合 `deep=true` [深度追溯](#追溯项目决策)。仅时间线和概览接受 [截止日期](#限定决策证据的日期范围) `before`。仅时间线和状态视图用 `cursor` [续查](#逐页查看证据)。返回文本 |
-| `engram_search` | 必填 `query`。支持 `role`（`prompt` 或 `assistant`）、`since`、`agent`、`cwd`、`tag`、`limit`（1–20，默认 1 条预览，多条用详细列表）、`offset`（0–500，超出范围返回参数错误）和 `use_synonyms` |
+| `engram_search` | 必填 `query`。支持 `role`（`prompt` 或 `assistant`）、`since`、`agent`、`cwd`、`tag`、`limit`（1–20，默认 1 条预览，多条用详细列表）、`offset`（0–500，超出范围返回参数错误）、`use_synonyms` 和 `force_gate` |
 | `engram_show` | 必填 `session_id`。支持 `mode`、`max_tokens`、`force_gate`。用 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
-| `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens` 和 `force_full` |
-| `engram_related` | 必填 `entity`。可传 `limit`（1–50）控制关联数 |
+| `engram_read_topic` | 必填 `topic`。支持 `filter_query`、`max_tokens`、`force_full` 和 `force_gate` |
+| `engram_related` | 必填 `entity`。可传 `limit`（1–50，默认 10）控制关联数，也支持 `force_gate` |
 
 接续项目时用 `engram_context(cwd="/work/reader", query="登录态 崩溃")`。若只知道来源客户端，可用 `engram_search(query="SQLite", agent="dsh")` 检索 DeepSeek Harness 会话。需要更多结果且有下一页提示时，用 `engram_search(query="SQLite", agent="dsh", offset=1, limit=4)` 续查。需要上下文时，把命中的会话 ID 传给 `engram_show(session_id="dsh:example", mode="timeline", query="SQLite", max_tokens=1200)`。
 
@@ -1103,21 +1109,30 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 
 CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输出预算。该参数无法恢复归档时裁掉的内容。
 
-`engram_status` 只读状态。`has_unindexed_changes` 为真时，已启用的库可用 `engram_refresh` 更新。休眠中的库若出现 `wake_hint`，下一次项目接续、待办盘点、决策追溯、检索、展开会话、读取主题或查询关联会尝试刷新并重算门禁。仍休眠时停止读取。
+成功刷新或查到关联时，MCP 返回的 `content[0].text` 保持完整 JSON。超预算时按以下规则省略内容。
 
-仅在用户明确要求时用 `--force-gate` 或 `force_gate=true` 跳过本次休眠判断。门禁缺失或损坏时，先执行 `engram build` 或 `engram_refresh`。
+- `engram_refresh` 返回对象，预算 2,000 Token，最多保留前 10 条完整警告。省略时 `warnings_omitted` 表示未显示的警告条数。若去掉所有警告仍超预算，`gate` 只保留 `status`，并设置 `gate_details_omitted=true`。
+- `engram_related` 按排名返回数组，预算 2,500 Token，每条关联最多显示 8 个会话 ID。发生省略时，工具结果的 `_meta.engram.edges_omitted` 统计本次 `limit` 范围内未显示的关联条数，`_meta.engram.sessions_omitted` 统计未显示的会话引用次数，含整条关联被省略的情况。不同关联中重复的 ID 分别计数。
+
+`engram_status` 不刷新索引。`has_unindexed_changes` 为真时，已启用的库可用 `engram_refresh` 更新。休眠中的库若出现 `wake_hint`，下一次项目接续、待办盘点、决策追溯、检索、展开会话、读取主题或查询关联会尝试刷新并重算门禁。仍休眠时停止读取。
+
+自动刷新会写入本地知识库。`engram_recall`、`engram_decisions` 和 `engram_inbox` 的 `annotations.readOnlyHint` 均为 `false`。服务端每批 JSON-RPC 请求最多刷新一次。按 Skill 使用时，助手每次会话最多刷新一次。两项限制均计入自动刷新。
+
+仅在用户明确要求时用 `--force-gate` 或 `force_gate=true` 跳过本次休眠判断。调用 MCP 时建议省略未使用的可选参数。`force_gate` 传 `null` 时按 `false` 处理。门禁缺失或损坏时，先执行 `engram build` 或 `engram_refresh`。
 
 ### CLI 常见退出码
 
 | 退出码 | 含义 |
 |---|---|
 | 0 | 命令完成。检索成功但没有命中时，`hits` 为空 |
-| 1 | 执行失败，如显式配置不存在、基准质量检查未通过或 `eval --strict` 有题未通过 |
+| 1 | 执行失败，例如 `upgrade-check` 的 `ready` 为假，`probe` 或 `build` 中有显式来源因超限被全部跳过，显式配置不存在，基准质量检查未通过或 `eval --strict` 有题未通过 |
 | 2 | 命令行参数解析错误 |
 | 3 | 门禁仍在休眠 |
 | 4 | `show` 未找到唯一会话，或 `read-topic` 未找到主题 |
 | 5 | `lint` 或 `bench` 检出疑似凭据 |
 | 6 | 门禁未初始化或损坏，或 `lint`、`bench` 报告结构或 I/O 错误 |
+
+`probe` 返回 0 时仍可能有解析失败或跳过的文件。检查 `probe --json` 的 `coverage.failed`、`skipped_files` 和 `unsupported_logs`，再判断来源是否完整。
 
 ## `config.json` 完整配置项
 
@@ -1157,6 +1172,6 @@ CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输
 
 `codex_archived_sessions` 默认关闭，开启后将 `~/.codex/archived_sessions/` 加入默认来源。`sources_only` 为 `true` 时仅使用显式来源。普通会话目录中的压缩日志无需开启此选项，详见 [Codex 来源说明](./clients.md#codex)。
 
-`context` 和 `search` 的 `cwd` 过滤共用 `workspace_aliases`。上例中，`--cwd reader` 匹配两个目录及其子目录，`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。未配置别名的短名称按路径片段匹配，可能包含同名项目。
+CLI 的 `context` 和 `search` 共用 `workspace_aliases`。上例中，`--cwd reader` 匹配两个目录及其子目录，`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。未配置别名的短名称按路径片段匹配，可能包含同名项目。在 MCP 中，只有 `engram_search` 支持这种片段匹配。
 
 别名不能含路径分隔符，英文字母不区分大小写。每个别名至少配置一个绝对路径或 `~/` 开头的路径。上例中的 `reader` 有两个根目录，手工绑定时需选定其中一个具体路径。修改别名无需重建索引，重启常驻 MCP 服务以加载新配置。

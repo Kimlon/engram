@@ -557,6 +557,142 @@ fn incremental_equals_full_with_deletions_multisource_winner_and_unmanaged_wiki_
 }
 
 #[test]
+fn adjacent_values_share_one_boundary_for_redaction_collection_and_lint() {
+    for (category, values) in [
+        (
+            "api_key_aws",
+            (1..=4).map(|i| format!("AKIA{i:016}")).collect::<Vec<_>>(),
+        ),
+        (
+            "api_key_telegram",
+            (1..=4)
+                .map(|i| format!("9000000{i}:{}", "X".repeat(30)))
+                .collect(),
+        ),
+        (
+            "cn_phone",
+            (1..=4).map(|i| format!("1380000000{i}")).collect(),
+        ),
+    ] {
+        for sep in [",", " ", "\n", "，", "🦀", ", "] {
+            let original = values.join(sep);
+            let expected = if category == "cn_phone" {
+                (1..=4)
+                    .map(|i| format!("138****000{i}"))
+                    .collect::<Vec<_>>()
+                    .join(sep)
+            } else {
+                ["***"; 4].join(sep)
+            };
+            assert_eq!(Redactor::scan(&original), [format!("{category}×4")]);
+            assert_eq!(Redactor::redact_inplace(&original), expected);
+            assert_eq!(Redactor::redact_inplace(&expected), expected);
+            let mut r = Redactor::new();
+            r.collect(&original);
+            r.finalize();
+            if category != "cn_phone" {
+                assert_eq!(r.secret_count(), 4);
+                for value in &values {
+                    assert_eq!(r.redact(&format!("x{value}")), "x***");
+                }
+            }
+            assert!(r.scan_with_collected(&expected).is_empty());
+        }
+    }
+    // Preserve the exact identifier boundaries, including Unicode phone digits.
+    for text in [
+        "a13800000000",
+        "13800000000_",
+        "AKIA0000000000000000Z",
+        "xASIA0000000000000000",
+    ] {
+        assert_eq!(Redactor::redact_inplace(text), text);
+        assert!(Redactor::scan(text).is_empty());
+    }
+    assert_eq!(
+        Redactor::redact_inplace("13١٢٣٤٥٦٧٨٩，13١٢٣٤٥٦٧٨٩"),
+        "13١****٦٧٨٩，13١****٦٧٨٩"
+    );
+}
+
+#[test]
+fn adjacent_values_are_hidden_in_new_and_legacy_search_results() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let kb = dir.path().join("kb");
+    let log = dir.path().join("rollout-adjacent.jsonl");
+    let cfg = Config {
+        kb_root: kb.to_string_lossy().into_owned(),
+        sources_only: true,
+        sources: vec![SourceConfig {
+            agent: "codex".into(),
+            root: log.to_string_lossy().into_owned(),
+        }],
+        gate: GateConfig {
+            min_sessions: 1,
+            min_compression: 0.,
+            min_payoff: 0.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = dir.path().join("config.json");
+    cfg.save(Some(&config))?;
+    let first = format!("AKIA{:016}", 1);
+    let second = format!("ASIA{:016}", 2);
+    let reply = format!("最终决定，采用 {first},{second} 作为演示数据。");
+    write_codex_jsonl(
+        &log,
+        "adjacent",
+        "/demo",
+        1765000000,
+        &[("演示数据", &reply)],
+    );
+    let opts = BuildOptions::default();
+    let search = || -> anyhow::Result<()> {
+        for query in ["", "演示数据"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_engram"))
+                .env("HOME", dir.path())
+                .arg("--config")
+                .arg(&config)
+                .args(["search", query, "--json"])
+                .output()?;
+            assert!(out.status.success());
+            let value: Value = serde_json::from_slice(&out.stdout)?;
+            let text = value["hits"][0]["conclusions"][0]["text"].as_str().unwrap();
+            assert!(text.contains("***,***"));
+            assert!(!value.to_string().contains(&second));
+        }
+        Ok(())
+    };
+    assert_eq!(builder::run_build(&cfg, &kb, &opts)?.sessions_total, 1);
+    search()?;
+    assert_eq!(builder::run_lint(&kb)?.leak_count, 0);
+
+    // A v4 record has already masked the first value. Readers must protect the
+    // public result before the first refresh, which must also repair storage.
+    {
+        let db = Database::open(&kb)?;
+        let old = reply.replace(&first, "***");
+        db.conn
+            .execute("UPDATE source_records SET asst_json=json_array(?1)", [&old])?;
+        db.conn.execute(
+            "UPDATE sessions SET conclusions_json=json_set(conclusions_json,'$[0].text',?1)",
+            [&old],
+        )?;
+        db.set_meta("redact_rules_version", "4")?;
+    }
+    assert!(builder::run_lint(&kb)?.leak_count >= 2);
+    search()?;
+    let repaired = builder::run_build(&cfg, &kb, &opts)?;
+    assert_eq!(repaired.sessions_upserted, 1);
+    assert_eq!(builder::run_lint(&kb)?.leak_count, 0);
+    search()?;
+    assert_eq!(builder::run_build(&cfg, &kb, &opts)?.sessions_upserted, 0);
+    assert_eq!(builder::run_lint(&kb)?.leak_count, 0);
+    Ok(())
+}
+
+#[test]
 fn cross_batch_global_redaction_and_cwd_redaction_audited_by_lint() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");

@@ -1164,7 +1164,7 @@ fn item_parameters_are_read_only_and_exclusive_to_inbox() {
             assert_eq!(fields["item"]["type"], "string");
             assert_eq!(fields["show_ids"]["type"], "boolean");
             assert_eq!(fields["compact"]["type"], "boolean");
-            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
         } else {
             assert!(fields.get("item").is_none() && fields.get("show_ids").is_none());
             assert!(fields.get("compact").is_none());

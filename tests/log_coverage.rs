@@ -272,3 +272,130 @@ fn unsupported_replacement_cannot_retire_history_even_on_force() {
         assert_eq!(run(home, "report")["sessions"], 1);
     }
 }
+
+#[test]
+fn opencode_skips_the_whole_source_when_a_json_member_is_too_large() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    config(home, &[("opencode", "storage"), ("codex", "code")]);
+    write(home, "code/rollout-main.jsonl", ROLLOUT);
+    let messages = home.join("storage/message");
+    let prompt = r#"{"role":"user","content":"preserve this prompt"}"#;
+    let first = "storage/message/one/01.json";
+    let second = "storage/message/one/02.json";
+    write(home, first, prompt);
+    write(
+        home,
+        second,
+        r#"{"role":"assistant","content":"preserve this answer"}"#,
+    );
+    assert_eq!(run(home, "build")["sessions_total"], 2);
+
+    let limit = 32 * 1024 * 1024;
+    let mut large = prompt.as_bytes().to_vec();
+    large.resize(limit + 1, b' ');
+    write(home, second, &large);
+    let out = cli(home).args(["probe", "--json"]).output().unwrap();
+    let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{probe}");
+    assert_eq!(probe["total_sessions"], 1);
+    assert_eq!(probe["skipped_files"][0]["path"], json!(home.join(second)));
+    assert_eq!(probe["skipped_files"][0]["limit_bytes"], limit);
+    assert_eq!(probe["skipped_files"][0]["size_bytes"], limit + 1);
+    assert_eq!(
+        probe["explicit_roots_all_skipped"],
+        json!([home.join("storage")])
+    );
+    assert!(engram::adapters::parse_opencode_dir(&messages).is_err());
+    for args in [vec!["build"], vec!["build", "--force"]] {
+        assert!(!cli(home).args(args).output().unwrap().status.success());
+        let db = engram::db::Database::open_readonly(&home.join("kb")).unwrap();
+        let row = db
+            .load_winning_source_record("opencode:one")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.prompts, ["preserve this prompt"]);
+        assert_eq!(row.asst, ["preserve this answer"]);
+    }
+
+    // Both nested layouts and their metadata are read with the same cap.
+    for name in [
+        "storage/message/two/message/01.json",
+        "storage/message/two/info/title.json",
+        "storage/session/project/one.json",
+    ] {
+        let member = home.join(name);
+        fs::create_dir_all(member.parent().unwrap()).unwrap();
+        fs::rename(home.join(second), &member).unwrap();
+        let out = cli(home).args(["probe", "--json"]).output().unwrap();
+        let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(probe["skipped_files"][0]["path"], json!(member));
+        assert!(engram::adapters::parse_opencode_dir(&messages).is_err());
+        fs::rename(member, home.join(second)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_skips_default_directory_without_retiring_its_cached_session() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let run = |args: &[&str]| {
+        cli(home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    write(home, "config.json", r#"{"sources_only":false}"#);
+    let root = home.join(".local/share/opencode/storage/message/one/message/turns");
+    write(
+        &root,
+        "01.json",
+        r#"{"role":"user","content":"old prompt"}"#,
+    );
+    write(
+        &root,
+        "02.json",
+        r#"{"role":"assistant","content":"old answer"}"#,
+    );
+    let initial = run(&["build", "--json"]);
+    let info: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(info["sessions_total"], 1);
+
+    write(home, ".codex/sessions/rollout-main.jsonl", ROLLOUT);
+    fs::File::create(root.join("02.json"))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    let update = run(&["build", "--json"]);
+    let info: Value = serde_json::from_slice(&update.stdout).unwrap();
+    assert_eq!(info["sessions_total"], 2);
+    assert!(info["warnings"]
+        .to_string()
+        .contains("skipped oversized opencode"));
+    assert!(!run(&["build", "--force"]).status.success());
+    let db = engram::db::Database::open_readonly(&home.join("kb")).unwrap();
+    let row = db
+        .load_winning_source_record("opencode:one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.prompts, ["old prompt"]);
+    assert_eq!(row.asst, ["old answer"]);
+    drop(db);
+
+    // A recovered nested message alone must invalidate the old directory cache.
+    write(
+        &root,
+        "02.json",
+        r#"{"role":"assistant","content":"recovered answer"}"#,
+    );
+    assert!(run(&["build"]).status.success());
+    let db = engram::db::Database::open_readonly(&home.join("kb")).unwrap();
+    let row = db
+        .load_winning_source_record("opencode:one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.asst, ["recovered answer"]);
+}

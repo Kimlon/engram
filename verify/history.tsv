@@ -497,3 +497,38 @@ ts	id	event	commit	hash	note	result
 2026-12-27T05:02:14Z	snapshots	run	3e803f2	7d5c1fa82f06c007	exit 0, 7.6 s	holds
 2026-12-27T05:06:50Z	snapshots	mutate	3e803f2	7d5c1fa82f06c007	killed 34, survived 0, invalid 0. 34 planted. Report in verify/mutation/snapshots.txt	killed 34 of 34
 2026-12-27T05:06:50Z	snapshots	sync	3e803f2	7d5c1fa82f06c007	Reviewed byte-identical retention, hard-link isolation across generations, rollback before publishing, linked paths, exact monthly inventories, repeated tokens and identifier boundaries. Also reviewed the deferred mapping on quiet readers, the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-27T15:33:29Z	answer	run	f6099f8	3325115294cdfe3e	exit 0, 2 s	holds
+2026-12-27T15:33:31Z	memory	run	f6099f8	3a98a0dc2438f433	exit 0, 1.8 s	holds
+2026-12-27T15:33:32Z	owners	run	f6099f8	ab1b18c51487a95f	exit 0, 1.6 s	holds
+2026-12-27T15:33:34Z	net	run	f6099f8	94ea0a3e20b35e7e	exit 0, 0.9 s	holds
+2026-12-27T15:33:35Z	scope	run	f6099f8	e364c8bdc9532337	exit 0, 1.7 s	holds
+2026-12-27T15:33:37Z	quotes	run	f6099f8	b91a5e8cbe97f1da	exit 0, 2.8 s	holds
+2026-12-27T15:33:39Z	bundle	run	f6099f8	637e710eacaae8c3	exit 0, 1.5 s	holds
+2026-12-27T15:33:41Z	compatibility	run	f6099f8	86d5994d40ab2267	exit 0, 23.3 s	holds
+2026-12-27T15:34:04Z	packed	run	f6099f8	7f95c3e10e660fc5	exit 0, 11.4 s	holds
+2026-12-27T15:34:16Z	transcripts	run	f6099f8	b2bbb15f3618b931	exit 0, 3.6 s	holds
+2026-12-27T15:34:19Z	snapshots	run	f6099f8	deda762a4643873b	exit 0, 9.7 s	holds
+2026-12-27T15:34:29Z	ranking	run	f6099f8	38fb6e14ca308a6b	exit 0, 2.2 s	holds
+2026-12-27T15:34:31Z	interfaces	run	f6099f8	570c5eb6857c6e50	exit 0, 2.3 s	holds
+2026-12-27T15:34:33Z	models	run	f6099f8	e9357de2297b3c8e	exit 0, 9.1 s	holds
+2026-12-27T15:34:42Z	bounds	run	f6099f8	3a92b58ed5b734ea	exit 0, 2.1 s	holds
+2026-12-27T15:34:44Z	inventory	run	f6099f8	a4a45b1cc2927a06	exit 0, 0.7 s	holds
+2026-12-27T15:34:45Z	frequencies	run	f6099f8	402ac646906b7601	exit 0, 1.7 s	holds
+2026-12-27T15:34:47Z	extraction	run	f6099f8	6100ab66cde3388c	exit 0, 0.1 s	holds
+2026-12-27T15:34:47Z	shortproof	run	f6099f8	bb7e5c9ebffd2c95	exit 0, 0.8 s	holds
+2026-12-27T15:35:31Z	answer	sync	f6099f8	3325115294cdfe3e	Reviewed project validation before recall or refresh, alias resolution, null force_gate and the unchanged fingerprint path.	holds
+2026-12-27T15:35:31Z	owners	sync	f6099f8	ab1b18c51487a95f	Reviewed checks on Codex state and companion databases before any thread or directory metadata can be used.	holds
+2026-12-27T15:35:32Z	net	sync	f6099f8	94ea0a3e20b35e7e	Reviewed the CLI install and build-output changes against the untouched savings and replay accounting path.	holds
+2026-12-27T15:35:32Z	quotes	sync	f6099f8	b91a5e8cbe97f1da	Reviewed the final redaction of search conclusions after ranking. Snippet selection, message positions and references are preserved.	holds
+2026-12-27T15:35:32Z	bundle	sync	f6099f8	637e710eacaae8c3	Reviewed the MCP tool declarations alongside the embedded Skill and references and their client drift checks.	holds
+2026-12-27T15:35:32Z	compatibility	sync	f6099f8	86d5994d40ab2267	Reviewed schema 5 opens, journal handling, the rule 5 refresh, protected writes and configuration backup failure paths.	holds
+2026-12-27T15:35:33Z	packed	sync	f6099f8	7f95c3e10e660fc5	Reviewed the new shared-boundary matcher, escaped variants, rule version and cached source re-redaction across refreshes.	holds
+2026-12-27T15:35:33Z	transcripts	sync	f6099f8	b2bbb15f3618b931	Reviewed actual read limits, nested OpenCode signatures and preservation of archived messages when discovery skips an oversized file.	holds
+2026-12-27T15:35:33Z	snapshots	sync	f6099f8	deda762a4643873b	Reviewed writer and reader locks, shared inodes, managed wiki preflight and cleanup, retained snapshots and atomic write failure recovery.	holds
+2026-12-27T15:35:33Z	ranking	sync	f6099f8	38fb6e14ca308a6b	Reviewed the rule-driven reindex path and final conclusion masking. Projection selection and fallback ranking stay intact.	holds
+2026-12-27T15:35:34Z	interfaces	sync	f6099f8	570c5eb6857c6e50	Reviewed opt-in gates, project validation, compact tool descriptions, complete JSON omission counts and the benchmark output.	holds
+2026-12-27T15:35:34Z	bounds	sync	f6099f8	3a92b58ed5b734ea	Reviewed redaction at hit construction after candidate scoring. No score bound, paging or exclusion condition changed here.	holds
+2026-12-27T15:35:34Z	inventory	sync	f6099f8	a4a45b1cc2927a06	Reviewed document and SQLite size checks, nested cache invalidation, manifest checks, protected destination types and retry coverage.	holds
+2026-12-27T15:35:34Z	frequencies	sync	f6099f8	402ac646906b7601	Reviewed existing database setup and the refresh path. FTS votes, repair order and the frequency triggers are unchanged.	holds
+2026-12-27T15:35:34Z	extraction	sync	f6099f8	6100ab66cde3388c	Reviewed re-redaction of stored prompts and replies before winner resolution, including changes to adjacent values and Unicode boundaries.	holds
+2026-12-27T15:35:34Z	shortproof	sync	f6099f8	bb7e5c9ebffd2c95	Reviewed rule changes and index rebuild selection, preserving the existing substring filter and quote positions.	holds

@@ -1892,7 +1892,17 @@ fn session_to_hit(
         tokens: s.tokens,
         tags: s.tags,
         wiki_pages: s.wiki_pages,
-        conclusions: s.conclusions.into_iter().take(4).collect(),
+        // Old archives can be searched before the first refresh. JSON callers
+        // get these fields directly, without a final text-rendering pass.
+        conclusions: s
+            .conclusions
+            .into_iter()
+            .take(4)
+            .map(|mut c| {
+                c.text = Redactor::redact_owned(c.text);
+                c
+            })
+            .collect(),
         match_field,
         also_in_other_role: false,
         snippet: Redactor::redact_inplace(&snippet),

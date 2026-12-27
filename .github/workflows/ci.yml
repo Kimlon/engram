@@ -40,6 +40,10 @@ jobs:
       - name: Run integration & unit tests
         run: cargo test --locked --no-fail-fast
 
+      - name: Verify embedded tokenizer models
+        if: runner.os == 'Linux'
+        run: python3 verify/repack.py
+
       - name: Build release binary
         run: cargo build --release --locked
 

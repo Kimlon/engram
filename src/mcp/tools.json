@@ -5,7 +5,7 @@
     "project": {"type": "string", "minLength": 1, "description": "Absolute path or alias"},
     "role": {"type": "string"},
     "since": {"type": "string", "description": "e.g. 30d or YYYY-MM-DD"},
-    "gate": {"type": "boolean", "default": false, "description": "Bypass dormancy only on explicit user request"},
+    "gate": {"type": "boolean", "default": false, "description": "Dormant reads can refresh. Bypass only on explicit user request"},
     "cursor": {"type": "string", "minLength": 1, "description": "Copy exactly. Only max_tokens may change."},
     "kind": {"type": "string"}
   },
@@ -27,7 +27,7 @@
     {
       "name": "engram_recall",
       "description": "Start here for one project. Omit query to resume. Memory and resume fold rules linked to unchanged files. This does not verify test results. Role requires a query and auto or search intent.",
-      "annotations": {"readOnlyHint": true},
+      "annotations": {"readOnlyHint": false},
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -89,7 +89,7 @@
     {
       "name": "engram_decisions",
       "description": "Trace project history. Verify claims. Choose at most one of status, overview, kind or kinds.",
-      "annotations": {"readOnlyHint": true},
+      "annotations": {"readOnlyHint": false},
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -116,7 +116,7 @@
     {
       "name": "engram_inbox",
       "description": "Review project follow-ups and marks. Verify status. Choose at most one of compact, summary or item.",
-      "annotations": {"readOnlyHint": true},
+      "annotations": {"readOnlyHint": false},
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -9,7 +9,9 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**Engram 2.7.2** 加快建库、增量更新和常用词检索，缩小内置词典与程序体积，保留可独立阅读的 Markdown 快照。修复增量更新时跨会话引用可能漏脱敏的问题。已有归档请先看[升级步骤](#从旧版升级)。
+**Engram 2.7.3** 修复相邻凭据和手机号漏脱敏的问题，保护 `search --json` 返回的历史结论。MCP 项目查询会在刷新前核对项目范围。已有归档请先看[升级步骤](#从旧版升级)。
+
+2.7.2 加快建库、增量更新和常用词检索，缩小内置词典与程序体积，保留可独立阅读的 Markdown 快照。修复增量更新时跨会话引用可能漏脱敏的问题。
 
 2.7.1 改进中文问句检索。询问某个版本是否发布时，Engram 会核对版本和答复，优先展示较新的明确结果，包括撤回或失败。仍可通过引用展开原文。[查看检索说明](./references/commands.md#跨客户端检索与展开)
 
@@ -134,10 +136,10 @@ engram search "SQLITE_BUSY" --cwd .
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x64 | 本版暂未验证，建议暂缓升级 |
 
-以下以 2.7.2 的 macOS Apple Silicon 包为例。请按实际下载的版本和平台替换文件名，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
+以下以 macOS Apple Silicon 版 2.7.3 的文件名为例。请以发布页实际提供的版本和平台为准，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.7.2-aarch64-apple-darwin.tar.gz
+archive=engram-v2.7.3-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -153,7 +155,7 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.2`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.3`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
 cargo build --release --locked
@@ -172,6 +174,17 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.7.2 升级到 2.7.3
+
+SQLite 结构版本仍为 5。旧版处理仅隔一个逗号、空格或换行的多个 AWS 访问密钥 ID、Telegram 机器人令牌或中国大陆手机号时，可能漏掉后一个值。新版读取旧库时会对 `search --json` 的结论再次脱敏。**仅替换程序不会改写已有归档。**
+
+1. 保留旧程序、配置和原始日志，确认来源完整且在线。用旧版 `engram backup <新目录>` 备份，在新版程序所在目录执行 `./engram restore <备份目录> --to <测试库>`，恢复到另一个新目录。自定义配置时各步传入相同的 `--config`，备份和正式升级时用 `--kb` 指向正式库。
+2. 执行 `./engram --kb <测试库> upgrade-check`。它在临时副本上预演，测试库本身不会更新。确认 `ready` 为真且会话差异符合预期，再依次执行 `./engram --kb <测试库> build --json` 和 `./engram --kb <测试库> lint --json`。首次构建会按新规则重新扫描并更新归档。核对构建警告、疑似凭据和相关快照。
+3. 如果来源缺失、超限或预检未通过，先核对 `engram probe --json` 和原始日志，不要自动加 `--allow-prune`。旧备份不会随构建更新，离线来源和无标签引用中的明文也可能保留。即使 `lint` 未检出，也要妥善保管知识库和备份。
+4. 核对测试库后，更新正式 CLI，在正式库上执行 `engram build --json` 和 `engram lint --json`。同步各客户端的 `SKILL.md` 和 `references/`，重启 MCP 并[核对版本](./references/clients.md#核对客户端版本)。
+
+**首次升级建议使用普通 `build`。** 直接运行 `build --force` 会把重建前的索引保存在 `_system/engram.db.bak`，其中可能仍有旧版漏掉的明文。`lint` 也会检查这个文件。如果报告只指向该备份，请将它按敏感数据保管，确认回滚需求后再决定如何处理。
 
 ### 从 2.7.1 升级到 2.7.2
 
@@ -273,7 +286,7 @@ engram search "SQLite" --since 90d
 
 ### 1. WorkBuddy Desktop / CodeBuddy CLI（一条命令搞定）
 
-Engram 内置了 WorkBuddy / CodeBuddy 一键安装器（自动安装嵌入的 Skill + 备份并无损合并 `mcp.json`）：
+安装器会写入内嵌的 Skill，并将 Engram 合并到 `mcp.json`。修改已有配置前会先保存 `mcp.json.bak`。已有备份会保留，后续依次使用 `mcp.json.bak.1`、`mcp.json.bak.2` 等。配置未变化时不重复备份，备份失败时不覆盖原配置。
 
 ```bash
 # 先预览计划（零写入）
@@ -640,7 +653,7 @@ Antigravity 会话声明了唯一、明确的项目目录时，建库会读取�
 
 ### MCP 工具一览（`engram mcp`）
 
-项目接续、待办和决策查询都要传 `cwd`。建议用项目绝对路径或别名，避免误用 MCP 服务的启动目录。各工具的可选参数见 [MCP 工具速查](./references/commands.md#mcp-工具engram-mcp)。
+`engram_recall`、`engram_context`、`engram_inbox` 和 `engram_decisions` 的 `cwd` 必须传项目绝对路径或已配置的别名。传 `.` 或未配置的短名称会返回参数错误。`engram_search` 仍支持路径片段。各工具的可选参数见 [MCP 工具速查](./references/commands.md#mcp-工具engram-mcp)。
 
 | 工具名 | 用途 |
 |---|---|
@@ -648,7 +661,7 @@ Antigravity 会话声明了唯一、明确的项目目录时，建库会读取�
 | `engram_refresh` | 增量刷新索引与多标签 Wiki。每批 JSON-RPC 请求最多刷新一次，含自动刷新 |
 | `engram_recall` | 省略 `query` 接续项目，传入问题自动选择查询，也可用 `intent` 指定。带 `role` 时按发言人检索 |
 | `engram_context` | 用 `brief=true` 汇总多条会话，可按 `query`、`since`、`agent` 筛选 |
-| `engram_inbox` | 只读查看待办、个人标记和检查点以来的变化（`view="changes"`）。`summary` 看摘要，`compact` 看精简清单，`item` 展开单项，三者互斥 |
+| `engram_inbox` | 查看待办、个人标记和检查点以来的变化（`view="changes"`）。`summary` 看摘要，`compact` 看精简清单，`item` 展开单项，三者互斥 |
 | `engram_decisions` | 用 `query` 指定主题，按需选 `overview` 看分类概览、`kind` 或 `kinds` 筛选类型、`status` 看历史状态 |
 | `engram_search` | 按 `query` 检索，可用 `role` 限定发言人，省略 `cwd` 时跨项目。默认预览 1 条，用 `offset` 和 `limit` 续查 |
 | `engram_show` | 传 `session_id` 和 `at` 精确回查，或在 `timeline` 和 `full` 模式下用 `query` 查找关键词 |
@@ -657,7 +670,7 @@ Antigravity 会话声明了唯一、明确的项目目录时，建库会读取�
 
 CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就能读到新目录，无需刷新或重启。MCP 没有修改绑定的工具。
 
-`engram_status` 只查询状态。若 `has_unindexed_changes` 为真，已启用的库可用 `engram_refresh` 更新。休眠中的库会在下次查询内容时尝试刷新并重算门禁，若仍在休眠，工具会说明原因。
+`engram_status` 不刷新索引。若 `has_unindexed_changes` 为真，已启用的库可用 `engram_refresh` 更新。休眠中的库有待索引变化时，下次查询可能自动刷新并写入本地知识库。按 Skill 使用时，每次会话最多刷新一次，自动刷新也计入。
 
 ---
 
@@ -688,7 +701,7 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
 }
 ```
 
-- `workspace_aliases` 把一个别名映射到一个或多个项目根目录，无需重建索引。上例中 `engram context --cwd reader` 会合并两个目录及其子目录的记录。`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。未配置别名的短名称按路径片段匹配，同名项目请用绝对路径。`workspace bind` 只能使用指向单个目录的别名。
+- `workspace_aliases` 把一个别名映射到一个或多个项目根目录，无需重建索引。上例中 `engram context --cwd reader` 会合并两个目录及其子目录的记录。`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。CLI 的 `context` 和 `search` 会把未配置别名的短名称按路径片段匹配，同名项目请用绝对路径。`workspace bind` 只能使用指向单个目录的别名。
 - `domain_words` 可添加项目名、内部框架或专有名词，防止中文分词器切碎。
 - `synonyms` 可添加业务同义词组，用中文名检索英文代码会话。
 - `ENGRAM_CONFIG` 指定配置文件。未显式指定配置时，`ENGRAM_KB` 可覆盖默认知识库目录。也可直接传 `--kb` 指定目录。
@@ -705,7 +718,7 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
 
 ### 工具与 Skill 的固定开销
 
-三个版本都提供 10 个 MCP 工具。2.1.0 在原有检索入口增加了发言人筛选。按 `o200k_base` 对同一版本的 `SKILL.md` 全文和 `tools/list` 返回的 `tools` 数组分别计数，数组使用 UTF-8 紧凑 JSON。
+下表仅记录 2.0.0、2.0.1 和 2.1.0 的历史测量结果。三个版本都提供 10 个 MCP 工具。2.1.0 在原有检索入口增加了发言人筛选。按 `o200k_base` 对同一版本的 `SKILL.md` 全文和 `tools/list` 返回的 `tools` 数组分别计数，数组使用 UTF-8 紧凑 JSON。
 
 | 完整加载一次 | 2.0.0 | 2.0.1 | 2.1.0 |
 | --- | ---: | ---: | ---: |
@@ -730,7 +743,7 @@ engram bench --sessions 10000   # 本机万级会话压力测试
 
 无命中检索单独统计一词和六词查询各三次的中位数，覆盖全文索引和子串回退。真实库的 `build --json` 还提供 `source_record_changes` 和 `secret_scan_bytes_reused`，便于区分会话写入、来源记录变更和脱敏扫描复用。字段口径见[命令速查](./references/commands.md#cli-命令)。
 
-增量脱敏会识别 JSON 中的 Unicode 转义、转义换行和不同写法的凭据字段。如果只有合并多段消息后才能识别某个值，下次扫描会重新解析该来源，确保其他会话中的引用也能遮盖。扫描缓存不保存明文凭据。新版会在下次扫描时重新核对旧缓存。零变更刷新不会改写已经归档的正文，单独的无标签引用也可能无法通过 `lint` 发现。若旧库可能含有未遮盖的内容，请先妥善保管备份并确认原始日志完整，再用新版从来源重建。
+增量脱敏会识别 JSON 中的 Unicode 转义、转义换行和不同写法的凭据字段。如果只有合并多段消息后才能识别某个值，下次扫描会重新解析该来源，确保其他会话中的引用也能遮盖。扫描缓存不保存明文凭据。脱敏规则升级后，首次构建会重新核对旧缓存。规则和来源都未变化时，日常刷新不会重复改写归档正文。单独的无标签引用可能无法通过 `lint` 发现，详见[升级步骤](#从旧版升级)。
 
 对至少有 64 个会话的归档，`build` 会为子串补查建立辅助索引。每组最多 64 个连续的文档编号共用一张约 4 KiB 的位图。位图只用于排除不可能命中的组，候选仍按原文和查询范围逐条核对。旧库可以直接检索，下一次构建时补建索引。库中至少有 16 组数据且校验完整时，还可以排除不存在的两个 ASCII 字符、单个三字节字符，以及部分带空格的助手引文。每组额外保存约 1.2 KiB 的位图和校验信息。缺少索引、校验失败或无法确定时，仍会按原有方式扫描。
 

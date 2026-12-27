@@ -176,17 +176,32 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let existed =
-            db_path.exists() && fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        let existed = db_path.try_exists()? && db_path.metadata()?.len() > 0;
+        let db = Self {
+            conn: Connection::open(db_path)
+                .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?,
+            path: db_path.to_path_buf(),
+        };
+        // Changing journal_mode already writes to the database. Reject a
+        // missing or old version before any setup of an existing archive.
+        if existed {
+            let version = db.get_meta("schema_version").context(
+                "cannot read archive schema version; run engram build to migrate safely",
+            )?;
+            if version.as_deref() != Some(SCHEMA_VERSION) {
+                bail!(
+                    "database schema version mismatch at {} (found {}, expected {SCHEMA_VERSION}); run `engram build` to migrate safely",
+                    db_path.display(), version.as_deref().unwrap_or("missing")
+                );
+            }
+        }
         // Set this only before the first write. Larger pages reduce overflow
         // for archived conversations, but waste space on small databases.
         // Never VACUUM or rewrite an existing archive to change its layout.
         if !existed && input_files >= 1024 {
-            conn.execute_batch("PRAGMA page_size = 16384;")?;
+            db.conn.execute_batch("PRAGMA page_size = 16384;")?;
         }
-        conn.execute_batch(
+        db.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA secure_delete = ON;
@@ -195,31 +210,6 @@ impl Database {
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
         )?;
-        let db = Self {
-            conn,
-            path: db_path.to_path_buf(),
-        };
-        if existed {
-            let has_meta: bool = db
-                .conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'",
-                    [],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if has_meta {
-                if let Some(ver) = db.get_meta("schema_version")? {
-                    if ver != SCHEMA_VERSION {
-                        bail!(
-                            "database schema version mismatch at {} (found {ver}, expected {SCHEMA_VERSION}); run `engram build` to migrate safely",
-                            db_path.display()
-                        );
-                    }
-                }
-            }
-        }
         db.init_schema_non_destructive()?;
         Ok(db)
     }
@@ -306,7 +296,7 @@ impl Database {
     }
 
     /// Strict read-only open for search/show/topics/related/stats/lint — zero write lock contention!
-    /// Falls back to `immutable=1` URI open if the database lives on read-only media where `-shm` cannot be created.
+    /// Only locked_reader may use immutable mode after confirming a quiet archive.
     pub fn open_readonly(kb_root: &Path) -> Result<Self> {
         let db_path = kb_root.join("_system").join("engram.db");
         Self::open_readonly_at_path(&db_path)
@@ -372,22 +362,19 @@ impl Database {
                 db_path.display()
             );
         }
-        let primary = Connection::open_with_flags(
+        // An open or setup error is not evidence of an immutable database.
+        // In particular, a WAL can still contain the latest committed pages.
+        let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        );
-        let conn = match primary {
-            Ok(c) => {
-                if c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
-                    .is_ok()
-                {
-                    c
-                } else {
-                    open_immutable_uri(db_path)?
-                }
-            }
-            Err(_) => open_immutable_uri(db_path)?,
-        };
+        )
+        .with_context(|| {
+            format!(
+                "failed to open archive database read-only at {}",
+                db_path.display()
+            )
+        })?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
         Ok(Self {
             conn,
             path: db_path.to_path_buf(),
@@ -2442,7 +2429,7 @@ fn open_immutable_uri(db_path: &Path) -> Result<Connection> {
             db_path.display()
         )
     })?;
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    conn.execute_batch("PRAGMA query_only = ON;")?;
     Ok(conn)
 }
 
@@ -2749,6 +2736,44 @@ pub fn chunk_text_slices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_refuses_an_unversioned_database_before_modifying_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("archive.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
+        drop(db);
+        let before = std::fs::read(&path)?;
+        assert!(Database::open_at_path(&path).is_err());
+        assert_eq!(std::fs::read(path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_read_requires_the_lock_and_no_journals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("_system/engram.db");
+        let without_lock = crate::builder::KbReadLock::acquire(root)?;
+        assert!(!without_lock.is_held());
+        Database::open(root)?.checkpoint_and_close()?;
+        assert!(Database::quiet_reader(&path, &without_lock)?.is_none());
+        let lock = crate::builder::KbReadLock::acquire(root)?;
+        assert!(Database::quiet_reader(&path, &lock)?.is_some());
+        for suffix in ["db-wal", "db-shm", "db-journal"] {
+            let sidecar = path.with_extension(suffix);
+            std::fs::write(&sidecar, [])?;
+            assert!(Database::quiet_reader(&path, &lock)?.is_none());
+            std::fs::remove_file(sidecar)?;
+        }
+        let writer = Database::open(root)?;
+        writer.set_meta("test_commit", "visible")?;
+        let (reader, immutable) = Database::locked_reader(root, &lock)?;
+        assert!(!immutable);
+        assert_eq!(reader.get_meta("test_commit")?.as_deref(), Some("visible"));
+        Ok(())
+    }
 
     #[test]
     fn view_batches_keep_sql_order_and_report_the_first_bad_field() -> Result<()> {

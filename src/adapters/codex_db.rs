@@ -1,9 +1,9 @@
 use super::{
     clean_text, is_boilerplate, make_session, open_sqlite_readonly_busy, update_range,
-    value_ref_to_f64, value_ref_to_string, ParseOutcome, MAX_SQLITE_BYTES,
+    value_ref_to_f64, value_ref_to_string, ParseOutcome,
 };
 use crate::model::{RawSession, Turn};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -72,11 +72,6 @@ fn codex_catalog(history: &Path) -> Result<HashMap<String, ThreadInfo>> {
     // Missing state is valid for older clients. An unreadable state or an unfamiliar
     // schema must not turn a previously excluded thread into a searchable session.
     for path in state_files(history)? {
-        let metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= MAX_SQLITE_BYTES,
-            "invalid Codex state file or size"
-        );
         let db = open_sqlite_readonly_busy(&path)?;
         let mut stmt = db
             .prepare("SELECT id, cwd, source FROM threads")

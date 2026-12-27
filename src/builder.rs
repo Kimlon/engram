@@ -74,6 +74,7 @@ impl KbLockGuard {
     pub(crate) fn acquire(kb_root: &Path) -> Result<Self> {
         let sys_dir = kb_root.join("_system");
         fs::create_dir_all(&sys_dir)?;
+        check_in_place_target(kb_root, "_system/build.lock")?;
         let lock_path = sys_dir.join("build.lock");
         let mut file = OpenOptions::new()
             .create(true)
@@ -112,6 +113,8 @@ impl KbReadLock {
     }
 
     pub fn acquire(kb_root: &Path) -> Result<Self> {
+        // Even a reader may create a missing lock on a writable archive.
+        check_in_place_target(kb_root, "_system/build.lock")?;
         let lock_path = kb_root.join("_system").join("build.lock");
         // On read-only media or before any build has created build.lock, proceed unlocked gracefully.
         let file = match OpenOptions::new().read(true).open(&lock_path) {
@@ -155,26 +158,36 @@ fn atomic_write_impl(path: &Path, content: &str, sync: bool) -> Result<()> {
     }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
     {
-        // A previous crash can leave a regular temporary file behind. Do
-        // not truncate it in place: it could also have another hard link.
-        let mut f = match File::create_new(&tmp) {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(&tmp)?.is_file() =>
-            {
-                fs::remove_file(&tmp)?;
-                File::create_new(&tmp)?
-            }
-            other => other?,
-        };
-        f.write_all(content.as_bytes())?;
-        if sync {
-            f.sync_all()?;
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    // Never truncate a leftover file in place. It may have another hard link.
+    let mut file = match options.open(&tmp) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&tmp)?.is_file() =>
+        {
+            fs::remove_file(&tmp)?;
+            options.open(&tmp)?
+        }
+        other => other?,
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        if sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 /// Fast atomic write (temp + rename) for regenerable markdown snapshots/wiki pages.
@@ -273,7 +286,7 @@ fn graph_unchanged(json: &str, graph: &EntityGraph) -> Result<bool> {
 }
 
 /// Durable fsync'd atomic write for critical state/metadata files (`manifest.json`, `gate.json`, `build.intent`).
-pub(crate) fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
+pub fn atomic_write_durable(path: &Path, content: &str) -> Result<()> {
     atomic_write_impl(path, content, true)
 }
 
@@ -304,9 +317,25 @@ fn check_promotion_target(kb_root: &Path, rel: &str) -> Result<()> {
     inspect_promotion_target(kb_root, rel).map(|_| ())
 }
 
+// Unlike files replaced by rename, a lock, database or journal may be
+// modified through its existing inode. Never do that to a shared file.
+fn check_in_place_target(kb_root: &Path, rel: &str) -> Result<()> {
+    if inspect_promotion_target(kb_root, rel)? == Destination::Shared {
+        bail!("refusing in-place changes to hard-linked file: {rel}");
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum Destination {
+    Missing,
+    Unique,
+    Shared,
+}
+
 /// A file shared with a previous generation must be replaced even if the
 /// bytes match. Use the metadata already read while checking each component.
-fn inspect_promotion_target(kb_root: &Path, rel: &str) -> Result<bool> {
+fn inspect_promotion_target(kb_root: &Path, rel: &str) -> Result<Destination> {
     let mut path = kb_root.to_path_buf();
     let mut parts = Path::new(rel).components().peekable();
     while let Some(part) = parts.next() {
@@ -319,16 +348,16 @@ fn inspect_promotion_target(kb_root: &Path, rel: &str) -> Result<bool> {
             Ok(m) if parts.peek().is_none() && m.is_file() => {
                 #[cfg(unix)]
                 if std::os::unix::fs::MetadataExt::nlink(&m) != 1 {
-                    return Ok(false);
+                    return Ok(Destination::Shared);
                 }
-                return Ok(true);
+                return Ok(Destination::Unique);
             }
             Ok(_) => bail!("unexpected staging destination type: {}", path.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
         }
     }
-    Ok(false)
+    Ok(Destination::Missing)
 }
 
 // A month which disappears from the new manifest is never visited by
@@ -475,7 +504,7 @@ fn stage_snapshots(
             for (clean, rel, _) in batch {
                 let raw = render_raw_snapshot(clean, redactor);
                 if let Some(kb) = published {
-                    if inspect_promotion_target(kb, rel)?
+                    if inspect_promotion_target(kb, rel)? == Destination::Unique
                         && read_snapshot(&kb.join(rel), raw.len(), &mut buffer)
                             == Some(raw.as_bytes())
                     {
@@ -506,7 +535,7 @@ fn check_retained_snapshots(root: &Path, retained: &RetainedSnapshots) -> Result
         .try_for_each(|batch| {
             let mut buffer = Vec::new();
             for &(rel, &(size, digest)) in batch {
-                let page = if inspect_promotion_target(root, rel)? {
+                let page = if inspect_promotion_target(root, rel)? == Destination::Unique {
                     read_snapshot(&root.join(rel), size, &mut buffer)
                 } else {
                     None
@@ -851,8 +880,17 @@ fn scan_file_for_secrets(
     {
         (adapters::MAX_JSONL_BYTES, adapters::MAX_JSONL_LINE_BYTES)
     } else {
-        // Single-line JSON exports may legitimately exceed the JSONL line cap.
-        (MAX_SECRET_SCAN_BYTES, MAX_SECRET_SCAN_BYTES as usize)
+        // Single-line documents may exceed the JSONL line cap, but must
+        // still obey the same byte limit as the parser after discovery.
+        let limit = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("md"))
+        {
+            adapters::MAX_JSON_BYTES
+        } else {
+            MAX_SECRET_SCAN_BYTES
+        };
+        (limit, limit as usize)
     };
     if meta.len() > file_limit {
         bail!(
@@ -1590,10 +1628,6 @@ fn check_discovered(
 }
 
 pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
-    fs::create_dir_all(kb_root.join("raw"))?;
-    fs::create_dir_all(kb_root.join("wiki"))?;
-    fs::create_dir_all(kb_root.join("_system"))?;
-
     // Serialize writers on this KB (and coordinate with shared readers/lint)
     let lock = KbLockGuard::acquire(kb_root)?;
     run_locked(cfg, kb_root, opts, &lock, None)
@@ -1614,6 +1648,24 @@ pub(crate) fn run_locked(
         timings_ms.insert(name.to_owned(), elapsed - previous_ms);
         previous_ms = elapsed;
     };
+    // Both ordinary builds and privacy rebuilds reach this point under
+    // the writer lock. Never clean or populate a redirected directory.
+    for name in ["raw", "wiki"] {
+        let dir = kb_root.join(name);
+        fs::create_dir_all(&dir)?;
+        anyhow::ensure!(
+            dir.symlink_metadata()?.is_dir(),
+            "expected a managed directory: {name}"
+        );
+    }
+    for rel in [
+        "_system/engram.db",
+        "_system/engram.db-wal",
+        "_system/engram.db-shm",
+        "_system/engram.db-journal",
+    ] {
+        check_in_place_target(kb_root, rel)?;
+    }
     cleanup_stale_tmp_files(&kb_root.join("_system"));
     cleanup_stale_tmp_files(&kb_root.join("wiki"));
 
@@ -1621,6 +1673,11 @@ pub(crate) fn run_locked(
     let prev_intent_leftover = intent_path.exists();
 
     let (prev_manifest, manifest_corrupt) = load_manifest(kb_root);
+    for rel in &prev_manifest.wiki_files {
+        if rel.starts_with("wiki/") && is_safe_manifest_rel_path(rel) {
+            check_promotion_target(kb_root, rel)?;
+        }
+    }
     let schema_state = Database::schema_state(kb_root);
     let needs_migration = matches!(
         schema_state,
@@ -2355,7 +2412,8 @@ pub(crate) fn run_locked(
     let secrets_masked = redactor.secret_count();
     let redact_fp = redactor.context_fingerprint_with_salt(&redact_salt);
     let redact_changed = !use_staging
-        && ((prev_redact_fp.is_empty() && existing_sessions_count > 0)
+        && (redact_rules_changed
+            || (prev_redact_fp.is_empty() && existing_sessions_count > 0)
             || (!prev_redact_fp.is_empty() && prev_redact_fp != redact_fp));
 
     finish_stage("collect");
@@ -2545,7 +2603,9 @@ pub(crate) fn run_locked(
      -> HashSet<String> {
         let rem_set: HashSet<&str> = rem.iter().map(|s| s.as_str()).collect();
         let dirty_set: HashSet<&str> = dirty.iter().map(|u| u.path.as_str()).collect();
-        let mut ex = HashSet::new();
+        // The deletion guard can recompute this set after dropping updates.
+        // Keep privacy exclusions independent of that reduced file list.
+        let mut ex = hidden.ids.clone();
         for (p, meta) in fc {
             if !rem_set.contains(p.as_str()) && !dirty_set.contains(p.as_str()) {
                 ex.extend(meta.excluded_ids.iter().cloned());
@@ -2706,7 +2766,6 @@ pub(crate) fn run_locked(
 
     let mut active_excluded =
         collect_active_exclusions(&file_cache, &removed_paths, &dirty_db_updates);
-    active_excluded.extend(hidden.ids.iter().cloned());
     let (mut to_upsert, mut to_delete) = resolve_winners(
         &db,
         &affected_canonicals,
@@ -3957,6 +4016,7 @@ fn rebuild_wiki_and_graph(
             redactor,
         );
         if incremental_diff {
+            check_promotion_target(out_root, &rel_path)?;
             atomic_write_if_normalized_changed(
                 &out_root.join(&rel_path),
                 &md,
@@ -3973,12 +4033,12 @@ fn rebuild_wiki_and_graph(
     if incremental_diff {
         let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
         for old_w in &managed_prev_set {
-            if !new_wiki_set.contains(old_w) && is_safe_manifest_rel_path(old_w) {
-                if let Err(e) = fs::remove_file(out_root.join(old_w)) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        new_wiki_files.push(old_w.clone());
-                    }
-                }
+            if !new_wiki_set.contains(old_w)
+                && old_w.starts_with("wiki/")
+                && is_safe_manifest_rel_path(old_w)
+                && remove_managed_file(out_root, old_w).is_err()
+            {
+                new_wiki_files.push(old_w.clone());
             }
         }
     }
@@ -5133,6 +5193,23 @@ pub fn now_str() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_archive_writes_clean_up_on_failure_and_keep_private_permissions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("blocked");
+        fs::create_dir(&path)?;
+        assert!(atomic_write_durable(&path, "synthetic").is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        fs::remove_dir(&path)?;
+        atomic_write(&path, "ok")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn escaped_secret_probe_matches_the_ordered_replacements() {

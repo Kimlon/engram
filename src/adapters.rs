@@ -347,7 +347,14 @@ pub fn dependency_signature(path: &Path, agent: &str) -> String {
     let canon_root = fs::canonicalize(path).unwrap_or_else(|_| crate::config::abs_path(path));
     let mut deps: Vec<PathBuf> = Vec::new();
     if canon_root.is_dir() {
-        for e in WalkDir::new(&canon_root).max_depth(3).into_iter().flatten() {
+        // OpenCode also reads <sid>/message/<group>/<file>.json. A formerly
+        // oversized member becoming readable must invalidate the old cache.
+        let depth = if agent == "opencode" { 4 } else { 3 };
+        for e in WalkDir::new(&canon_root)
+            .max_depth(depth)
+            .into_iter()
+            .flatten()
+        {
             if e.file_type().is_file() {
                 deps.push(e.path().to_path_buf());
             }
@@ -593,9 +600,41 @@ fn update_range(start: &mut Option<f64>, end: &mut Option<f64>, ts: Option<f64>)
     }
 }
 
+fn checked_file_size(path: &Path, limit: u64) -> Result<u64> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("failed stat on {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("refusing to parse non-regular file {}", path.display());
+    }
+    if meta.len() > limit {
+        bail!(
+            "source file {} exceeds size cap ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            limit
+        );
+    }
+    Ok(meta.len())
+}
+
+// Discovery is advisory: JSON and Aider files can grow after the stat.
+fn read_document(path: &Path) -> Result<String> {
+    let size = checked_file_size(path, MAX_JSON_BYTES)?;
+    read_document_text(File::open(path)?, size)
+        .with_context(|| format!("failed reading {}", path.display()))
+}
+
+fn read_document_text(input: impl Read, size: u64) -> Result<String> {
+    let mut text = String::with_capacity(size as usize + 1);
+    let n = input.take(MAX_JSON_BYTES + 1).read_to_string(&mut text)?;
+    if n as u64 > MAX_JSON_BYTES {
+        bail!("document exceeds size cap during read");
+    }
+    Ok(text)
+}
+
 fn read_json_checked(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed reading {}", path.display()))?;
+    let text = read_document(path)?;
     serde_json::from_str(&text).with_context(|| format!("invalid JSON in {}", path.display()))
 }
 
@@ -1269,9 +1308,13 @@ fn parse_rollout_input(
 // 3. Codex Desktop Live SQLite
 // ---------------------------------------------------------------------------
 fn open_sqlite_readonly_busy(path: &Path) -> Result<Connection> {
+    // Companions such as sqlite/codex.db are not sized by discovery.
+    checked_file_size(path, MAX_SQLITE_BYTES)?;
     let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("failed to open SQLite DB {}", path.display()))?;
-    con.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;")?;
+    con.execute_batch(
+        "PRAGMA busy_timeout = 2000; PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;",
+    )?;
     Ok(con)
 }
 
@@ -2037,7 +2080,7 @@ fn is_aider_header(text: &str) -> bool {
 }
 
 pub fn parse_aider_md(path: &Path) -> Result<Option<RawSession>> {
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let text = read_document(path)?;
     if !is_aider_header(&text) {
         return Ok(None);
     }
@@ -2184,6 +2227,68 @@ pub fn parse_cline(path: &Path) -> Result<Option<RawSession>> {
 // ---------------------------------------------------------------------------
 // 12. OpenCode directory storage (handles both flat `<sid>/*.json` & nested `<sid>/message/*.json`)
 // ---------------------------------------------------------------------------
+fn opencode_json_files(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> {
+    WalkDir::new(root)
+        .max_depth(depth)
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_file() && e.path().extension().is_some_and(|ext| ext == "json")
+        })
+        .map(|e| e.into_path())
+}
+
+fn opencode_subdirs(root: &Path) -> Result<Vec<PathBuf>> {
+    let rd = fs::read_dir(root).with_context(|| format!("read_dir {}", root.display()))?;
+    let mut dirs = Vec::new();
+    for entry in rd {
+        let path = entry?.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn opencode_messages(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let nested = dir.join("message");
+    let root = if nested.is_dir() { &nested } else { dir };
+    opencode_json_files(root, 2).filter(|p| {
+        p.parent()
+            .and_then(Path::file_name)
+            .is_none_or(|name| name != "info")
+    })
+}
+
+// The entire message directory is one cache entry. Reject it as a unit
+// instead of replacing a complete transcript with the remaining members.
+fn opencode_within_limits(
+    root: &Path,
+    explicit: bool,
+    skipped: &mut Vec<SkippedSourceFile>,
+) -> bool {
+    let Ok(dirs) = opencode_subdirs(&root.join("message")) else {
+        // Let the parser report the directory error and retain the prior archive.
+        return true;
+    };
+    let titles = opencode_json_files(&root.join("session"), 3);
+    let members = dirs
+        .iter()
+        .flat_map(|dir| opencode_json_files(&dir.join("info"), 1).chain(opencode_messages(dir)));
+    let mut valid = true;
+    for path in titles.chain(members) {
+        valid &= check_size_cap(&path, "opencode", explicit, skipped);
+    }
+    valid
+}
+
+// Preserve tolerance for unrelated/malformed JSON, but never swallow a
+// file access or size failure (including growth after discovery).
+fn read_opencode_json(path: &Path) -> Result<Option<Value>> {
+    Ok(serde_json::from_str(&read_document(path)?).ok())
+}
+
 pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
     let mut out = Vec::new();
     if !root.is_dir() {
@@ -2191,33 +2296,19 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
     }
     let mut titles: HashMap<String, String> = HashMap::new();
     if let Some(sess_root) = root.parent().map(|p| p.join("session")) {
-        if sess_root.is_dir() {
-            for entry in WalkDir::new(sess_root).max_depth(3).into_iter().flatten() {
-                if entry.file_type().is_file()
-                    && entry.path().extension().and_then(|e| e.to_str()) == Some("json")
-                {
-                    if let Ok(o) = read_json_checked(entry.path()) {
-                        if let (Some(id), Some(title)) = (
-                            o.get("id").and_then(|v| v.as_str()),
-                            o.get("title").and_then(|v| v.as_str()),
-                        ) {
-                            titles.insert(id.to_string(), title.to_string());
-                        }
-                    }
+        for file in opencode_json_files(&sess_root, 3) {
+            if let Some(o) = read_opencode_json(&file)? {
+                if let (Some(id), Some(title)) = (
+                    o.get("id").and_then(|v| v.as_str()),
+                    o.get("title").and_then(|v| v.as_str()),
+                ) {
+                    titles.insert(id.to_string(), title.to_string());
                 }
             }
         }
     }
 
-    let rd = fs::read_dir(root).with_context(|| format!("read_dir {}", root.display()))?;
-    let mut subdirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    subdirs.sort();
-
-    for sd in subdirs {
+    for sd in opencode_subdirs(root)? {
         let sid = sd
             .file_name()
             .and_then(|s| s.to_str())
@@ -2225,44 +2316,20 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
             .to_string();
 
         // Check nested `info/<sid>.json` for session title too
-        let info_dir = sd.join("info");
-        if !titles.contains_key(&sid) && info_dir.is_dir() {
-            for e in WalkDir::new(&info_dir).max_depth(1).into_iter().flatten() {
-                if e.file_type().is_file()
-                    && e.path().extension().and_then(|x| x.to_str()) == Some("json")
-                {
-                    if let Ok(o) = read_json_checked(e.path()) {
-                        if let Some(t) = o.get("title").and_then(|v| v.as_str()) {
-                            if !t.trim().is_empty() {
-                                titles.insert(sid.clone(), t.trim().to_string());
-                                break;
-                            }
+        if !titles.contains_key(&sid) {
+            for file in opencode_json_files(&sd.join("info"), 1) {
+                if let Some(o) = read_opencode_json(&file)? {
+                    if let Some(t) = o.get("title").and_then(|v| v.as_str()) {
+                        if !t.trim().is_empty() {
+                            titles.insert(sid.clone(), t.trim().to_string());
+                            break;
                         }
                     }
                 }
             }
         }
 
-        // Scan `<sd>/message/*.json` if present, else `<sd>/*.json` (via max_depth 2 excluding `info/`)
-        let msg_root = if sd.join("message").is_dir() {
-            sd.join("message")
-        } else {
-            sd.clone()
-        };
-        let mut msg_files: Vec<PathBuf> = WalkDir::new(&msg_root)
-            .max_depth(2)
-            .into_iter()
-            .flatten()
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.path().to_path_buf())
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()) == Some("json")
-                    && p.parent()
-                        .and_then(|par| par.file_name())
-                        .and_then(|n| n.to_str())
-                        != Some("info")
-            })
-            .collect();
+        let mut msg_files: Vec<_> = opencode_messages(&sd).collect();
         msg_files.sort();
 
         let mut messages = Vec::new();
@@ -2271,7 +2338,7 @@ pub fn parse_opencode_dir(root: &Path) -> Result<Vec<RawSession>> {
         let mut cwd = String::new();
 
         for f in msg_files {
-            let Ok(o) = read_json_checked(&f) else {
+            let Some(o) = read_opencode_json(&f)? else {
                 continue;
             };
             let role = o
@@ -2645,25 +2712,12 @@ fn parse_checked(
             ParseOutcome::Sessions(sessions)
         });
     }
-    let meta =
-        fs::symlink_metadata(path).with_context(|| format!("failed stat on {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("refusing to parse non-regular file {}", path.display());
-    }
+    checked_file_size(path, size_cap_for(path, hint_agent.unwrap_or_default()))?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let max_bytes = size_cap_for(path, hint_agent.unwrap_or_default());
-    if meta.len() > max_bytes {
-        bail!(
-            "source file {} exceeds size cap ({} > {} bytes)",
-            path.display(),
-            meta.len(),
-            max_bytes
-        );
-    }
 
     let mode = match hint_agent {
         Some("codex") if ext == "sqlite" || ext == "db" => "codex_db",
@@ -3100,7 +3154,7 @@ fn files_under(
         }
         "opencode" => {
             let msg = root.join("message");
-            if msg.is_dir() {
+            if msg.is_dir() && opencode_within_limits(root, explicit_source, skipped) {
                 got.push(msg);
             }
         }
@@ -3278,6 +3332,63 @@ pub fn probe_sources(mut sources: Vec<DiscoveredSource>) -> Vec<DiscoveredSource
         source.files.retain(|file| files.insert(file.clone()));
     }
     sources
+}
+
+#[cfg(test)]
+mod source_access_tests {
+    use super::*;
+
+    #[test]
+    fn external_sqlite_reads_committed_wal_without_trusting_schema_or_allowing_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE messages(content TEXT); INSERT INTO messages VALUES ('first');",
+            )
+            .unwrap();
+        let reader = open_sqlite_readonly_busy(&path).unwrap();
+        let pragma = |name| {
+            reader
+                .pragma_query_value(None, name, |r| r.get::<_, bool>(0))
+                .unwrap()
+        };
+        assert!(!pragma("trusted_schema"));
+        assert!(pragma("query_only"));
+        assert!(reader.execute("DELETE FROM messages", []).is_err());
+        writer
+            .execute("INSERT INTO messages VALUES ('second')", [])
+            .unwrap();
+        let count: usize = reader
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn direct_document_readers_reject_an_extra_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.json");
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(MAX_JSON_BYTES as usize, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_json_checked(&path).is_ok());
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_json_checked(&path).is_err());
+        let md = dir.path().join(".aider.chat.history.md");
+        fs::rename(path, &md).unwrap();
+        assert!(parse_aider_md(&md).is_err());
+
+        // Even with a stale in-limit size, do not read beyond the first
+        // excess byte or accept an otherwise valid prefix.
+        bytes.push(b' ');
+        let mut input = bytes.as_slice();
+        assert!(read_document_text(&mut input, MAX_JSON_BYTES).is_err());
+        assert_eq!(input, b" ");
+    }
 }
 
 #[cfg(test)]

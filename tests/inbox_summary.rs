@@ -425,7 +425,7 @@ fn priority_examples_are_bounded_and_summary_rejects_cursors_and_writes() {
         let fields = &tool["inputSchema"]["properties"];
         if tool["name"] == "engram_inbox" {
             assert_eq!(fields["summary"]["type"], "boolean");
-            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
         } else {
             assert!(fields.get("summary").is_none());
         }

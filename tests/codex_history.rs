@@ -58,6 +58,31 @@ fn config(paths: &[&Path]) -> Config {
 }
 
 #[test]
+fn codex_rejects_an_oversized_desktop_catalog() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("thread_history_1.sqlite");
+    let _history = history(&path);
+    fs::create_dir(dir.path().join("sqlite")).unwrap();
+    fs::File::create(dir.path().join("sqlite/codex.db"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024 * 1024 + 1)
+        .unwrap();
+    let err = parse_codex_db(&path).unwrap_err();
+    assert!(err.to_string().contains("size"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_rejects_a_linked_desktop_catalog() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("thread_history_1.sqlite");
+    let _history = history(&path);
+    fs::create_dir(dir.path().join("sqlite")).unwrap();
+    std::os::unix::fs::symlink(&path, dir.path().join("sqlite/codex.db")).unwrap();
+    assert!(parse_codex_db(&path).is_err());
+}
+
+#[test]
 fn sqlite_text_and_legacy_content_keep_order_phase_and_redaction() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("thread_history_1.sqlite");

@@ -1,23 +1,17 @@
 //! DeepSeek Harness loads a shared Cordis patch after each profile's own patch.
 //! A standalone server row leaves the profile's entire mcp-manager.servers map intact.
-use anyhow::{bail, Context, Result};
+use super::{read_mcp_config, McpPatch};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const FILE: &str = "cordis.patch.yml";
 const ID: &str = "mcp-server-engram";
 const PLUGIN: &str = "@deepseek-ai/dsh-mcp-manager/server";
 
-pub struct Patch {
-    pub path: PathBuf,
-    original: Option<String>,
-    updated: String,
-}
-
-impl Patch {
-    pub fn prepare(dir: &Path, entry: &Value) -> Result<Self> {
+impl McpPatch {
+    pub(super) fn prepare_dsh(dir: &Path, entry: &Value) -> Result<Self> {
         for profile in ["desktop", "web"] {
             let path = dir.join("profiles").join(profile).join(FILE);
             if path.try_exists()?
@@ -32,7 +26,7 @@ impl Patch {
             }
         }
         let path = dir.join(FILE);
-        let original = read_patch(&path)?;
+        let original = read_mcp_config(&path)?;
         let raw = original.as_deref().unwrap_or_default();
         let mut rows = parse(raw, &path)?;
         let row = json!({"insert": [{"id": ID, "name": PLUGIN, "config": entry}]});
@@ -89,43 +83,6 @@ impl Patch {
             original,
             updated,
         })
-    }
-
-    pub fn apply(&self) -> Result<()> {
-        if self.original.as_deref() == Some(&self.updated) {
-            return Ok(());
-        }
-        if self.original != read_patch(&self.path)? {
-            bail!(
-                "{} changed during installation; please retry",
-                self.path.display()
-            );
-        }
-        if self.original.is_some() {
-            // Preserve permissions and never overwrite an earlier backup.
-            let mut backup = self.path.with_extension("yml.bak");
-            for i in 1.. {
-                match fs::hard_link(&self.path, &backup) {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        backup = self.path.with_extension(format!("yml.bak.{i}"));
-                    }
-                    Err(e) => {
-                        return Err(e).context("cannot back up DeepSeek Harness MCP configuration")
-                    }
-                }
-            }
-        }
-        super::atomic_write_file(&self.path, &self.updated)
-    }
-}
-
-fn read_patch(path: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-        Ok(meta) if !meta.is_file() => bail!("refusing to replace non-regular {}", path.display()),
-        Ok(_) => Ok(Some(fs::read_to_string(path)?)),
     }
 }
 

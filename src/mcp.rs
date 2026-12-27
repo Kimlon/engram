@@ -1,7 +1,8 @@
 use crate::builder::{self, BuildOptions, KbReadLock};
 use crate::config::Config;
 use crate::db::Database;
-use crate::model::Role;
+use crate::extract::est_tokens;
+use crate::model::{BuildSummary, GraphEdge, Role};
 use crate::recall::{
     self, enforce_token_budget, gate_for_read, load_gate, read_topic_page, show_session_configured,
     GateCheck, SearchOptions,
@@ -692,6 +693,58 @@ fn text_err(msg: String) -> Value {
     })
 }
 
+// Budget the JSON document itself. Clipping its serialized text can leave
+// half a quoted value or remove the closing braces.
+fn refresh_report(mut summary: BuildSummary) -> Result<Value, RpcError> {
+    let warnings = std::mem::take(&mut summary.warnings);
+    let mut report = serde_json::to_value(&summary)
+        .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
+    for kept in (0..=warnings.len().min(10)).rev() {
+        report["warnings"] = json!(&warnings[..kept]);
+        if kept < warnings.len() {
+            report["warnings_omitted"] = json!(warnings.len() - kept);
+        }
+        let text = report.to_string();
+        if est_tokens(&text) <= MAX_REFRESH_REPORT_TOKENS {
+            return Ok(text_ok(text));
+        }
+    }
+    // A zero-change build can reuse a gate with arbitrarily long text.
+    // Keep the successful refresh and its counters visible even then.
+    report["gate"] = json!({"status": summary.gate.status});
+    report["gate_details_omitted"] = json!(true);
+    Ok(text_ok(report.to_string()))
+}
+
+fn related_report(mut edges: Vec<GraphEdge>) -> Result<Value, RpcError> {
+    let mut sessions_omitted = edges.iter().map(|edge| edge.sessions.len()).sum::<usize>();
+    for edge in &mut edges {
+        edge.sessions.truncate(8);
+    }
+    // Keep the ranked prefix and the original top-level array. Account for
+    // omitted session references both within shown edges and in dropped ones.
+    let mut text = String::from("[]");
+    let mut shown = 0;
+    for (i, edge) in edges.iter().enumerate() {
+        let next = serde_json::to_string(&edges[..=i])
+            .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
+        if est_tokens(&next) > MAX_RELATED_REPORT_TOKENS {
+            break;
+        }
+        text = next;
+        shown += 1;
+        sessions_omitted -= edge.sessions.len();
+    }
+    let mut result = text_ok(text);
+    if shown < edges.len() || sessions_omitted > 0 {
+        result["_meta"] = json!({"engram":{
+            "edges_omitted": edges.len() - shown,
+            "sessions_omitted": sessions_omitted
+        }});
+    }
+    Ok(result)
+}
+
 fn project_directory(cfg: &Config, cwd: &str) -> std::result::Result<(), RpcError> {
     let alias = cfg
         .workspace_aliases
@@ -850,7 +903,7 @@ fn dispatch_tool(
             }
             // Keep the inner status document valid JSON even with many roots.
             for field in ["skipped_files", "sources", "health"] {
-                if crate::extract::est_tokens(&payload.to_string()) <= MAX_STATUS_REPORT_TOKENS {
+                if est_tokens(&payload.to_string()) <= MAX_STATUS_REPORT_TOKENS {
                     break;
                 }
                 if let Some(value) = payload.as_object_mut().and_then(|obj| obj.remove(field)) {
@@ -881,21 +934,7 @@ fn dispatch_tool(
                     allow_prune: false,
                 },
             ) {
-                Ok(mut summary) => {
-                    if summary.warnings.len() > 10 {
-                        let extra = summary.warnings.len() - 10;
-                        summary.warnings.truncate(10);
-                        summary
-                            .warnings
-                            .push(format!("... and {extra} more warnings"));
-                    }
-                    let serialized = serde_json::to_string_pretty(&summary)
-                        .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
-                    Ok(text_ok(enforce_token_budget(
-                        &serialized,
-                        MAX_REFRESH_REPORT_TOKENS,
-                    )))
-                }
+                Ok(summary) => refresh_report(summary),
                 Err(e) => Ok(text_err(format!("refresh failed: {e}"))),
             }
         }
@@ -931,7 +970,7 @@ fn dispatch_tool(
             } else {
                 None
             };
-            let force = flag(args, "force_gate")?;
+            let force = opt_bool(args, "force_gate", false)?;
             let request = recall::Request::new_with_role(
                 cfg,
                 cwd,
@@ -1076,9 +1115,7 @@ fn dispatch_tool(
             let (measure, known) = measurement(args)?;
             let brief = flag(args, "brief")?;
             let cwd = req_nonempty_str(args, "cwd")?.to_owned();
-            if brief {
-                project_directory(cfg, &cwd)?;
-            }
+            project_directory(cfg, &cwd)?;
             let query = if inbox {
                 String::new()
             } else if decisions {
@@ -1365,17 +1402,7 @@ fn dispatch_tool(
                 db.related_entities(entity, limit)
             });
             match res {
-                Ok(mut edges) => {
-                    for e in &mut edges {
-                        e.sessions.truncate(8);
-                    }
-                    let serialized = serde_json::to_string_pretty(&edges)
-                        .map_err(|e| internal_err(format!("serialization failed: {e}")))?;
-                    Ok(text_ok(enforce_token_budget(
-                        &serialized,
-                        MAX_RELATED_REPORT_TOKENS,
-                    )))
-                }
+                Ok(edges) => related_report(edges),
                 Err(e) => Ok(text_err(format!("related lookup failed: {e}"))),
             }
         }

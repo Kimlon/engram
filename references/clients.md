@@ -58,7 +58,11 @@ engram clients --mcp-version "$server_version" --mcp-bundle "$skill_bundle"
 
 ## 日志大小与截断
 
-除 DSH 外，单个 `.jsonl` 文件上限为 256 MiB，逐行读取时每行最多 4 MiB（含换行符）。单行超限时会报告该文件读取失败，增量构建保留此前的有效归档。单个 `.json` 文件上限为 32 MiB。用 `engram probe --json` 的 `skipped_files` 查看超限文件。
+除 DSH 外，单个 `.jsonl` 文件上限为 256 MiB，逐行读取时每行最多 4 MiB（含换行符）。单行超限时会报告该文件读取失败，增量构建保留此前的有效归档。单个 `.json` 文件和 aider 的 `.aider.chat.history.md` 各限 32 MiB，读取时也检查实际字节数。
+
+OpenCode 的整个 `message/` 目录按一个来源单位处理。发现消息、`info/` 或 `session/` 中需要读取的 JSON 超限时，跳过整个消息目录，避免用不完整的记录覆盖旧会话。用 `engram probe --json` 的 `skipped_files` 查具体文件。若任一显式来源因超限被全部跳过，`explicit_roots_all_skipped` 会列出该根目录，`probe` 和 `build` 都返回退出码 1。修复超限文件后再构建。
+
+读取外部客户端 SQLite 数据库前会检查文件类型和大小。每个数据库必须是普通文件，最大 2 GiB，Codex 的 `sqlite/codex.db` 和 `state_*.sqlite` 也适用。连接使用只读模式并设置 `query_only=ON`、`trusted_schema=OFF`，仍可读取 WAL 中已提交的记录。
 
 单条消息最多归档 262,144 个字符。超长消息保留首尾，中间有截断标记。`engram report --json` 的 `health` 按客户端统计截断消息和超限文件。增大查询预算无法恢复已截掉的正文。
 

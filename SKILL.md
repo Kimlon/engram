@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 2.7.2
+version: 2.7.3
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
@@ -14,11 +14,11 @@ when_to_use: 回顾旧项目、查历史记录或调整会话归属时。
 
 # Engram
 
-已有充分依据或只处理本轮材料时跳过检索。查项目历史先用 `engram_recall` 或 `engram recall`，工具会检查门禁。`cwd` 传项目根目录绝对路径或已配置的别名。省略 `query` 接续项目，也可传问题或指定 `intent` 和主题。只有用户明确同意才可跨项目检索。仍持有上次正文且需要复查时，若有 `measure=true` 返回的 `_meta.engram.fingerprint`，可传 `if_known`。收到未变提示时复用原文。没有原文时勿传。
+已有充分依据或只处理本轮材料时跳过检索。查项目历史先用 `engram_recall` 或 `engram recall`，工具会检查门禁。`engram_recall`、`engram_context`、`engram_decisions` 和 `engram_inbox` 的 `cwd` 须传项目根目录绝对路径或已配置的别名，不能传 `.`。省略 `query` 接续项目，也可传问题或指定 `intent` 和主题。只有用户明确同意才可跨项目检索。仍持有上次正文且需要复查时，若有 `measure=true` 返回的 `_meta.engram.fingerprint`，可传 `if_known`。收到未变提示时复用原文。没有原文时勿传。
 
 ## 门禁
 
-要确认索引是否最新，查看 `engram_status` 或 `engram report --json` 中的 `gate.status` 和 `has_unindexed_changes`。每会话最多刷新一次，含自动刷新。
+要确认索引是否最新，查看 `engram_status` 或 `engram report --json` 中的 `gate.status` 和 `has_unindexed_changes`。助手每会话最多刷新一次，含自动刷新。服务端另按每批 JSON-RPC 请求限制一次。查询休眠库可能触发写盘。仅获只读授权时，遇到需刷新或修复的情况就停止并说明。
 
 - 若 `build_incomplete` 为真或门禁缺失、损坏，先用 `engram_refresh` 或 `engram build --quiet` 修复并复查。失败则停止并说明原因。
 - `active` 且 `has_unindexed_changes` 为真，先刷新再查。
@@ -48,6 +48,6 @@ when_to_use: 回顾旧项目、查历史记录或调整会话归属时。
 - 保存记忆可用 `--decay-type` 说明可能失效的原因，不明时用 `unknown`，不猜期限。优先用代码或可执行检查防止错误复发。用户确认后才用 `engram memory enforce` 绑定目标并折叠规则。用 `engram memory list` 查完整记录，目标有变化时重新核对。指纹未变不能证明测试通过。
 - 变更记忆、绑定、个人标记或检查点前说明范围和影响，用户明确授权后才用 CLI 操作。只在用户要求时用 `engram feedback` 记录反馈。
 - 隐私变更先用 `engram privacy` 预览，明确授权后才加 `--apply`。遗忘不删除原始日志或外部备份。
-- 升级前用 `engram backup <新目录>`、`engram upgrade-check` 核对差异。启用非默认衰减类型或绑定约束前，先更新共用此库的客户端，旧程序会拒读格式 2 的记忆文件。只恢复到新目录，禁止自动启用 `--allow-prune`。
+- 升级前用旧版 `engram backup <新目录>`，用新版恢复到新目录。在测试库上执行 `upgrade-check`，预检通过后再执行 `build` 和 `lint --json`。禁止自动启用 `--allow-prune`。同步各客户端 Skill 和 references，重启 MCP。启用非默认衰减类型或绑定约束前先更新共用此库的客户端，旧程序会拒读格式 2 的记忆文件。
 
 按需查 `references/commands.md`（命令与参数）、`references/clients.md`（客户端与来源）。

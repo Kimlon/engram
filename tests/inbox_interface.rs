@@ -137,7 +137,7 @@ fn schema_and_invalid_parameters_are_scoped_to_the_inbox() {
         .iter()
         .find(|tool| tool["name"] == "engram_inbox")
         .unwrap();
-    assert_eq!(inbox["annotations"]["readOnlyHint"], true);
+    assert_eq!(inbox["annotations"]["readOnlyHint"], false);
     let schema = &inbox["inputSchema"];
     assert_eq!(schema["required"], json!(["cwd"]));
     assert_eq!(schema["additionalProperties"], false);

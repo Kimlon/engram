@@ -28,6 +28,95 @@ fn success(out: Output) -> Value {
 }
 
 #[test]
+fn buddy_install_preserves_each_original_and_skips_unchanged_configuration() {
+    for client in ["workbuddy", "codebuddy"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join(format!(".{client}"));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("mcp.json");
+        let original = r#"{ "other": 1, "mcpServers": {} }"#;
+        fs::write(&config, original).unwrap();
+        success(install(root, client, &[]));
+        let first = fs::read_to_string(&config).unwrap();
+        assert_ne!(first, original);
+        success(install(root, client, &[]));
+        assert_eq!(
+            fs::read_to_string(dir.join("mcp.json.bak")).unwrap(),
+            original
+        );
+        assert!(!dir.join("mcp.json.bak.1").exists());
+        let changed = first
+            .replace(r#""other": 1"#, r#""other": 2"#)
+            .replace("知识库 #1", "other-kb");
+        fs::write(&config, &changed).unwrap();
+        success(install(root, client, &[]));
+        assert_eq!(
+            fs::read_to_string(dir.join("mcp.json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("mcp.json.bak.1")).unwrap(),
+            changed
+        );
+        assert!(fs::read_to_string(&config)
+            .unwrap()
+            .contains(r#""other": 2"#));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in ["mcp.json", "mcp.json.bak", "mcp.json.bak.1"] {
+                assert_eq!(
+                    dir.join(file).metadata().unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blocked_backup_stops_install_before_overwriting_client_configuration() {
+    for (client, name, original) in [
+        ("workbuddy", "mcp.json", "{}"),
+        ("codebuddy", "mcp.json", "{}"),
+        ("dsh", "cordis.patch.yml", "[]\n"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join(format!(".{client}"));
+        fs::create_dir_all(dir.join(format!("{name}.bak"))).unwrap();
+        fs::write(dir.join(name), original).unwrap();
+        let result = install(root, client, &[]);
+        assert!(!result.status.success(), "{client}");
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), original);
+        assert!(!dir.join("skills").exists());
+        assert!(!root.join("config.json").exists());
+    }
+}
+
+#[test]
+fn install_all_checks_both_backups_before_changing_either_client() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let original = r#"{"mcpServers":{"existing":{"command":"example"}}}"#;
+    let clients = [root.join(".workbuddy"), root.join(".codebuddy")];
+    for dir in &clients {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("mcp.json"), original).unwrap();
+    }
+    fs::create_dir(clients[1].join("mcp.json.bak")).unwrap();
+    success(install(root, "all", &["--dry-run"]));
+    assert!(!clients[0].join("mcp.json.bak").exists());
+    assert!(!install(root, "all", &[]).status.success());
+    for dir in &clients {
+        assert_eq!(fs::read_to_string(dir.join("mcp.json")).unwrap(), original);
+        assert!(!dir.join("skills").exists());
+    }
+    assert!(!root.join("config.json").exists());
+}
+
+#[test]
 fn installs_shared_server_without_rewriting_profile_or_existing_yaml() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

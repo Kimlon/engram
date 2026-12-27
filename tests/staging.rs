@@ -216,6 +216,90 @@ fn symlinked_snapshot_parent_aborts_promotion() {
 
 #[cfg(unix)]
 #[test]
+fn writer_rejects_shared_lock_and_database_before_in_place_changes() -> anyhow::Result<()> {
+    for name in [
+        "build.lock",
+        "engram.db",
+        "engram.db-wal",
+        "engram.db-shm",
+        "engram.db-journal",
+    ] {
+        let (sandbox, cfg, kb) = prepare_rebuild();
+        let managed = kb.join("_system").join(name);
+        let outside = sandbox.path().join("outside");
+        if name != "engram.db" {
+            fs::write(&managed, b"preserve this file")?;
+        }
+        fs::hard_link(&managed, &outside)?;
+        let before = fs::read(&outside)?;
+        let result = run_build(&cfg, &kb, &BuildOptions::default());
+        assert!(fs::read(&outside)? == before, "modified hard-linked {name}");
+        assert!(result.is_err(), "accepted hard-linked {name}");
+        assert!(!kb.join("_system/build.intent").exists());
+        if name.starts_with("engram.db-") {
+            fs::remove_file(managed)?;
+        }
+        fs::remove_file(outside)?;
+        assert_eq!(
+            run_build(&cfg, &kb, &BuildOptions::default())?.sessions_total,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_lock_must_not_create_a_file_outside_the_archive() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    let (sandbox, cfg, kb) = prepare_rebuild();
+    let lock = kb.join("_system/build.lock");
+    fs::remove_file(&lock)?;
+    let outside = sandbox.path().join("outside");
+    symlink(&outside, &lock)?;
+    assert!(run_build(&cfg, &kb, &BuildOptions::default()).is_err());
+    let _reader = engram::builder::KbReadLock::acquire(&kb);
+    assert!(!outside.exists());
+    assert!(lock.is_symlink());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn incremental_wiki_rejects_redirected_pages_and_cleanup() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    for directory in [true, false] {
+        let (sandbox, cfg, kb) = prepare_rebuild();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(kb.join("_system/manifest.json"))?)?;
+        let page = kb.join(manifest["wiki_files"][0].as_str().unwrap());
+        let link = if directory {
+            kb.join("wiki")
+        } else {
+            page.clone()
+        };
+        let moved = sandbox.path().join("unmanaged");
+        fs::rename(&link, &moved)?;
+        symlink(&moved, &link)?;
+        let stale = moved.join(".draft.engram-tmp.1234");
+        if directory {
+            fs::write(&stale, "unmanaged")?;
+        }
+        assert_preserved(&cfg, &kb, false);
+        assert!(link.is_symlink());
+        if directory {
+            assert_eq!(fs::read_to_string(stale)?, "unmanaged");
+        }
+        fs::remove_file(&link)?;
+        fs::rename(moved, link)?;
+        run_build(&cfg, &kb, &BuildOptions::default())?;
+        assert!(fs::read_to_string(page)?.contains("Updated session title"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn force_keeps_only_byte_identical_published_snapshots() -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let (_sandbox, cfg, kb) = prepare_rebuild();

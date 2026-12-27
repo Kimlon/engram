@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{LazyLock, OnceLock};
 
-// Earlier clean-file caches only scanned the first 2 MiB of a line.
-pub const REDACT_RULES_VERSION: &str = "4";
+// v4 could miss the second of two values sharing a single delimiter.
+pub const REDACT_RULES_VERSION: &str = "5";
 
 // Keep the negative filter and each lazily compiled rule on exactly the
 // same pattern strings. Most inputs never need the individual matchers.
@@ -57,7 +57,7 @@ secret_patterns! {
 
     // Note: masks 11-digit mainland CN mobile numbers starting with 13-19.
     // Uses non-alphanumeric boundaries so hex hashes (SHA-256, UUIDs, git commits) never false-match!
-    PHONE_CN_RE = r"(^|[^0-9A-Za-z_])(1[3-9]\d)\d{4}(\d{4})([^0-9A-Za-z_]|$)";
+    PHONE_CN_RE = r"(^|[^0-9A-Za-z_])(1[3-9]\d{9})([^0-9A-Za-z_]|$)";
 
     FINDER_EN_RE = r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:pass(?:word|wd)?|pwd|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["'`]?([^\s,;，；"'`（）()|\[\]{}<>]{6,64})([(\[<]?)"#;
 
@@ -141,6 +141,42 @@ static PREFIX_RE: LazyLock<Vec<(Regex, bool, &'static str)>> = LazyLock::new(|| 
         .map(|&(rule, check_digit, category)| (Regex::new(rule).unwrap(), check_digit, category))
         .collect()
 });
+
+// Group 2 is the nonempty value. Resume at its end, so a delimiter used to
+// check its right boundary is still available as the next left boundary.
+// captures_at keeps ^ anchored to the original input, including on retries.
+fn bounded_values<'a>(
+    re: &'a Regex,
+    text: &'a str,
+    require_digit: bool,
+) -> impl Iterator<Item = regex::Match<'a>> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let value = re.captures_at(text, start)?.get(2)?;
+        start = value.end();
+        Some(value)
+    })
+    .filter(move |v| !require_digit || v.as_str().bytes().any(|b| b.is_ascii_digit()))
+}
+
+fn mask_values(
+    text: &mut Cow<'_, str>,
+    re: &Regex,
+    require_digit: bool,
+    mask: impl Fn(&mut String, &str),
+) {
+    let mut out = String::new();
+    let mut start = 0;
+    for value in bounded_values(re, text, require_digit) {
+        out.push_str(&text[start..value.start()]);
+        mask(&mut out, value.as_str());
+        start = value.end();
+    }
+    if start != 0 {
+        out.push_str(&text[start..]);
+        *text = Cow::Owned(out);
+    }
+}
 
 /// One negative check for collection, redaction and lint. A positive always
 /// goes through the original predicates in order. The global purge of
@@ -602,13 +638,8 @@ impl Redactor {
             if !candidate(SECRET_PATTERNS.len() + i) {
                 continue;
             }
-            for cap in re.captures_iter(text) {
-                if let Some(m) = cap.get(2) {
-                    let s = m.as_str();
-                    if !*require_digit || s.chars().any(|c| c.is_ascii_digit()) {
-                        self.secrets.insert(s.to_string());
-                    }
-                }
+            for value in bounded_values(re, text, *require_digit) {
+                self.secrets.insert(value.as_str().to_owned());
             }
         }
         for cap in captures!(URI_CRED_RE) {
@@ -638,14 +669,7 @@ impl Redactor {
         let mut patterns = Vec::with_capacity(items.len());
         for s in items {
             patterns.push(s.clone());
-            if s.contains('"') || s.contains('\\') {
-                patterns.push(s.replace('\\', "\\\\").replace('"', "\\\""));
-            }
-            if s.bytes()
-                .any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' '))
-            {
-                patterns.push(url_encode_secret(s));
-            }
+            patterns.extend(encoded_variants(s));
         }
         patterns
     }
@@ -771,16 +795,7 @@ impl Redactor {
         });
 
         for (re, require_digit, _) in PREFIX_RE.iter() {
-            replace_if_matched(&mut out, re, |caps: &regex::Captures| {
-                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let key = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if *require_digit && !key.chars().any(|c| c.is_ascii_digit()) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{prefix}***{suffix}")
-                }
-            });
+            mask_values(&mut out, re, *require_digit, |s, _| s.push_str("***"));
         }
 
         replace_if_matched(&mut out, &KV_YAML_BLOCK_RE, |caps: &regex::Captures| {
@@ -852,7 +867,11 @@ impl Redactor {
             }
         });
 
-        replace_if_matched(&mut out, &PHONE_CN_RE, "${1}${2}****${3}${4}");
+        mask_values(&mut out, &PHONE_CN_RE, false, |s, phone| {
+            s.extend(phone.chars().take(3));
+            s.push_str("****");
+            s.extend(phone.chars().skip(7));
+        });
 
         out
     }
@@ -963,13 +982,9 @@ impl Redactor {
             }
         }
         for (re, require_digit, cat) in PREFIX_RE.iter() {
-            for cap in re.captures_iter(text) {
-                if let Some(m) = cap.get(2) {
-                    let s = m.as_str();
-                    if !*require_digit || s.chars().any(|c| c.is_ascii_digit()) {
-                        *counts.entry(cat).or_insert(0) += 1;
-                    }
-                }
+            let n = bounded_values(re, text, *require_digit).count();
+            if n > 0 {
+                counts.insert(cat, n);
             }
         }
         for cap in KV_YAML_BLOCK_RE.captures_iter(text) {
@@ -1015,8 +1030,9 @@ impl Redactor {
                 }
             }
         }
-        for _ in PHONE_CN_RE.captures_iter(text) {
-            *counts.entry("cn_phone").or_insert(0) += 1;
+        let phones = bounded_values(&PHONE_CN_RE, text, false).count();
+        if phones > 0 {
+            counts.insert("cn_phone", phones);
         }
 
         let mut out: Vec<String> = counts
@@ -1030,12 +1046,21 @@ impl Redactor {
     /// Scan for BOTH pattern leaks AND any leaked values from this redactor's collected secret set.
     pub fn scan_with_collected(&self, text: &str) -> Vec<String> {
         let mut out = Self::scan(text);
-        let mut known_hits = 0usize;
-        for s in &self.secrets {
-            if text.contains(s.as_str()) {
-                known_hits += 1;
-            }
+        if self
+            .compiled
+            .as_ref()
+            .and_then(|c| c.matcher.as_ref())
+            .is_some_and(|m| !m.is_match(text))
+        {
+            return out;
         }
+        // Preserve the count of distinct secrets even when a value occurs
+        // repeatedly, or appears in both literal and encoded forms.
+        let known_hits = self
+            .secrets
+            .iter()
+            .filter(|s| text.contains(s.as_str()) || encoded_variants(s).any(|v| text.contains(&v)))
+            .count();
         if known_hits > 0 {
             out.push(format!("collected_secret×{known_hits}"));
             out.sort();
@@ -1062,6 +1087,16 @@ fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+fn encoded_variants(s: &str) -> impl Iterator<Item = String> {
+    let escaped =
+        (s.contains('"') || s.contains('\\')).then(|| s.replace('\\', "\\\\").replace('"', "\\\""));
+    let encoded = s
+        .bytes()
+        .any(|b| matches!(b, b'@' | b':' | b'/' | b'#' | b'%' | b'?' | b'&' | b' '))
+        .then(|| url_encode_secret(s));
+    escaped.into_iter().chain(encoded)
 }
 
 fn url_encode_secret(s: &str) -> String {
@@ -1183,6 +1218,25 @@ mod compiled_tests {
             r.scan_with_collected("SampleOnly42!"),
             ["collected_secret×1"]
         );
+    }
+
+    #[test]
+    fn scan_counts_each_collected_value_once_across_encoded_forms() {
+        let mut r = Redactor::new();
+        r.extend_secrets(["Has@Slash/09".into(), r#"Has"Quote\09"#.into()]);
+        for compiled in [false, true] {
+            if compiled {
+                r.finalize();
+            }
+            let encoded = r#"Has%40Slash%2F09 Has\"Quote\\09"#;
+            assert_eq!(r.scan_with_collected(encoded), ["collected_secret×2"]);
+            assert_eq!(
+                r.scan_with_collected("Has@Slash/09 Has%40Slash%2F09 Has@Slash/09"),
+                ["collected_secret×1"]
+            );
+            assert!(r.scan_with_collected(&r.redact(encoded)).is_empty());
+            assert!(r.scan_with_collected("no match").is_empty());
+        }
     }
 
     #[test]
