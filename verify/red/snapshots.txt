@@ -1,0 +1,136 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib --test staging --test inbox --test source_signatures --test quality
+# defect: src/builder.rs:418 edit: Publish a whole month even if the directory contains an unregistered file.
+# exit: 101
+# digest: fa3f6a7ce18f48a9
+FAIL  snapshots. a planted defect made the check fail at src/builder.rs:418: edit: Publish a whole month even if the directory contains an unregistered file. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.27s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 103 tests
+test adapters::bounded_lines_tests::long_lines_cross_buffers_with_and_without_a_final_newline ... ok
+test builder::tests::graph_comparison_ignores_only_time_and_object_order ... ok
+test builder::tests::retained_snapshot_is_rechecked_before_publication ... ok
+test builder::tests::codex_log_reads_the_scanned_prefix_despite_live_appends_but_rejects_rewrites ... ok
+test builder::tests::retired_month_must_not_delete_an_external_snapshot ... ok
+test builder::tests::snapshot_fields_and_clipped_previews_keep_original_bytes ... ok
+test builder::tests::topic_votes_coalesce_case_variants_without_counting_a_session_twice ... ok
+test adapters::bounded_lines_tests::read_failures_never_emit_a_partial_line ... ok
+test bindings::evidence::tests::exact_threads_only_and_no_sidecars_created_for_closed_wal ... ok
+test builder::tests::staged_months_only_move_the_managed_snapshots ... FAILED
+test extract::tests::cleaning_preserves_whitespace_lines_and_user_request_boundaries ... ok
+test extract::tests::change_cues_keep_unicode_word_boundaries_and_match_offsets ... ok
+test bindings::evidence::tests::antigravity_evidence_belongs_to_the_indexed_session_only ... ok
+test builder::tests::escaped_secret_probe_matches_the_ordered_replacements ... ok
+test extract::tests::message_stats_match_joined_token_rounding ... ok
+test builder::tests::view_rows_validate_previews_but_do_not_collect_them ... ok
+test bindings::evidence::tests::offline_and_empty_sources_do_not_silently_agree ... ok
+test builder::tests::private_backup_cannot_pass_a_failed_snapshot_check ... ok
+test mcp::tool_schemas_are_expanded_and_use_the_runtime_enums ... ok
+test extract::tests::repeated_lines_and_fences_keep_first_evidence_and_exact_offsets ... ok
+test extract::tests::conclusion_priority_negation_and_repeated_evidence ... ok
+test memory::enforcement::tests::links_to_identical_files_cannot_keep_a_rule_hidden ... ok
+test extract::tests::duplicate_paths_consume_one_slot_and_preserve_other_kinds ... ok
+test memory::enforcement::tests::captures_bytes_and_symbol_without_copying_source_or_refreshing_the_baseline ... ok
+test extract::tests::repeated_paths_and_multiline_versions_keep_order_and_caps ... ok
+test extract::tests::command_ranges_and_shared_version_separators ... ok
+test extract::tests::versions_can_continue_after_spaces_or_unicode_across_lines ... ok
+test recall::artifacts::tests::a_nearby_product_beats_a_different_version_in_a_more_recent_reply ... ok
+test builder::tests::preflight_new_month_requires_every_regular_file ... FAILED
+test builder::tests::monthly_inventory_matches_individual_path_checks ... ok
+test recall::decisions::inbox::checkpoint::tests::fingerprints_accept_escaped_hex_but_only_write_canonical_lowercase ... ok
+test recall::candidates::tests::grouped_and_streamed_hits_keep_the_same_ids_tiers_and_maxima ... ok
+test recall::decisions::inbox::checkpoint::tests::baseline_rechecks_the_entire_file_including_other_scopes_and_undo ... ok
+test recall::decisions::inbox::history::tests::a_missing_test_or_zero_failures_is_not_a_failed_run ... ok
+test adapters::bounded_lines_tests::short_reads_preserve_bytes_and_limit_error_priority ... ok
+test recall::artifacts::tests::unordered_roles_never_inherit_prompt_relevance_or_duplicate_paths ... ok
+test recall::artifacts::tests::intent_and_coordinates_use_actual_archived_message ... ok
+test recall::artifacts::tests::artifact_only_questions_can_retrieve_the_latest_final_answer ... ok
+test recall::artifacts::tests::only_an_action_only_prompt_can_carry_a_topic_forward_by_one_turn ... ok
+test recall::decisions::tests::no_success_or_decision_is_inferred_from_negative_or_tentative_text ... ok
+test builder::tests::fresh_rollout_observes_invalid_utf8_before_filtering_and_counts_raw_bytes ... ok
+test recall::decisions::inbox::spans::tests::repeated_statements_keep_each_original_byte_offset ... ok
+test recall::decisions::tests::repeated_lines_retain_the_current_slice_and_clause_offsets ... ok
+test recall::decisions::inbox::spans::tests::alternating_statements_keep_byte_offsets_and_skip_quotes ... ok
+test recall::decisions::tests::boolean_classifiers_preserve_unicode_boundaries_and_exact_quotes ... ok
+test memory::enforcement::tests::only_regular_bounded_utf8_text_can_hide_a_rule ... ok
+test recall::decisions::inbox::spans::tests::appends_reuse_only_identical_message_prefixes ... ok
+test recall::memories::rules::tests::directory_and_file_symlinks_are_rejected_even_inside_the_project ... ok
+test recall::memories::rules::tests::invalid_targets_are_rejected_and_unreadable_files_are_not_treated_as_absent ... ok
+test db::tests::view_batches_keep_sql_order_and_report_the_first_bad_field ... ok
+test recall::frequencies::tests::one_pass_counts_reject_unsupported_input_without_partial_results ... ok
+test recall::memories::rules::tests::direct_match_skips_examples_and_the_diff_preserves_crlf_without_copying_context ... ok
+test recall::memories::rules::tests::uncertain_insertions_still_allow_whole_line_matches ... ok
+test recall::memories::rules::tests::missing_targets_never_create_a_file_or_an_incomplete_skill ... ok
+test recall::decisions::inbox::spans::tests::shared_sentences_keep_roles_offsets_and_eviction_independent ... ok
+test builder::tests::new_short_rollouts_match_the_two_pass_scan_at_the_replay_boundary ... ok
+test memory::enforcement::tests::validates_persisted_pointers_even_without_a_project ... ok
+test bindings::evidence::tests::unsafe_evidence_prevents_a_partial_recommendation ... ok
+test recall::quote::tests::quote_shortlist_filters_before_limit_and_refills_after_orphan_postings ... ok
+test recall::rank::projection::tests::damaged_truncated_and_wrong_document_are_never_reused ... ok
+test recall::frequencies::tests::corrupt_sparse_or_dense_columns_never_supply_postings ... ok
+test recall::rank::bounds::tests::grouped_title_tag_and_legacy_bounds_never_hide_a_winner ... ok
+test recall::frequencies::tests::changed_fts_rows_and_damaged_columns_never_reuse_scores ... ok
+test recall::rank::bounds::tests::repair_keeps_unverified_slots_out_of_pruning ... ok
+test recall::rank::bounds::tests::repair_rejects_unexpected_previews_on_changed_and_retained_rows ... ok
+test recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows ... ok
+test recall::rank::projection::tests::legacy_writes_and_trigger_loss_invalidate_every_affected_record ... ok
+test recall::rank::bounds::tests::corrupt_previews_and_failed_writes_roll_back_all_repaired_groups ... ok
+test recall::rank::projection::tests::projection_exact_fields_boundaries_and_tail_substrings ... ok
+test recall::rank::bounds::tests::edits_moves_deletes_and_damaged_blocks_cannot_hide_a_candidate ... ok
+test recall::rank::projection::tests::projecting_during_view_load_matches_rereading_the_final_rows ... ok
+test recall::substring::blocks::tests::rolling_positions_preserve_the_four_byte_encoding ... ok
+test recall::rank::projection::tests::lint_covers_projection_text_even_after_checksum_or_trigger_damage ... ok
+test recall::substring::blocks::tests::short_filters_must_cover_all_serialized_windows ... ok
+test recall::rank::bounds::tests::repairing_one_row_preserves_every_unchanged_preview_window ... ok
+test recall::substring::tests::fallback_matches_across_buffer_sizes_without_crossing_rows ... ok
+test redact::compiled_tests::compiled_purge_keeps_encoded_variants_and_rebuilds_after_mutation ... ok
+test redact::compiled_tests::context_filter_matches_mixed_case_and_chinese ... ok
+test recall::substring::blocks::tests::archive_mask_is_checked_and_invalidated_with_each_writer ... ok
+test redact::compiled_tests::union_preserves_word_boundaries_unicode_and_separate_collected_values ... ok
+test tokenizer::dictionary::tests::prefixes_keep_all_matches_and_reject_unknown_second_characters ... ok
+test recall::substring::blocks::tests::old_writers_and_winner_changes_invalidate_only_affected_blocks ... ok
+test tokenizer::hmm::tests::exact_model_and_segmentation_on_short_long_and_mixed_runs ... ok
+test recall::substring::blocks::tests::short_filters_keep_escaped_sources_clipped_quotes_and_legacy_writes ... ok
+test tokenizer::pos::tests::unknown_words_match_jieba_pos_including_rare_characters ... ok
+test tokenizer::tests::ascii_queries_defer_dictionary_without_losing_custom_words_or_aliases ... ok
+test tokenizer::pos::tests::reproduces_exact_pos2_image ... ok
+test tokenizer::tests::fts_preserves_repetitions_boundaries_and_oov_window_limit ... ok
+test tokenizer::tests::mixed_identifiers_split_only_at_ascii_boundaries ... ok
+test tokenizer::tests::identifier_scan_matches_the_original_pattern_at_byte_boundaries ... ok
+test recall::rank::projection::tests::fresh_winners_match_sqlite_samples_and_fall_back_on_mismatch ... ok
+test recall::substring::blocks::tests::matches_unindexed_scan_including_json_and_winner_boundaries ... ok
+test recall::frequencies::tests::exact_native_bm25_per_phrase_column_chunk_and_mask ... ok
+test recall::frequencies::tests::rebuilding_partial_and_edited_blocks_uses_canonical_tokens ... ok
+test recall::substring::blocks::tests::queued_and_streamed_columns_produce_identical_masks ... ok
+test recall::frequencies::tests::rare_identifiers_keep_native_scores_without_polluting_common_aliases ... ok
+test recall::rank::tests::streaming_and_small_batches_read_every_candidate_including_invalid_fields ... ok
+test redact::compiled_tests::cold_filter_covers_every_rule_including_unicode_variants ... ok
+test recall::frequencies::tests::complete_columns_keep_positive_votes_and_native_unknown_terms ... ok
+test tokenizer::tests::repeated_lines_keep_all_fts_positions_in_each_stream ... ok
+test recall::rank::tests::broad_postings_preserve_scores_and_count_each_concept_once ... ok
+test tokenizer::dictionary::tests::every_word_frequency_and_pos_round_trips ... ok
+test tokenizer::lexicon::tests::matches_reference_with_and_without_domain_overrides ... ok
+
+failures:
+
+---- builder::tests::staged_months_only_move_the_managed_snapshots stdout ----
+
+thread 'builder::tests::staged_months_only_move_the_managed_snapshots' (16226954) panicked at src/builder.rs:5504:9:
+assertion failed: !kb.join("raw/extra/unexpected").exists()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- builder::tests::preflight_new_month_requires_every_regular_file stdout ----
+
+thread 'builder::tests::preflight_new_month_requires_every_regular_file' (16226935) panicked at src/builder.rs:5469:9:
+assertion failed: !kb.join("raw/2026-11/unmanaged").exists()
+
+
+failures:
+    builder::tests::preflight_new_month_requires_every_regular_file
+    builder::tests::staged_months_only_move_the_managed_snapshots
+
+test result: FAILED. 101 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+error: test failed, to rerun pass `--lib`

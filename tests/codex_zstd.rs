@@ -344,14 +344,24 @@ fn archive_opt_in_is_shared_by_probe_build_and_explicit_only_mode() {
 
 #[test]
 fn compressed_tool_event_redacts_bare_values_across_cached_sources() {
-    for key in ["password", r"pass\u0077ord"] {
+    for output in [
+        r#""password=MockContext74!""#,
+        r#""pass\u0077ord=MockContext74!""#,
+        r#"{"pass\u0077ord":"MockContext74!"}"#,
+        r#""accessKey=MockContext74!""#,
+        r#""\u0061ccessKey=MockContext74!""#,
+        r#""privateKey=MockContext74!""#,
+        r#""password:\r\nMockContext74!""#,
+    ] {
         let a = Archive::new();
         let bare = LOG.replace("AtlasBeacon", "MockContext74!");
         a.write(PLAIN, bare);
         a.build();
         assert!(a.record().asst[0].contains("MockContext74!"));
         // The tool result is intentionally absent from the extracted dialogue.
-        let event = r#"{"type":"response_item","payload":{"type":"function_call_output","output":"password=MockContext74!"}}"#.replace("password",key);
+        let event =
+            r#"{"type":"response_item","payload":{"type":"function_call_output","output":OUTPUT}}"#
+                .replace("OUTPUT", output);
         a.write(
             "rollout-tool.jsonl.zst",
             frame(&format!("{}\n{event}\n", LOG.replace("main", "tool"))),

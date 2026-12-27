@@ -1,16 +1,17 @@
 use crate::adapters::{self, DiscoveredSource, ParseOutcome, ParsedSource};
 use crate::config::{Config, INDEX_RULES_VERSION};
 use crate::db::{
-    clip_str, CachedClusterTerms, CachedFileMeta, Database, DirtyFileUpdate, SchemaState,
-    SessionTagUpdate, SourceRecordRow, StoredSession,
+    clip_str, CachedClusterTerms, CachedFileMeta, Database, DirtyFileUpdate, FileSignatures,
+    SchemaState, SessionTagUpdate, SessionUpsertEntry, SourceRecordRow, StoredSession,
 };
-use crate::extract::{clean_text, est_tokens, extract_artifacts, extract_turn_conclusions};
+use crate::extract::{
+    clean_text, est_tokens, extract_artifacts, extract_turn_conclusions, message_stats,
+};
 use crate::model::{
     BuildSummary, CleanSession, EntityGraph, GateState, GraphEdge, JsonlCursor, LintIssue,
     LintReport, RawSession, Role, TopicPageMeta,
 };
 
-type SessionUpsertEntry = (CleanSession, String, Vec<String>);
 type WinnerResolution = (Vec<SessionUpsertEntry>, Vec<String>);
 use crate::redact::{line_may_contain_secret_context, Redactor, REDACT_RULES_VERSION};
 use crate::tokenizer::Tokenizer;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
@@ -155,7 +156,18 @@ fn atomic_write_impl(path: &Path, content: &str, sync: bool) -> Result<()> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.engram-tmp.{}", std::process::id()));
     {
-        let mut f = File::create(&tmp)?;
+        // A previous crash can leave a regular temporary file behind. Do
+        // not truncate it in place: it could also have another hard link.
+        let mut f = match File::create_new(&tmp) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&tmp)?.is_file() =>
+            {
+                fs::remove_file(&tmp)?;
+                File::create_new(&tmp)?
+            }
+            other => other?,
+        };
         f.write_all(content.as_bytes())?;
         if sync {
             f.sync_all()?;
@@ -170,11 +182,22 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
     atomic_write_impl(path, content, false)
 }
 
-fn atomic_write_if_changed(path: &Path, content: &str) -> Result<()> {
-    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+// Bound reads of existing files by the size of the newly rendered page.
+// An oversized or unreadable file is never considered a match.
+fn read_snapshot<'a>(path: &Path, len: usize, buffer: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    let mut file = File::open(path).ok()?.take(len as u64 + 1);
+    buffer.clear();
+    buffer.reserve(len + 1);
+    (file.read_to_end(buffer).ok()? == len).then_some(buffer.as_slice())
+}
+
+fn update_snapshot(root: &Path, rel: &str, content: &str) -> Result<()> {
+    check_promotion_target(root, rel)?;
+    let path = root.join(rel);
+    if read_snapshot(&path, content.len(), &mut Vec::new()) == Some(content.as_bytes()) {
         return Ok(());
     }
-    atomic_write(path, content)
+    atomic_write(&path, content)
 }
 
 fn atomic_write_if_normalized_changed(
@@ -231,16 +254,22 @@ fn normalize_index_for_diff(md: &str) -> String {
     out
 }
 
-fn normalize_graph_for_diff(json_str: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(json_str) {
-        Ok(mut v) => {
-            if let Some(obj) = v.as_object_mut() {
-                obj.remove("built_at");
-            }
-            serde_json::to_string(&v).unwrap_or_else(|_| json_str.to_string())
-        }
-        Err(_) => json_str.to_string(),
-    }
+// Graph key order and the creation time are not content. Check existing
+// node counts before serializing the (often large) list of edges.
+fn graph_unchanged(json: &str, graph: &EntityGraph) -> Result<bool> {
+    let Ok(serde_json::Value::Object(mut old)) = serde_json::from_str(json) else {
+        return Ok(false);
+    };
+    old.remove("built_at");
+    let Some(serde_json::Value::Object(nodes)) = old.remove("nodes") else {
+        return Ok(false);
+    };
+    Ok(old.len() == 1
+        && nodes.len() == graph.nodes.len()
+        && graph.nodes.iter().all(|(name, &count)| {
+            nodes.get(name).and_then(serde_json::Value::as_u64) == Some(count as u64)
+        })
+        && old.get("edges") == Some(&serde_json::to_value(&graph.edges)?))
 }
 
 /// Durable fsync'd atomic write for critical state/metadata files (`manifest.json`, `gate.json`, `build.intent`).
@@ -272,6 +301,12 @@ impl Drop for StagingDirGuard {
 
 /// Check each component without following links. A missing directory can be created at promotion.
 fn check_promotion_target(kb_root: &Path, rel: &str) -> Result<()> {
+    inspect_promotion_target(kb_root, rel).map(|_| ())
+}
+
+/// A file shared with a previous generation must be replaced even if the
+/// bytes match. Use the metadata already read while checking each component.
+fn inspect_promotion_target(kb_root: &Path, rel: &str) -> Result<bool> {
     let mut path = kb_root.to_path_buf();
     let mut parts = Path::new(rel).components().peekable();
     while let Some(part) = parts.next() {
@@ -281,10 +316,301 @@ fn check_promotion_target(kb_root: &Path, rel: &str) -> Result<()> {
         path.push(name);
         match fs::symlink_metadata(&path) {
             Ok(m) if parts.peek().is_some() && m.is_dir() => {}
-            Ok(m) if parts.peek().is_none() && m.is_file() => {}
+            Ok(m) if parts.peek().is_none() && m.is_file() => {
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&m) != 1 {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
             Ok(_) => bail!("unexpected staging destination type: {}", path.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+        }
+    }
+    Ok(false)
+}
+
+// A month which disappears from the new manifest is never visited by
+// publication. Check its parents too before unlinking an obsolete path.
+fn remove_managed_file(root: &Path, rel: &str) -> Result<()> {
+    check_promotion_target(root, rel)?;
+    match fs::remove_file(root.join(rel)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+// A directory entry supplies both the name and the type without following
+// links. Recheck the exact set at publication before moving a whole month.
+fn complete_month(directory: &Path, files: &[impl AsRef<str>]) -> Result<bool> {
+    if !directory.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
+    let mut expected: HashSet<_> = files
+        .iter()
+        .filter_map(|s| Path::new(s.as_ref()).file_name())
+        .collect();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !expected.remove(entry.file_name().as_os_str()) || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(expected.is_empty())
+}
+
+fn check_staged_files(root: &Path, stage: &Path, staged_files: &[&str]) -> Result<()> {
+    let mut individual = Vec::new();
+    for group in staged_files.chunk_by(|a, b| Path::new(a).parent() == Path::new(b).parent()) {
+        if group.len() >= 32 {
+            let parent = Path::new(group[0])
+                .parent()
+                .context("invalid staged path")?;
+            if parent.parent() == Some(Path::new("raw"))
+                && root
+                    .join(parent)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                // All siblings have the same missing parent at the destination.
+                // Check both chains once, then every individual source entry.
+                check_promotion_target(root, group[0])?;
+                check_promotion_target(stage, group[0])?;
+                if complete_month(&stage.join(parent), group)? {
+                    continue;
+                }
+            }
+        }
+        individual.extend_from_slice(group);
+    }
+    let checks: Vec<_> = individual
+        .par_iter()
+        .map(|rel| -> Result<()> {
+            if !fs::symlink_metadata(stage.join(rel))?.is_file() {
+                bail!("expected a regular staged file: {rel}");
+            }
+            check_promotion_target(root, rel)
+        })
+        .collect();
+    for result in checks {
+        result?;
+    }
+    Ok(())
+}
+
+/// Publish a new snapshot month with one rename. Never replace an existing
+/// directory, or import anything other than the files checked in preflight.
+/// An existing month (including any unmanaged files) keeps per-file updates.
+fn publish_staged_files(kb: &Path, stage: &Path, files: &[&str]) -> Result<()> {
+    for group in files.chunk_by(|a, b| Path::new(a).parent() == Path::new(b).parent()) {
+        let parent = Path::new(group[0])
+            .parent()
+            .context("invalid staged path")?;
+        let dst_dir = kb.join(parent);
+        if group.len() > 1
+            && parent.parent() == Some(Path::new("raw"))
+            && dst_dir
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            let src_dir = stage.join(parent);
+            if complete_month(&src_dir, group)? && fs::rename(&src_dir, &dst_dir).is_ok() {
+                continue;
+            }
+        }
+        fs::create_dir_all(&dst_dir)?;
+        let publish = |rel: &&str| -> Result<()> {
+            let dst = kb.join(rel);
+            fs::rename(stage.join(rel), &dst)
+                .with_context(|| format!("failed to publish {}", dst.display()))?;
+            Ok(())
+        };
+        // Only disjoint, preflighted snapshots may move concurrently.
+        // Join each month before the wiki, database and manifest can move.
+        if group.len() >= 64 && parent.parent() == Some(Path::new("raw")) {
+            group
+                .par_chunks(group.len().div_ceil(4))
+                .try_for_each(|chunk| chunk.iter().try_for_each(publish))?;
+        } else {
+            group.iter().try_for_each(publish)?;
+        }
+    }
+    Ok(())
+}
+
+// Only kept for the lifetime of the writer lock. A rebuild still renders
+// every page with the new redaction context. Do not put a second copy of an
+// identical page in staging or change its inode at publication.
+type RetainedSnapshots = HashMap<String, (usize, [u8; 32])>;
+
+fn stage_snapshots(
+    root: &Path,
+    updates: &[SessionUpsertEntry],
+    redactor: &Redactor,
+    published: Option<&Path>,
+) -> Result<RetainedSnapshots> {
+    // This is the private staging tree. Never write directly to the live
+    // snapshot or overwrite a colliding staged path.
+    let mut parents = HashSet::new();
+    let mut destinations = HashSet::new();
+    for (_, rel, _) in updates {
+        // Retained pages do not go through create_new's collision check.
+        if published.is_some() && !destinations.insert(rel) {
+            bail!("duplicate staged snapshot: {rel}");
+        }
+        let parent = Path::new(rel).parent().context("invalid raw path")?;
+        if parents.insert(parent) {
+            fs::create_dir_all(root.join(parent))?;
+        }
+    }
+    drop(destinations);
+    // Bound filesystem contention with the concurrent SQLite writer.
+    let workers = if published.is_some() { 6 } else { 3 };
+    updates
+        .par_chunks(updates.len().div_ceil(workers).max(1))
+        .map(|batch| -> Result<RetainedSnapshots> {
+            let mut retained = HashMap::new();
+            let mut buffer = Vec::new();
+            for (clean, rel, _) in batch {
+                let raw = render_raw_snapshot(clean, redactor);
+                if let Some(kb) = published {
+                    if inspect_promotion_target(kb, rel)?
+                        && read_snapshot(&kb.join(rel), raw.len(), &mut buffer)
+                            == Some(raw.as_bytes())
+                    {
+                        retained.insert(
+                            rel.clone(),
+                            (raw.len(), Sha256::digest(raw.as_bytes()).into()),
+                        );
+                        continue;
+                    }
+                }
+                File::create_new(root.join(rel))?.write_all(raw.as_bytes())?;
+            }
+            Ok(retained)
+        })
+        .try_reduce(HashMap::new, |mut a, b| {
+            a.extend(b);
+            Ok(a)
+        })
+}
+
+// Detect missing files, changed bytes and links introduced while the private
+// SQLite database was being written. Fail before replacing even the backup.
+fn check_retained_snapshots(root: &Path, retained: &RetainedSnapshots) -> Result<()> {
+    // Keep the number of competing readers bounded even on large machines.
+    let entries: Vec<_> = retained.iter().collect();
+    entries
+        .par_chunks(entries.len().div_ceil(6).max(1))
+        .try_for_each(|batch| {
+            let mut buffer = Vec::new();
+            for &(rel, &(size, digest)) in batch {
+                let page = if inspect_promotion_target(root, rel)? {
+                    read_snapshot(&root.join(rel), size, &mut buffer)
+                } else {
+                    None
+                };
+                if !page.is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == digest) {
+                    bail!("snapshot changed during rebuild: {rel}");
+                }
+            }
+            Ok(())
+        })
+}
+
+// Both tasks are read-only with respect to the live generation. The backup
+// stays in private staging until every retained page has passed inspection.
+fn prepare_backup(
+    root: &Path,
+    retained: &RetainedSnapshots,
+    live_db_path: &Path,
+    staged_backup: &Path,
+    live_had_legacy_secret_cache: bool,
+) -> Result<bool> {
+    let copy = || -> Result<bool> {
+        // Include committed WAL pages. Keep the source read-only without query_only,
+        // which would also block SQLite from writing the new snapshot.
+        rusqlite::Connection::open_with_flags(
+            live_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?
+        .execute(
+            "VACUUM INTO ?1",
+            [staged_backup.to_str().context("invalid backup path")?],
+        )
+        .context("failed to back up live archive")?;
+        let scrubbed = Database::scrub_legacy_secret_cache_at_path(staged_backup)
+            .context("failed to scrub legacy secret cache from backup")?;
+        if live_had_legacy_secret_cache && !scrubbed {
+            bail!("legacy secret cache was not scrubbed from backup");
+        }
+        Ok(scrubbed)
+    };
+    if retained.is_empty() {
+        return copy();
+    }
+    let (checked, backup) = rayon::join(|| check_retained_snapshots(root, retained), copy);
+    checked?;
+    backup
+}
+
+fn write_snapshots(
+    root: &Path,
+    to_upsert: &[SessionUpsertEntry],
+    redactor: &Redactor,
+) -> Result<()> {
+    // Reuse the normal staging area. The next build cleans it under the
+    // writer lock even if this process exits before its Drop guard runs.
+    // Never leave a second, untracked copy under the published raw tree.
+    let raw = root.join("raw");
+    let stage = root.join("_system/staging");
+    if to_upsert.len() >= 64
+        && raw.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && raw
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
+        && fs::create_dir(&stage).is_ok()
+    {
+        let _guard = StagingDirGuard::new(stage.clone());
+        stage_snapshots(&stage, to_upsert, redactor, None)?;
+        let mut files: Vec<_> = to_upsert.iter().map(|(_, rel, _)| rel.as_str()).collect();
+        files.sort_unstable();
+        check_staged_files(root, &stage, &files)?;
+        match publish_staged_files(root, &stage, &files) {
+            // A separately mounted raw tree needs local temporary files.
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::CrossesDevices) => {}
+            result => return result,
+        }
+    }
+    // Large live batches share the same build intent and transaction
+    // barrier. Keep per-file atomic replacement and unchanged-file checks.
+    if to_upsert.len() >= 64 {
+        let mut destinations = HashSet::with_capacity(to_upsert.len());
+        if to_upsert.iter().all(|(_, rel, _)| destinations.insert(rel)) {
+            return to_upsert
+                .par_chunks(to_upsert.len().div_ceil(8))
+                .try_for_each(|batch| {
+                    for (clean, rel, _) in batch {
+                        let page = render_raw_snapshot(clean, redactor);
+                        update_snapshot(root, rel, &page)?;
+                    }
+                    Ok(())
+                });
+        }
+    }
+    // Preserve write order for overlapping destinations.
+    for batch in to_upsert.chunks(32) {
+        let render = |(clean, _, _): &SessionUpsertEntry| render_raw_snapshot(clean, redactor);
+        let pages: Vec<_> = if batch.len() < 4 {
+            batch.iter().map(render).collect()
+        } else {
+            batch.par_iter().map(render).collect()
+        };
+        for ((_, rel, _), page) in batch.iter().zip(pages) {
+            update_snapshot(root, rel, &page)?;
         }
     }
     Ok(())
@@ -309,6 +635,43 @@ fn is_safe_manifest_rel_path(rel: &str) -> bool {
         }
     }
     true
+}
+
+// A complete month proves existence for all of its regular files with one
+// directory scan. Extra entries, links, unreadable directories and unusual
+// manifest paths must retain the per-path semantics of the repair check.
+fn missing_raw_snapshots(root: &Path, files: &[String]) -> bool {
+    fn parent(path: &str) -> Option<&str> {
+        path.rsplit_once('/').map(|(dir, _)| dir)
+    }
+    let missing = |s: &String| is_safe_manifest_rel_path(s) && !root.join(s).exists();
+    if files.len() < 128 {
+        return files.iter().any(missing);
+    }
+    files
+        .par_chunk_by(|a, b| parent(a) == parent(b))
+        .any(|group| {
+            if group.len() >= 32 {
+                if let Some(dir) = parent(&group[0]) {
+                    if Path::new(dir).parent() == Some(Path::new("raw"))
+                        && group.iter().all(|s| {
+                            let file = &s[dir.len() + 1..];
+                            !matches!(file, "" | "." | "..")
+                                && !file.contains('\\')
+                                && is_safe_manifest_rel_path(s)
+                        })
+                        && group
+                            .iter()
+                            .max_by_key(|s| s.len())
+                            .is_some_and(|s| root.join(s).is_file())
+                        && complete_month(&root.join(dir), group).unwrap_or(false)
+                    {
+                        return false;
+                    }
+                }
+            }
+            group.par_iter().with_min_len(32).any(missing)
+        })
 }
 
 fn load_manifest(kb_root: &Path) -> (ManagedManifest, bool) {
@@ -380,34 +743,101 @@ pub fn raw_snapshot_rel_path(canonical_id: &str, end_ts: f64) -> String {
 }
 
 fn unescape_json_escapes(line: &str) -> String {
-    if !line.contains('\\') {
-        return line.to_string();
+    // Equivalent to replacing backslash-quote, backslash-n, backslash-t
+    // and finally paired backslashes, in that order (not a JSON decoder).
+    // For N backslashes before an escape, one is consumed before pairing.
+    let mut rest = line;
+    let mut out = String::with_capacity(line.len());
+    while let Some(i) = memchr::memchr(b'\\', rest.as_bytes()) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let n = tail.as_bytes().iter().take_while(|&&b| b == b'\\').count();
+        rest = &tail[n..];
+        let escape = match rest.as_bytes().first() {
+            Some(b'n') => '\n',
+            Some(b't') => '\t',
+            Some(b'"') => '"',
+            _ => {
+                out.push_str(&tail[..n.div_ceil(2)]);
+                continue;
+            }
+        };
+        out.push_str(&tail[..n / 2]);
+        out.push(escape);
+        rest = &rest[1..];
     }
-    line.replace("\\\"", "\"")
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\\\", "\\")
+    out.push_str(rest);
+    out
 }
 
 fn collect_line(slice: &[u8], r: &mut Redactor) {
-    let line = String::from_utf8_lossy(slice);
-    if line_may_contain_secret_context(&line) {
-        r.collect(&line);
-        if line.contains('\\') {
-            r.collect(&unescape_json_escapes(&line));
+    collect_input(slice, &String::from_utf8_lossy(slice), r);
+}
+
+fn collect_input(bytes: &[u8], line: &str, r: &mut Redactor) {
+    let context = collect_text(line, r);
+    let Some(first) = memchr::memchr(b'\\', bytes) else {
+        return;
+    };
+    // Unicode and slash escapes can hide even the context marker. Preserve
+    // key/value pairs and also check actual decoded strings: serializing a
+    // string again would re-escape CRLF and other control characters.
+    let encoded = memchr::memchr_iter(b'\\', &bytes[first..])
+        .any(|i| matches!(bytes.get(first + i + 1), Some(b'u' | b'/')));
+    if context || encoded {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            if encoded {
+                collect_text(&value.to_string(), r);
+            }
+            collect_json_strings(&value, r);
         }
     }
+}
+
+fn collect_json_strings(value: &serde_json::Value, r: &mut Redactor) {
+    match value {
+        serde_json::Value::String(s) => r.collect(s),
+        serde_json::Value::Object(fields) => {
+            for field in fields.values() {
+                collect_json_strings(field, r);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, r);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_text(line: &str, r: &mut Redactor) -> bool {
+    if !line_may_contain_secret_context(line) {
+        return false;
+    }
+    r.collect(line);
+    if line.contains('\\') {
+        r.collect(&unescape_json_escapes(line));
+    }
+    true
 }
 
 /// Lossy, bounded-line secret scanner: rejects non-regular files (FIFO/device/symlink), enforces
 /// size cap, and uses `read_until(b'\n')` + `from_utf8_lossy` so a single invalid UTF-8 byte NEVER
 /// aborts secret collection for the rest of the file!
+enum ScannedInput {
+    Snapshot(scan::Log),
+    Collected(ParseOutcome),
+    Rollout(Result<ParsedSource>),
+}
+
 fn scan_file_for_secrets(
     path: &Path,
     r: &mut Redactor,
     snapshot: bool,
     plan: Option<&scan::Plan>,
-) -> Result<Option<scan::Log>> {
+    fresh_rollout: bool,
+) -> Result<Option<ScannedInput>> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!(
@@ -435,7 +865,28 @@ fn scan_file_for_secrets(
     // A live log can grow throughout a build. Only publish the same bytes
     // that went through this scan and leave later appends to the next refresh.
     if snapshot {
-        return scan::read(file, meta.len(), r, plan).map(Some);
+        // Short, new, uncompressed Codex logs have no old cursor or replay
+        // plan. Observe every raw line before event filtering. Keep decoded
+        // field collection in its original global phase, before sanitizing.
+        if fresh_rollout && meta.len() < scan::MIN_BYTES && plan.is_none() {
+            let mut scanned = 0u64;
+            let parsed = adapters::parse_new_rollout(path, file, meta.len(), &mut |bytes, line| {
+                scanned += bytes.len() as u64;
+                collect_input(bytes, line, r);
+            });
+            if scanned != meta.len() {
+                if let Err(error) = parsed {
+                    if error.is::<std::io::Error>() {
+                        return Err(error);
+                    }
+                }
+                bail!("source shortened during secret scan");
+            }
+            return Ok(Some(ScannedInput::Rollout(parsed)));
+        }
+        return scan::read(file, meta.len(), r, plan)
+            .map(ScannedInput::Snapshot)
+            .map(Some);
     }
     adapters::read_bounded_lines(file, file_limit, line_limit, |slice| collect_line(slice, r))?;
     Ok(None)
@@ -498,6 +949,51 @@ fn sanitize_record(raw: &RawSession, path_str: &str, redactor: &Redactor) -> Sou
     }
 }
 
+struct SanitizedSource {
+    rows: Vec<SourceRecordRow>,
+    excluded_ids: Vec<String>,
+    cursor: Option<JsonlCursor>,
+    reused: u64,
+    empty: bool,
+}
+
+fn sanitize_source(
+    source: ParsedSource,
+    path: &str,
+    agent: &str,
+    redactor: &Redactor,
+) -> SanitizedSource {
+    // An explicit exclusion must not be mistaken for a failed empty parse.
+    let empty = matches!(source.outcome, ParseOutcome::Empty);
+    let (batch, excluded_ids) = match source.outcome {
+        ParseOutcome::Empty => (Vec::new(), Vec::new()),
+        ParseOutcome::Excluded(ids) => (Vec::new(), ids),
+        ParseOutcome::Sessions(batch) => (batch, Vec::new()),
+        ParseOutcome::Mixed(batch, ids) => (batch, ids),
+    };
+    let clean = |raw: &RawSession| sanitize_record(raw, path, redactor);
+    let rows: Vec<_> = if batch.len() <= 1 {
+        batch.iter().map(clean).collect()
+    } else {
+        batch.par_iter().map(clean).collect()
+    };
+    // A resumable Claude prefix must be lossless. Never replay a
+    // sanitized title or turn as if it were the original parser state.
+    let cursor = source.cursor.filter(|_| {
+        agent != "claude"
+            || matches!((batch.as_slice(), rows.as_slice()),
+            ([raw], [row]) if raw.title == row.title && raw.cwd == row.cwd
+                && raw.prompts == row.prompts && raw.asst == row.asst)
+    });
+    SanitizedSource {
+        rows,
+        excluded_ids,
+        cursor,
+        reused: source.reused,
+        empty,
+    }
+}
+
 fn collect_decoded(redactor: &mut Redactor, outcome: &ParseOutcome) {
     if let ParseOutcome::Sessions(batch) | ParseOutcome::Mixed(batch, _) = outcome {
         for raw in batch {
@@ -512,13 +1008,45 @@ fn collect_decoded(redactor: &mut Redactor, outcome: &ParseOutcome) {
 
 struct SecretScanOutput {
     reused: u64,
-    decoded: HashMap<String, ParseOutcome>,
+    // Each input points into cache_entries, which owns its exact path.
+    inputs: Vec<(usize, ScannedInput)>,
     redactor: Redactor,
-    snapshots: HashMap<String, JsonlCursor>,
+    // Transient evidence, indexed by cache entry, never written to disk.
+    raw_contexts: HashMap<usize, Redactor>,
     cache_entries: Vec<(String, String, bool)>,
     failed_paths: HashSet<String>,
     incomplete_context: bool,
     warnings: Vec<String>,
+}
+
+// This is a scanner cache key, separate from the public source signature
+// and redaction rules. A line replay is only sufficient if it covers
+// every value the adapter found, including values split across blocks.
+// Never trust an older writer's clean flag or sanitized checkpoint here.
+const SCAN_REVISION: &str = "j3:";
+const DECODE_REQUIRED: &str = "d3:";
+
+fn collect_cached_fields(
+    path: &Path,
+    agent: &str,
+    input: Option<&ScannedInput>,
+    raw: &mut Redactor,
+) -> Result<bool> {
+    let outcome = if let Some(ScannedInput::Snapshot(log)) = input {
+        let snapshot = Some(&log.cursor);
+        if agent == "claude" {
+            adapters::parse_claude_log(path, None, snapshot, &mut false)?.outcome
+        } else {
+            adapters::parse_codex_log(path, None, snapshot)?.outcome
+        }
+    } else {
+        adapters::iter_sessions_with_outcome(path, Some(agent))?
+    };
+    let mut decoded = Redactor::new();
+    collect_decoded(&mut decoded, &outcome);
+    let needs_decode = !raw.covers(&decoded);
+    raw.merge_from(&decoded);
+    Ok(needs_decode)
 }
 
 /// Incremental Rayon parallel secret-context scan: skips unchanged CLEAN files using `file_secret_cache`
@@ -530,20 +1058,36 @@ fn collect_global_redactor_incremental(
     secret_cache: &HashMap<String, (String, bool)>,
     unavailable_secret_paths: &[String],
     force_rescan: bool,
+    new_archive: bool,
     plans: &mut scan::Plans,
 ) -> SecretScanOutput {
-    let dirty: HashSet<&Path> = dirty_files.iter().map(|(_, p, _)| p.as_path()).collect();
+    // A first build usually scans exactly the dirty list. Confirm this before
+    // avoiding the temporary path set; keep Path equality for mixed updates.
+    let all_dirty = all_files.len() == dirty_files.len()
+        && all_files
+            .iter()
+            .zip(dirty_files)
+            .all(|(a, b)| a.1.as_os_str() == b.1.as_os_str());
+    let dirty: HashSet<&Path> = if all_dirty {
+        HashSet::new()
+    } else {
+        dirty_files.iter().map(|(_, p, _)| p.as_path()).collect()
+    };
+    let is_dirty = |path: &Path| all_dirty || dirty.contains(path);
     let mut global = Redactor::new();
     let mut to_scan: Vec<&(String, PathBuf, String)> = Vec::new();
     for item in all_files {
-        let p_str = item.1.to_string_lossy().to_string();
         if !force_rescan
-            && !(dirty.contains(item.1.as_path())
+            && !secret_cache.is_empty()
+            && !(is_dirty(item.1.as_path())
                 && ((item.0 == "codex" && adapters::compressed_rollout(&item.1))
                     || adapters::export_archive(&item.1, &item.0)))
         {
-            if let Some((cached_sig, has_secrets)) = secret_cache.get(&p_str) {
-                if cached_sig == &item.2 && !*has_secrets {
+            if let Some((cached_sig, has_secrets)) =
+                secret_cache.get(item.1.to_string_lossy().as_ref())
+            {
+                if !*has_secrets && cached_sig.strip_prefix(SCAN_REVISION) == Some(item.2.as_str())
+                {
                     continue;
                 }
             }
@@ -557,13 +1101,15 @@ fn collect_global_redactor_incremental(
             let p_str = path.to_string_lossy().to_string();
             let mut r = Redactor::new();
             let mut errs = Vec::new();
-            let mut snapshot = None;
-            let mut decoded = None;
+            let mut scanned = None;
+            let mut decoded = false;
             if path.is_dir() {
                 for entry_res in WalkDir::new(path).max_depth(6) {
                     match entry_res {
                         Ok(e) if e.file_type().is_file() => {
-                            if let Err(err) = scan_file_for_secrets(e.path(), &mut r, false, None) {
+                            if let Err(err) =
+                                scan_file_for_secrets(e.path(), &mut r, false, None, false)
+                            {
                                 errs.push(format!(
                                     "secret-scan failed ({}): {err}",
                                     e.path().display()
@@ -584,21 +1130,16 @@ fn collect_global_redactor_incremental(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if agent == "codex" && adapters::compressed_rollout(path) {
-                    match adapters::parse_rollout(path, None, None, |line| {
-                        collect_line(line, &mut r);
-                        // Escaped keys/values can also occur in ignored tool output.
-                        if line.contains(&b'\\') && line.windows(2).any(|w| w == br"\u") {
-                            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
-                                collect_line(value.to_string().as_bytes(), &mut r);
-                            }
-                        }
+                    decoded = true;
+                    match adapters::parse_rollout(path, None, None, |line, text| {
+                        collect_input(line, text, &mut r);
                     }) {
                         Ok(parsed) => {
                             // Merge decoded context even when only the secret cache
                             // needs refreshing. Retain a snapshot only for dirty rows.
                             collect_decoded(&mut r, &parsed.outcome);
-                            if dirty.contains(path.as_path()) {
-                                decoded = Some(parsed.outcome);
+                            if is_dirty(path.as_path()) {
+                                scanned = Some(ScannedInput::Collected(parsed.outcome));
                             }
                         }
                         Err(err) => errs.push(format!(
@@ -611,6 +1152,7 @@ fn collect_global_redactor_incremental(
                     || adapters::export_archive(path, agent)
                 {
                     // Keep the exact snapshot we scanned, including any exclusions.
+                    decoded = true;
                     let result = if adapters::export_archive(path, agent) {
                         adapters::export_zip::parse_with(path, agent, |text| {
                             collect_line(text.as_bytes(), &mut r)
@@ -628,8 +1170,8 @@ fn collect_global_redactor_incremental(
                     match result {
                         Ok(outcome) => {
                             collect_decoded(&mut r, &outcome);
-                            if dirty.contains(path.as_path()) {
-                                decoded = Some(outcome);
+                            if is_dirty(path.as_path()) {
+                                scanned = Some(ScannedInput::Collected(outcome));
                             }
                         }
                         Err(err) => errs.push(format!(
@@ -643,22 +1185,51 @@ fn collect_global_redactor_incremental(
                         &mut r,
                         matches!(agent.as_str(), "codex" | "claude") && ext == "jsonl",
                         plans.get(&p_str),
+                        new_archive && agent == "codex" && is_dirty(path.as_path()),
                     ) {
-                        Ok(s) => snapshot = s,
+                        Ok(s) => scanned = s,
                         Err(err) => {
                             errs.push(format!("secret-scan failed ({}): {err}", path.display()))
                         }
                     }
                 }
             }
-            (p_str, dep_sig.clone(), r, errs, snapshot, decoded)
+            let mut revision = SCAN_REVISION;
+            let needs_fields = if is_dirty(path) {
+                // An append may resume from already sanitized messages. If
+                // the old writer did not prove line coverage, collect from
+                // the original bounded snapshot before using that prefix.
+                matches!(scanned, Some(ScannedInput::Snapshot(_)))
+                    && secret_cache
+                        .get(&p_str)
+                        .is_some_and(|(sig, _)| !sig.starts_with(SCAN_REVISION))
+            } else {
+                // No dirty-row parse follows for an unchanged source.
+                !secret_cache.get(&p_str).is_some_and(|(sig, _)| {
+                    sig.strip_prefix(SCAN_REVISION) == Some(dep_sig.as_str())
+                })
+            };
+            if !decoded && errs.is_empty() && needs_fields {
+                match collect_cached_fields(path, agent, scanned.as_ref(), &mut r) {
+                    Ok(true) => revision = DECODE_REQUIRED,
+                    Ok(false) => {}
+                    Err(err) => {
+                        revision = DECODE_REQUIRED;
+                        errs.push(format!(
+                            "secret-scan decode failed ({}): {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            (p_str, format!("{revision}{dep_sig}"), r, errs, scanned)
         })
         .collect();
 
     let mut reused = 0;
-    let mut decoded = HashMap::new();
-    let mut snapshots = HashMap::new();
-    let mut new_cache_entries = Vec::new();
+    let mut inputs = Vec::with_capacity(partials.iter().filter(|row| row.4.is_some()).count());
+    let mut new_cache_entries = Vec::with_capacity(partials.len());
+    let mut raw_contexts = HashMap::new();
     let mut failed_paths = HashSet::new();
     let mut warnings = Vec::new();
     let mut incomplete_context = false;
@@ -668,23 +1239,26 @@ fn collect_global_redactor_incremental(
             "secret-scan context incomplete: previously secret-bearing source unavailable (preserving existing archive): {p}"
         ));
     }
-    for (p_str, dep_sig, r, errs, snapshot, outcome) in partials {
+    for (p_str, dep_sig, r, errs, scanned) in partials {
         if errs.is_empty() {
-            if let Some(outcome) = outcome {
-                decoded.insert(p_str.clone(), outcome);
-            }
-            if let Some(log) = snapshot {
-                reused += log.reused;
-                plans.update(&p_str, log.plan);
-                snapshots.insert(p_str.clone(), log.cursor);
+            if let Some(mut input) = scanned {
+                if let ScannedInput::Snapshot(log) = &mut input {
+                    reused += log.reused;
+                    plans.update(&p_str, log.plan.take());
+                }
+                inputs.push((new_cache_entries.len(), input));
             }
             let has_secrets = r.has_secrets();
             global.merge_from(&r);
+            if has_secrets && is_dirty(Path::new(&p_str)) {
+                raw_contexts.insert(new_cache_entries.len(), r);
+            }
             new_cache_entries.push((p_str, dep_sig, has_secrets));
         } else {
-            if secret_cache
-                .get(&p_str)
-                .is_some_and(|(_, had_secrets)| *had_secrets)
+            if dep_sig.starts_with(DECODE_REQUIRED)
+                || secret_cache
+                    .get(&p_str)
+                    .is_some_and(|(_, had_secrets)| *had_secrets)
             {
                 incomplete_context = true;
             }
@@ -698,8 +1272,8 @@ fn collect_global_redactor_incremental(
     SecretScanOutput {
         reused,
         redactor: global,
-        decoded,
-        snapshots,
+        raw_contexts,
+        inputs,
         cache_entries: new_cache_entries,
         failed_paths,
         incomplete_context,
@@ -828,11 +1402,57 @@ pub(crate) fn check_sources(
     kb_root: &Path,
     timings: &mut SourceTimings,
 ) -> Result<bool> {
-    let _lock = KbReadLock::acquire(kb_root)?;
+    let lock = KbReadLock::acquire(kb_root)?;
+    let large = lock.is_held()
+        && kb_root
+            .join("_system/engram.db")
+            .metadata()
+            .is_ok_and(|meta| meta.len() >= 2 * 1024 * 1024);
+    let discover = || {
+        let start = Instant::now();
+        let paths = if large {
+            cfg.unchecked_candidates()
+        } else {
+            cfg.discover_sources().sources
+        };
+        (paths, start.elapsed().as_micros())
+    };
+    let load = || {
+        let start = Instant::now();
+        let result = read_signatures(cfg, kb_root, Some(&lock));
+        (result, start.elapsed().as_micros())
+    };
+    // Finish enumerating before checking the actual files. A normal
+    // search need only stat each regular file once for both size and date.
+    let ((discovery, discovery_us), (cache, cache_us)) = if large {
+        rayon::join(discover, load)
+    } else {
+        (discover(), load())
+    };
+    timings.discovery = discovery_us;
+    timings.cache_read = cache_us;
+    let cache = cache?;
+    if !large || cache.is_none() {
+        return Ok(check_discovered(
+            cfg,
+            &discovery,
+            cache.as_ref(),
+            timings,
+            false,
+        ));
+    }
+    if !check_discovered(cfg, &discovery, cache.as_ref(), timings, true) {
+        return Ok(false);
+    }
+    // Changes, uncertain types and irregular roots need the complete
+    // discovery rules, including oversized files and alternate formats.
     let start = Instant::now();
-    let discovery = cfg.discover_sources();
-    timings.discovery = start.elapsed().as_micros();
-    check_discovered(cfg, kb_root, &discovery.sources, timings)
+    let full = cfg.discover_sources();
+    timings.discovery += start.elapsed().as_micros();
+    let probes = timings.signatures;
+    let changed = check_discovered(cfg, &full.sources, cache.as_ref(), timings, false);
+    timings.signatures += probes;
+    Ok(changed)
 }
 
 /// The caller holds a read lock and may already have discovered the sources for status reporting.
@@ -841,62 +1461,132 @@ pub fn has_changes_in_sources(
     kb_root: &Path,
     sources: &[DiscoveredSource],
 ) -> Result<bool> {
-    check_discovered(cfg, kb_root, sources, &mut SourceTimings::default())
+    Ok(check_discovered(
+        cfg,
+        sources,
+        read_signatures(cfg, kb_root, None)?.as_ref(),
+        &mut SourceTimings::default(),
+        false,
+    ))
 }
 
-fn check_discovered(
+fn read_signatures(
     cfg: &Config,
     kb_root: &Path,
-    sources: &[DiscoveredSource],
-    timings: &mut SourceTimings,
-) -> Result<bool> {
-    let start = Instant::now();
-    match Database::schema_state(kb_root) {
-        SchemaState::Fresh => return Ok(sources.iter().any(|s| !s.files.is_empty())),
-        SchemaState::Outdated(_) | SchemaState::Corrupt(_) => return Ok(true),
-        SchemaState::Current => {}
-    }
-    let db = Database::open_readonly(kb_root)?;
+    lock: Option<&KbReadLock>,
+) -> Result<Option<FileSignatures>> {
+    let db = match Database::current_reader(kb_root, lock) {
+        Ok(db) => db,
+        Err(SchemaState::Fresh) => return Ok(Some(Vec::new())),
+        Err(_) => return Ok(None),
+    };
+    db.conn
+        .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
     if kb_root.join("_system/build.intent").exists()
         || db.get_meta("build_in_progress")?.as_deref() == Some("1")
         || db.get_meta("pipeline_fingerprint")?.as_deref() != Some(&cfg.pipeline_fingerprint())
         || db.get_meta("tokenizer_fingerprint")?.as_deref() != Some(&cfg.tokenizer_fingerprint())
         || db.get_meta("redact_rules_version")?.as_deref() != Some(REDACT_RULES_VERSION)
     {
-        return Ok(true);
+        return Ok(None);
     }
+    Ok(Some(db.file_signatures()?))
+}
 
-    let file_cache = db.file_signatures()?;
-    timings.cache_read = start.elapsed().as_micros();
+fn check_discovered(
+    cfg: &Config,
+    sources: &[DiscoveredSource],
+    cache: Option<&FileSignatures>,
+    timings: &mut SourceTimings,
+    probe: bool,
+) -> bool {
+    let Some(rows) = cache else {
+        return true;
+    };
     let start = Instant::now();
-    let mut current_paths = HashSet::with_capacity(file_cache.len());
+    // A new archive often stores rows in discovery order. Check every
+    // native filename before taking this path. SQLite does not promise row
+    // order, and overlapping roots or lossy paths need first-owner lookup.
+    let aligned = sources
+        .iter()
+        .flat_map(|s| &s.files)
+        .map(|p| p.as_os_str())
+        .eq(rows.iter().map(|r| std::ffi::OsStr::new(&r.0)));
+    let mut file_cache = HashMap::new();
+    if !aligned {
+        file_cache.extend(rows.iter().map(|r| (r.0.as_str(), Some(r))));
+    }
+    let mut remaining = rows.len();
     for src in sources {
-        let mut batch = adapters::SignatureBatch::default();
         let pver = adapters::parser_version(&src.agent);
+        let mut checks = Vec::with_capacity(src.files.len());
         for f in &src.files {
-            let key = f.to_string_lossy();
-            if !current_paths.insert(key.clone()) {
-                continue;
-            }
-            if !matches!(file_cache.get(key.as_ref()), Some((agent, signature, version))
-                if agent == &src.agent && *version == pver && *signature == batch.signature(f, &src.agent))
-            {
+            let (_, agent, signature, version) = if aligned {
+                &rows[rows.len() - remaining]
+            } else {
+                let key = f.to_string_lossy();
+                if probe && f.to_str().is_none() {
+                    timings.signatures = start.elapsed().as_micros();
+                    return true;
+                }
+                let Some(slot) = file_cache.get_mut(key.as_ref()) else {
+                    timings.signatures = start.elapsed().as_micros();
+                    return true;
+                };
+                let Some(row) = slot.take() else {
+                    // Two different caps can apply to overlapping roots.
+                    // Resolve their first accepted owner by full discovery.
+                    if probe {
+                        timings.signatures = start.elapsed().as_micros();
+                        return true;
+                    }
+                    continue;
+                };
+                row
+            };
+            if agent != &src.agent || *version != pver {
                 timings.signatures = start.elapsed().as_micros();
-                return Ok(true);
+                return true;
             }
+            remaining -= 1;
+            checks.push((f, signature.as_str()));
+        }
+        // A discovery list may be stale: always stat again, including symlinks
+        // and companion files. Share the canonical parent only within a batch.
+        let changed = |chunk: &[(&PathBuf, &str)]| {
+            let mut batch = adapters::SignatureBatch::default();
+            chunk.iter().any(|(f, expected)| {
+                if probe {
+                    !batch.current_file(f, &src.agent, expected)
+                } else {
+                    batch.signature(f, &src.agent) != *expected
+                }
+            })
+        };
+        let dirty = if checks.len() >= 128 {
+            checks
+                .par_chunks(checks.len().div_ceil(8).max(32))
+                .any(changed)
+        } else {
+            changed(&checks)
+        };
+        if dirty {
+            timings.signatures = start.elapsed().as_micros();
+            return true;
         }
     }
     timings.signatures = start.elapsed().as_micros();
-
+    // Every distinct discovered path was checked against the cache.
+    if remaining == 0 {
+        return false;
+    }
     let active_roots = cfg.active_roots();
-    for cached_path in file_cache.keys() {
-        if !current_paths.contains(cached_path.as_str())
-            && is_confirmed_removed(cached_path, &active_roots)
-        {
-            return Ok(true);
+    for (cached_path, entry) in &file_cache {
+        if entry.is_some() && is_confirmed_removed(cached_path, &active_roots) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 pub fn run_build(cfg: &Config, kb_root: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
@@ -991,11 +1681,26 @@ pub(crate) fn run_locked(
         None
     };
 
-    let mut db = if use_staging {
-        Database::open_at_path(&staging_db_path)?
+    // For a new database the number of inputs can guide SQLite's initial
+    // page size. Reuse this discovery and re-stat the files below as usual.
+    let initial =
+        (use_staging || matches!(schema_state, SchemaState::Fresh)).then(|| cfg.discover_sources());
+    let input_files = initial
+        .as_ref()
+        .map_or(0, |d| d.sources.iter().map(|s| s.files.len()).sum());
+    let db_path = if use_staging {
+        &staging_db_path
     } else {
-        Database::open(kb_root)?
+        &live_db_path
     };
+    let mut db = Database::open_for_build(db_path, input_files)?;
+    if use_staging {
+        // This private database has one owner until checked close and
+        // promotion. Write new pages directly instead of copying the entire
+        // database through a WAL. Keep journaling and synchronous writes.
+        db.conn
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE;")?;
+    }
 
     let prev_in_progress = !use_staging
         && db
@@ -1024,7 +1729,22 @@ pub(crate) fn run_locked(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let discovery = cfg.discover_sources();
+    // Under the exclusive writer lock these three checks are independent.
+    // Preserve discovery errors first and re-stat sources before cache hits.
+    let discover = || initial.unwrap_or_else(|| cfg.discover_sources());
+    let missing_raw = || missing_raw_snapshots(kb_root, &prev_manifest.raw_files);
+    let (discovery, cached, missing_managed_raw) = if use_staging {
+        (discover(), Ok(HashMap::new()), false)
+    } else if prev_manifest.raw_files.len() >= 128 {
+        let reader = &mut db;
+        let ((sources, cache), missing) = rayon::join(
+            || rayon::join(discover, move || reader.load_file_cache()),
+            missing_raw,
+        );
+        (sources, cache, missing)
+    } else {
+        (discover(), db.load_file_cache(), missing_raw())
+    };
     let sources: Vec<DiscoveredSource> = discovery.sources;
     let mut warnings: Vec<String> = Vec::new();
     warnings.extend(discovery.unsupported_logs.warning());
@@ -1060,23 +1780,36 @@ pub(crate) fn run_locked(
 
     let active_roots = cfg.active_roots();
 
-    let file_cache = if use_staging {
-        HashMap::new()
-    } else {
-        db.load_file_cache()?
-    };
+    let file_cache = cached?;
 
     // Build current discovered file inventory with high-precision companion dependency signatures
-    let mut all_files: Vec<(String, PathBuf, String)> = Vec::new();
-    let mut current_path_set: HashSet<String> = HashSet::new();
+    let capacity = sources.iter().map(|s| s.files.len()).sum();
+    let mut all_files = Vec::with_capacity(capacity);
+    let mut current_path_set = HashSet::with_capacity(capacity);
     for src in &sources {
-        let mut batch = adapters::SignatureBatch::default();
-        for f in &src.files {
-            let p_str = f.to_string_lossy().to_string();
-            if current_path_set.insert(p_str) {
-                let dep_sig = batch.signature(f, &src.agent);
-                all_files.push((src.agent.clone(), f.clone(), dep_sig));
-            }
+        let paths: Vec<_> = src
+            .files
+            .iter()
+            .filter(|f| current_path_set.insert(f.to_string_lossy()))
+            .collect();
+        let inventory = |batch: &mut adapters::SignatureBatch, f: &&PathBuf| {
+            (
+                src.agent.clone(),
+                (*f).clone(),
+                batch.signature(f, &src.agent),
+            )
+        };
+        if paths.len() >= 128 {
+            // Deduplicate in source order before doing independent filesystem work.
+            let entries: Vec<_> = paths
+                .par_iter()
+                .with_min_len(paths.len().div_ceil(8).max(32))
+                .map_init(adapters::SignatureBatch::default, inventory)
+                .collect();
+            all_files.extend(entries);
+        } else {
+            let mut batch = adapters::SignatureBatch::default();
+            all_files.extend(paths.iter().map(|f| inventory(&mut batch, f)));
         }
     }
     let files_total = all_files.len();
@@ -1100,7 +1833,7 @@ pub(crate) fn run_locked(
     // the old path until its sibling actually yielded the original session.
     let mut replacements = Vec::new();
     for (cached_path, meta) in inventory_cache {
-        if !current_path_set.contains(cached_path) {
+        if !current_path_set.contains(cached_path.as_str()) {
             let old = Path::new(cached_path);
             if meta.agent == "dsh" && adapters::dsh_generation(old).is_some() {
                 if let Some(new) = dsh_logs.get(&old.parent()) {
@@ -1125,7 +1858,7 @@ pub(crate) fn run_locked(
                     .as_ref()
                     .and_then(|p| current_path_set.get(p.to_string_lossy().as_ref()))
                 {
-                    replacements.push((cached_path, new.as_str()));
+                    replacements.push((cached_path, new.as_ref()));
                     continue;
                 }
             }
@@ -1172,9 +1905,8 @@ pub(crate) fn run_locked(
     let mut dirty_files: Vec<(String, PathBuf, String)> = Vec::new();
     let mut files_skipped_cached = 0usize;
     for item in &all_files {
-        let key = item.1.to_string_lossy().to_string();
         if !use_staging {
-            if let Some(cached) = file_cache.get(&key) {
+            if let Some(cached) = file_cache.get(item.1.to_string_lossy().as_ref()) {
                 if cached.dep_sig == item.2
                     && cached.agent == item.0
                     && cached.parser_ver == adapters::parser_version(&item.0)
@@ -1196,11 +1928,6 @@ pub(crate) fn run_locked(
             .wiki_files
             .iter()
             .any(|w| is_safe_manifest_rel_path(w) && !kb_root.join(w).exists());
-    let missing_managed_raw = !use_staging
-        && prev_manifest
-            .raw_files
-            .iter()
-            .any(|r| is_safe_manifest_rel_path(r) && !kb_root.join(r).exists());
     let missing_index = !use_staging
         && (existing_sessions_count > 0 || !prev_manifest.wiki_files.is_empty())
         && !kb_root.join("index.md").exists();
@@ -1226,7 +1953,8 @@ pub(crate) fn run_locked(
         && !needs_repair
     {
         if let Some(gate) = existing_gate {
-            crate::recall::refresh_inbox_spans(&db, std::iter::empty())?;
+            crate::recall::refresh_inbox_spans(&db, std::iter::empty(), Vec::new())?;
+            crate::recall::backfill_search_indexes(&db, existing_sessions_count)?;
             let topics = db.load_topics(true)?;
             let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
             let a_cnt = topics.iter().filter(|t| t.is_archive).count();
@@ -1234,7 +1962,7 @@ pub(crate) fn run_locked(
                 .conn
                 .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
                 .unwrap_or(0);
-            let sessions_total = db.count_sessions()?;
+            let sessions_total = existing_sessions_count;
             finish_stage("inventory");
             return Ok(BuildSummary {
                 elapsed_ms: t0.elapsed().as_millis(),
@@ -1279,8 +2007,9 @@ pub(crate) fn run_locked(
         && !missing_managed_raw
         && (needs_view_repair || config_changed)
     {
-        let all_sessions = db.load_all_sessions()?;
-        crate::recall::refresh_inbox_spans(&db, std::iter::empty())?;
+        let all_sessions = view_sessions(&db)?;
+        crate::recall::refresh_inbox_spans(&db, std::iter::empty(), Vec::new())?;
+        crate::recall::backfill_search_indexes(&db, existing_sessions_count)?;
         let empty_redactor = Redactor::new();
         atomic_write_durable(&intent_path, &format!("pid={}\n", std::process::id()))?;
         db.set_meta("build_in_progress", "1")?;
@@ -1296,6 +2025,7 @@ pub(crate) fn run_locked(
                 &empty_redactor,
                 &prev_manifest.wiki_files,
                 manifest_corrupt,
+                None,
             )?;
         save_manifest(
             kb_root,
@@ -1342,7 +2072,9 @@ pub(crate) fn run_locked(
 
     // Step A: Build incremental global redaction context FIRST (fail-closed: never parse/write files
     // when secret scan failed or a previously secret-bearing source is unavailable!).
-    let secret_cache = if use_staging || redact_rules_changed {
+    // A rules change forces every readable source through the new scanner.
+    // Keep older positive flags for offline and failed-source safeguards.
+    let secret_cache = if use_staging {
         HashMap::new()
     } else {
         db.load_file_secret_cache().unwrap_or_default()
@@ -1367,12 +2099,13 @@ pub(crate) fn run_locked(
         scan::Plans::load(&db)?
     };
     finish_stage("setup");
-    let mut scan_out = collect_global_redactor_incremental(
+    let scan_out = collect_global_redactor_incremental(
         &all_files,
         &dirty_files,
         &secret_cache,
         &unavailable_secret_paths,
         use_staging || redact_rules_changed,
+        use_staging || matches!(schema_state, SchemaState::Fresh),
         &mut plans,
     );
     finish_stage("scan");
@@ -1380,6 +2113,42 @@ pub(crate) fn run_locked(
     let mut new_secret_cache_entries = scan_out.cache_entries;
     let scan_failed_paths = scan_out.failed_paths;
     warnings.extend(scan_out.warnings);
+
+    let dirty_count = dirty_files.len();
+    let preserve_archive = |timings_ms, warnings, secrets_masked| {
+        let topics = db.load_topics(true).unwrap_or_default();
+        let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
+        let a_cnt = topics.iter().filter(|t| t.is_archive).count();
+        let g_edges: usize = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
+            .unwrap_or(0);
+        let gate = existing_gate.clone().unwrap_or_else(|| {
+            compute_gate(cfg, &db.load_all_sessions().unwrap_or_default(), &topics)
+        });
+        BuildSummary {
+            elapsed_ms: t0.elapsed().as_millis(),
+            timings_ms,
+            sources_found: sources.len(),
+            files_total,
+            files_parsed: 0,
+            files_appended: 0,
+            jsonl_bytes_reused: 0,
+            source_record_changes: 0,
+            secret_scan_bytes_reused: 0,
+            files_skipped_cached,
+            files_failed: dirty_count,
+            sessions_total: existing_sessions_count,
+            sessions_upserted: 0,
+            sessions_deleted: 0,
+            topic_pages: t_cnt,
+            archive_pages: a_cnt,
+            graph_edges: g_edges,
+            secrets_masked,
+            warnings,
+            gate,
+        }
+    };
 
     if scan_out.incomplete_context {
         if use_staging {
@@ -1393,38 +2162,11 @@ pub(crate) fn run_locked(
             || config_changed
             || redact_rules_changed
         {
-            let topics = db.load_topics(true).unwrap_or_default();
-            let t_cnt = topics.iter().filter(|t| !t.is_archive).count();
-            let a_cnt = topics.iter().filter(|t| t.is_archive).count();
-            let g_edges: usize = db
-                .conn
-                .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
-                .unwrap_or(0);
-            let gate = existing_gate.unwrap_or_else(|| {
-                compute_gate(cfg, &db.load_all_sessions().unwrap_or_default(), &topics)
-            });
-            return Ok(BuildSummary {
-                elapsed_ms: t0.elapsed().as_millis(),
+            return Ok(preserve_archive(
                 timings_ms,
-                sources_found: sources.len(),
-                files_total,
-                files_parsed: 0,
-                files_appended: 0,
-                jsonl_bytes_reused: 0,
-                source_record_changes: 0,
-                secret_scan_bytes_reused: 0,
-                files_skipped_cached,
-                files_failed: dirty_files.len(),
-                sessions_total: existing_sessions_count,
-                sessions_upserted: 0,
-                sessions_deleted: 0,
-                topic_pages: t_cnt,
-                archive_pages: a_cnt,
-                graph_edges: g_edges,
-                secrets_masked: redactor.secret_count(),
                 warnings,
-                gate,
-            });
+                redactor.secret_count(),
+            ));
         }
     }
 
@@ -1433,8 +2175,8 @@ pub(crate) fn run_locked(
     let parse_candidates: Vec<(String, PathBuf, String)> = dirty_files
         .into_iter()
         .filter(|(_, p, _)| {
-            let ps = p.to_string_lossy().to_string();
-            if scan_failed_paths.contains(&ps) {
+            let ps = p.to_string_lossy();
+            if scan_failed_paths.contains(ps.as_ref()) {
                 files_failed += 1;
                 warnings.push(format!(
                     "skipping parse for secret-scan-failed file (fail-closed): {ps}"
@@ -1445,6 +2187,24 @@ pub(crate) fn run_locked(
             }
         })
         .collect();
+
+    // Rayon preserved source order. Verify every path before consuming the
+    // snapshots directly; sparse and mixed updates still use exact lookup.
+    let mut inputs = scan_out.inputs.into_iter();
+    let mut by_path = HashMap::new();
+    if inputs.len() != parse_candidates.len()
+        || !inputs
+            .as_slice()
+            .iter()
+            .zip(&parse_candidates)
+            .all(|((i, _), (_, path, _))| new_secret_cache_entries[*i].0 == path.to_string_lossy())
+    {
+        by_path.extend(
+            inputs
+                .by_ref()
+                .map(|(i, input)| (new_secret_cache_entries[i].0.as_str(), input)),
+        );
+    }
 
     // Read SQLite on this thread before passing owned checkpoints to Rayon.
     let mut resumable = Vec::with_capacity(parse_candidates.len());
@@ -1458,6 +2218,7 @@ pub(crate) fn run_locked(
         let checkpoint = if log
             && !use_staging
             && !redact_rules_changed
+            && secret_cache.contains_key(key.as_ref())
             && cached.is_some_and(|m| {
                 m.agent == agent
                     && m.parser_ver == adapters::parser_version(&agent)
@@ -1467,13 +2228,16 @@ pub(crate) fn run_locked(
         } else {
             None
         };
-        let scanned = scan_out.decoded.remove(key.as_ref());
+        let scanned = inputs
+            .next()
+            .map(|(_, input)| input)
+            .or_else(|| by_path.remove(key.as_ref()));
         resumable.push((agent, path, dep_sig, log, checkpoint, scanned));
     }
     let parsed_results: Vec<_> = resumable
         .into_par_iter()
         .map(|(agent, path, dep_sig, log, checkpoint, scanned)| {
-            let already_collected = scanned.is_some();
+            let already_collected = matches!(scanned, Some(ScannedInput::Collected(_)));
             let was_excluding = adapters::is_codex_history(&path)
                 && inventory_cache
                     .get(path.to_string_lossy().as_ref())
@@ -1482,10 +2246,15 @@ pub(crate) fn run_locked(
                 Err(anyhow::anyhow!(
                     "Codex state unavailable; preserving prior exclusions and history"
                 ))
-            } else if let Some(outcome) = scanned {
+            } else if let Some(ScannedInput::Collected(outcome)) = scanned {
                 Ok(ParsedSource::from(outcome))
+            } else if let Some(ScannedInput::Rollout(result)) = scanned {
+                result
             } else if log {
-                let snapshot = scan_out.snapshots.get(path.to_string_lossy().as_ref());
+                let snapshot = match &scanned {
+                    Some(ScannedInput::Snapshot(log)) => Some(&log.cursor),
+                    _ => None,
+                };
                 if agent == "claude" {
                     adapters::parse_claude_log(&path, checkpoint, snapshot, &mut false)
                 } else {
@@ -1504,28 +2273,84 @@ pub(crate) fn run_locked(
         })
         .collect();
 
+    drop(inputs);
+    drop(by_path);
     finish_stage("parse");
     // Also collect from decoded parsed fields (catches any escaped format missed by raw line scan).
-    let mut secret_cache_has_secrets_idx: HashMap<String, usize> = HashMap::new();
-    for (idx, (p, _, _)) in new_secret_cache_entries.iter().enumerate() {
-        secret_cache_has_secrets_idx.insert(p.clone(), idx);
-    }
-    for (path_str, _, dep_sig, already_collected, res) in &parsed_results {
-        if *already_collected {
-            continue;
-        }
-        if let Ok(parsed) = res {
-            let before = redactor.secret_count();
-            collect_decoded(&mut redactor, &parsed.outcome);
-            if redactor.secret_count() > before {
-                if let Some(&idx) = secret_cache_has_secrets_idx.get(path_str) {
-                    new_secret_cache_entries[idx].2 = true;
-                } else {
-                    new_secret_cache_entries.push((path_str.clone(), dep_sig.clone(), true));
+    // Compare against this file's own raw evidence. A duplicate in a
+    // different file cannot prove that this file will be safe to replay
+    // after the other file is removed.
+    let mut secret_cache_has_secrets_idx = None;
+    // A log usually holds just one session. Scan decoded fields across files,
+    // then merge in source order so duplicate secrets keep the same cache
+    // attribution. Bound the lifetime of the per-file secret sets.
+    for chunk in parsed_results.chunks(256) {
+        let found: Vec<_> = chunk
+            .par_iter()
+            .map(|(_, _, _, already_collected, res)| {
+                let mut local = Redactor::new();
+                if !already_collected {
+                    if let Ok(parsed) = res {
+                        collect_decoded(&mut local, &parsed.outcome);
+                    }
                 }
+                local
+            })
+            .collect();
+        for ((path_str, _, dep_sig, _, parsed), local) in chunk.iter().zip(found) {
+            // Keeping the old rows after an unreadable or truncated owner
+            // also requires keeping the old context for its references.
+            if !use_staging
+                && (parsed.is_err()
+                    || (!opts.allow_prune
+                        && matches!(parsed, Ok(p) if matches!(p.outcome, ParseOutcome::Empty))))
+                && secret_cache
+                    .get(path_str)
+                    .is_some_and(|(sig, positive)| *positive || !sig.starts_with(SCAN_REVISION))
+                && file_cache
+                    .get(path_str)
+                    .is_some_and(|old| !old.session_ids.is_empty())
+            {
+                warnings.push(format!(
+                    "secret-scan context incomplete: cannot decode previous source (preserving existing archive): {path_str}"
+                ));
+                return Ok(preserve_archive(
+                    timings_ms,
+                    warnings,
+                    redactor.secret_count(),
+                ));
+            }
+            if !local.has_secrets() {
+                continue;
+            }
+            redactor.merge_from(&local);
+            let by_path = secret_cache_has_secrets_idx.get_or_insert_with(|| {
+                new_secret_cache_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (path, _, _))| (path.clone(), i))
+                    .collect::<HashMap<_, _>>()
+            });
+            if let Some(&idx) = by_path.get(path_str) {
+                if !scan_out
+                    .raw_contexts
+                    .get(&idx)
+                    .is_some_and(|raw| raw.covers(&local))
+                {
+                    new_secret_cache_entries[idx].1 = format!("{DECODE_REQUIRED}{dep_sig}");
+                    new_secret_cache_entries[idx].2 = true;
+                }
+            } else {
+                new_secret_cache_entries.push((
+                    path_str.clone(),
+                    format!("{DECODE_REQUIRED}{dep_sig}"),
+                    true,
+                ));
             }
         }
     }
+    drop(secret_cache_has_secrets_idx);
+    drop(scan_out.raw_contexts);
     redactor.finalize();
     let secrets_masked = redactor.secret_count();
     let redact_fp = redactor.context_fingerprint_with_salt(&redact_salt);
@@ -1540,12 +2365,24 @@ pub(crate) fn run_locked(
     let mut dirty_db_updates: Vec<DirtyFileUpdate> = Vec::new();
     let mut affected_canonicals: HashSet<String> = HashSet::new();
 
-    for (path_str, agent, dep_sig, _, res) in parsed_results {
+    // The global context must be final before sanitizing even the first
+    // record. Consume the parsed messages here, keeping only clean rows.
+    // Validation and diagnostics below still run in the original order.
+    let prepared: Vec<_> = parsed_results
+        .into_par_iter()
+        .map(|(path, agent, sig, _, parsed)| {
+            let result = parsed.map(|input| sanitize_source(input, &path, &agent, &redactor));
+            (path, agent, sig, result)
+        })
+        .collect();
+    for (path_str, agent, dep_sig, res) in prepared {
         let pver = adapters::parser_version(&agent);
-        let ParsedSource {
-            outcome,
+        let SanitizedSource {
+            rows,
+            excluded_ids,
             cursor,
             reused,
+            empty,
         } = match res {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -1554,39 +2391,25 @@ pub(crate) fn run_locked(
                 continue;
             }
         };
-        let (batch, excluded_ids) = match outcome {
-            ParseOutcome::Empty => {
-                if !use_staging
-                    && !opts.allow_prune
-                    && file_cache
-                        .get(&path_str)
-                        .is_some_and(|prev| !prev.session_ids.is_empty())
-                {
-                    files_failed += 1;
-                    warnings.push(format!(
-                        "previously archived source parsed empty (preserving cached sessions; pass --allow-prune to delete): {path_str}"
-                    ));
-                    continue;
-                }
-                (Vec::new(), Vec::new())
-            }
-            ParseOutcome::Excluded(ids) => (Vec::new(), ids),
-            ParseOutcome::Sessions(batch) => (batch, Vec::new()),
-            ParseOutcome::Mixed(batch, ids) => (batch, ids),
-        };
+        if empty
+            && !use_staging
+            && !opts.allow_prune
+            && file_cache
+                .get(&path_str)
+                .is_some_and(|prev| !prev.session_ids.is_empty())
+        {
+            files_failed += 1;
+            warnings.push(format!(
+                "previously archived source parsed empty (preserving cached sessions; pass --allow-prune to delete): {path_str}"
+            ));
+            continue;
+        }
         files_parsed += 1;
         if reused > 0 {
             files_appended += 1;
             jsonl_bytes_reused += reused;
         }
         affected_canonicals.extend(excluded_ids.iter().cloned());
-        // A resumable Claude prefix must be lossless. Never replay a
-        // sanitized title or turn as if it were the original parser state.
-        let rows: Vec<_> = batch
-            .par_iter()
-            .map(|raw| sanitize_record(raw, &path_str, &redactor))
-            .collect();
-        let cursor = cursor.filter(|_| agent != "claude" || matches!((batch.as_slice(),rows.as_slice()),([raw],[row]) if raw.title==row.title && raw.cwd==row.cwd && raw.prompts==row.prompts && raw.asst==row.asst));
         if adapters::export_archive(Path::new(&path_str), &agent) && !opts.allow_prune {
             if let Some(previous) = inventory_cache.get(&path_str) {
                 let ids: HashSet<_> = rows.iter().map(|row| &row.canonical_id).collect();
@@ -1765,22 +2588,7 @@ pub(crate) fn run_locked(
         let mut sorted: Vec<String> = affected.iter().cloned().collect();
         sorted.sort();
 
-        for cid in &sorted {
-            if excluded_canonicals.contains(cid) {
-                deletes.push(cid.clone());
-                continue;
-            }
-            let previous = db_ref.load_source_records_for_canonical(cid)?;
-            let mut candidates: Vec<_> = previous
-                .iter()
-                .filter(|r| {
-                    !removed_set.contains(r.source_path.as_str())
-                        && !dirty_path_set.contains(r.source_path.as_str())
-                })
-                .collect();
-            if let Some(new_rows) = dirty_by_cid.get(cid.as_str()) {
-                candidates.extend(new_rows.iter().copied());
-            }
+        let order_candidates = |candidates: &mut [&SourceRecordRow]| {
             candidates.sort_by(|a, b| {
                 b.msgs
                     .cmp(&a.msgs)
@@ -1788,30 +2596,110 @@ pub(crate) fn run_locked(
                     .then_with(|| b.source_priority.cmp(&a.source_priority))
                     .then_with(|| a.source_path.cmp(&b.source_path))
             });
-            if candidates.is_empty() {
+        };
+
+        // A new archive has no previous winners or retained copies. Resolve
+        // independent sessions in parallel, preserving sorted publication order.
+        if existing_sessions_count == 0
+            && db_ref.conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM source_records)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            let resolved: Vec<_> = sorted
+                .par_iter()
+                .map(|cid| {
+                    if excluded_canonicals.contains(cid) {
+                        return None;
+                    }
+                    let mut candidates = dirty_by_cid.get(cid.as_str())?.clone();
+                    order_candidates(&mut candidates);
+                    merge_and_extract_winner(&candidates, red)
+                })
+                .collect();
+            for (cid, clean) in sorted.into_iter().zip(resolved) {
+                if let Some(clean) = clean {
+                    let rel_raw = raw_snapshot_rel_path(&clean.canonical_id, clean.end);
+                    upserts.push((clean, rel_raw, Vec::new()));
+                } else {
+                    deletes.push(cid);
+                }
+            }
+            return Ok((upserts, deletes));
+        }
+
+        // Fetch old records on the writer connection. When all surviving
+        // copies came from this refresh, their lifetimes extend past the
+        // SQLite cursor and independent extractions can share a worker pool.
+        // Never hold a batch of potentially large old transcripts in memory.
+        let mut pending = Vec::new();
+        let mut accept = |cid: &String, winner: Option<CleanSession>| -> Result<()> {
+            if let Some(clean) = winner {
+                let rel_raw = raw_snapshot_rel_path(&clean.canonical_id, clean.end);
+                if reindex_all
+                    || !indexed.exists([cid, &clean.source_path, &rel_raw, &clean.content_hash])?
+                {
+                    upserts.push((clean, rel_raw, Vec::new()));
+                }
+            } else {
                 deletes.push(cid.clone());
+            }
+            Ok(())
+        };
+        for cid in &sorted {
+            if excluded_canonicals.contains(cid) {
+                accept(cid, None)?;
                 continue;
             }
+            let previous = db_ref.load_source_records_for_canonical(cid)?;
+            let mut retained: Vec<_> = previous
+                .iter()
+                .filter(|r| {
+                    !removed_set.contains(r.source_path.as_str())
+                        && !dirty_path_set.contains(r.source_path.as_str())
+                })
+                .collect();
+            let dirty_only = retained.is_empty();
+            let mut updated = dirty_by_cid.remove(cid.as_str()).unwrap_or_default();
+            let candidates = if dirty_only {
+                order_candidates(&mut updated);
+                &updated
+            } else {
+                retained.extend(updated.iter().copied());
+                order_candidates(&mut retained);
+                &retained
+            };
             // Compare the complete ordered input, not just the selected body:
             // other copies can supply titles, workspaces and timestamps. An
             // unexcluded session may still need to be restored to the index.
             if !reindex_all
+                && !candidates.is_empty()
                 && previous.iter().eq(candidates.iter().copied())
                 && present.exists([cid])?
             {
                 continue;
             }
-            if let Some(clean) = merge_and_extract_winner(&candidates, red) {
-                let rel_raw = raw_snapshot_rel_path(&clean.canonical_id, clean.end);
-                if !reindex_all
-                    && indexed.exists([cid, &clean.source_path, &rel_raw, &clean.content_hash])?
-                {
-                    continue;
-                }
-                upserts.push((clean, rel_raw, Vec::new()));
+            if dirty_only && !candidates.is_empty() && sorted.len() >= 8 {
+                pending.push((cid, updated));
             } else {
-                deletes.push(cid.clone());
+                accept(cid, merge_and_extract_winner(candidates, red))?;
             }
+        }
+        if !pending.is_empty() {
+            for batch in pending.chunks(128) {
+                let winners: Vec<_> = batch
+                    .par_iter()
+                    .map(|(_, candidates)| merge_and_extract_winner(candidates, red))
+                    .collect();
+                for ((cid, _), winner) in batch.iter().zip(winners) {
+                    accept(cid, winner)?;
+                }
+            }
+            // Interleave deferred and immediate rows in original key order.
+            // This also preserves the assignment of doc and chunk rowids.
+            upserts.sort_unstable_by(|a, b| a.0.canonical_id.cmp(&b.0.canonical_id));
+            deletes.sort_unstable();
         }
         Ok((upserts, deletes))
     };
@@ -1913,9 +2801,11 @@ pub(crate) fn run_locked(
         plans.update(path, None);
     }
     plans.save(&db)?;
+    drop(plans);
     if !new_secret_cache_entries.is_empty() {
         db.upsert_file_secret_cache(&new_secret_cache_entries)?;
     }
+    drop(new_secret_cache_entries);
 
     // Parsed rows were already sanitized with the new context. Scrub only
     // retained copies so a changed row is never written twice.
@@ -1945,30 +2835,128 @@ pub(crate) fn run_locked(
     } else {
         kb_root
     };
-    for (clean, rel_raw, _) in &to_upsert {
-        let raw_md = render_raw_snapshot(clean, &redactor);
-        if use_staging {
-            atomic_write(&out_root.join(rel_raw), &raw_md)?;
-        } else {
-            atomic_write_if_changed(&out_root.join(rel_raw), &raw_md)?;
-        }
-    }
-
     let sessions_upserted = to_upsert.len();
-    // SINGLE ATOMIC IMMEDIATE TRANSACTION for file_cache + source_records + deletions + sessions + FTS5!
-    let (deleted_raw_paths, applied) = db.commit_incremental_atomically(
-        &removed_paths,
-        &dirty_db_updates,
-        &to_delete,
-        &to_upsert,
-        &tokenizer,
-    )?;
+    // On a new database the input is complete. Index the final tags on
+    // the first insert instead of deleting and re-tokenizing every FTS row.
+    if use_staging {
+        anyhow::ensure!(
+            existing_sessions_count == 0,
+            "staging database is not empty"
+        );
+    }
+    // Avoid replacing an entire FTS row just to attach the final tags.
+    // Reading the unchanged topic inputs pays for itself on bulk updates,
+    // but not for a single appended file. Deletions use the post-commit
+    // view, including its normal cluster-cache cleanup.
+    let fresh = use_staging || matches!(schema_state, SchemaState::Fresh);
+    let bulk = sessions_upserted >= 32
+        && existing_sessions_count <= sessions_upserted.saturating_mul(16)
+        && to_delete.is_empty();
+    // Render the same immutable winners while SQLite prepares its transaction.
+    // Live builds still publish the snapshots before COMMIT. Private staging
+    // can finish them later, but always joins before the first promotion.
+    // Only reuse files on platforms where the link count was checked.
+    let existing_snapshots = (cfg!(unix)
+        && use_staging
+        && opts.force
+        && !private_publish
+        && !prev_intent_leftover
+        && matches!(schema_state, SchemaState::Current))
+    .then_some(kb_root);
+    let mut retained = RetainedSnapshots::new();
+    enum Writer<'a> {
+        Deferred(&'a mut Database),
+        Staged(crate::db::PendingChanges<'a>),
+    }
+    let mut substrings = None;
+    let ((deleted_raw_paths, applied, direct), planned) = thread::scope(|scope| -> Result<_> {
+        // A fresh plan only reads the winners. Keep that computation off
+        // the writer thread while SQLite stages the source records. On a
+        // plan error, dropping the pending transaction rolls it back.
+        let (planned, writer) = if fresh && sessions_upserted >= 256 {
+            let mut plan = None;
+            let staged = rayon::in_place_scope(|pool| {
+                pool.spawn(|_| plan = Some(plan_updates(cfg, &mut to_upsert, &tokenizer, None)));
+                db.stage_sources(&removed_paths, &dirty_db_updates)
+            });
+            (
+                Some(plan.expect("scoped topic plan finished")?),
+                Writer::Staged(staged?),
+            )
+        } else {
+            let planned = if fresh || bulk {
+                Some(plan_updates(
+                    cfg,
+                    &mut to_upsert,
+                    &tokenizer,
+                    (!fresh).then_some(&db),
+                )?)
+            } else {
+                None
+            };
+            (planned, Writer::Deferred(&mut db))
+        };
+        let snapshots = || {
+            if use_staging {
+                stage_snapshots(out_root, &to_upsert, &redactor, existing_snapshots)
+            } else {
+                write_snapshots(out_root, &to_upsert, &redactor)?;
+                Ok(RetainedSnapshots::new())
+            }
+        };
+        let mut worker = if sessions_upserted >= 64 && rayon::current_thread_index().is_none() {
+            thread::Builder::new().spawn_scoped(scope, snapshots).ok()
+        } else {
+            None
+        };
+        if worker.is_none() {
+            retained = snapshots()?;
+        }
+        let mut finish = || -> Result<()> {
+            if let Some(handle) = worker.take() {
+                retained = handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            }
+            Ok(())
+        };
+        let mut spans = Vec::new();
+        let result = rayon::in_place_scope(|pool| {
+            if fresh {
+                pool.spawn(|_| spans = crate::recall::prepare_inbox_spans(&dirty_db_updates));
+                pool.spawn(|_| {
+                    substrings = crate::recall::prepare_substrings(&to_upsert, &dirty_db_updates)
+                });
+            }
+            let changes = match writer {
+                Writer::Staged(tx) => tx,
+                Writer::Deferred(db) => db.stage_sources(&removed_paths, &dirty_db_updates)?,
+            };
+            changes.commit_after_snapshots(&to_delete, &to_upsert, &tokenizer, &mut || {
+                if use_staging {
+                    Ok(())
+                } else {
+                    finish()
+                }
+            })
+        });
+        if result.is_err() {
+            finish()?;
+        }
+        let result = result?;
+        crate::recall::refresh_inbox_spans(
+            &db,
+            to_upsert.iter().map(|(s, _, _)| s.canonical_id.as_str()),
+            spans,
+        )?;
+        db.update_health()?;
+        finish()?;
+        Ok((result, planned))
+    })?;
     source_record_changes += applied;
-    crate::recall::refresh_inbox_spans(
-        &db,
-        to_upsert.iter().map(|(s, _, _)| s.canonical_id.as_str()),
-    )?;
-    db.update_health()?;
+    // Source rows are no longer needed. On a fresh build the winners
+    // can now move into the wiki and search projections.
+    drop(dirty_db_updates);
     let sessions_deleted = if use_staging {
         staging_deleted_count
     } else {
@@ -1976,8 +2964,14 @@ pub(crate) fn run_locked(
     };
 
     finish_stage("index");
-    let all_sessions = db.load_all_sessions()?;
+    let all_sessions = if fresh && sessions_upserted >= crate::recall::MIN_PROJECTION_SESSIONS {
+        crate::recall::project_new_archive(&db, to_upsert)?
+    } else {
+        drop(to_upsert);
+        view_sessions(&db)?
+    };
     let sessions_total = all_sessions.len();
+    crate::recall::refresh_substring_blocks(&db, sessions_total, substrings.filter(|_| direct))?;
 
     let (topic_pages_count, archive_pages_count, graph_edges_count, gate, new_wiki_files) =
         rebuild_wiki_and_graph(
@@ -1991,12 +2985,13 @@ pub(crate) fn run_locked(
             &redactor,
             &prev_manifest.wiki_files,
             manifest_corrupt,
+            planned,
         )?;
 
+    let active_raw_set: HashSet<String> = all_sessions.into_iter().map(|s| s.raw_md_path).collect();
+    crate::recall::refresh_search_projection(&db, sessions_total)?;
     finish_stage("views");
     // Compute retained raw files & pending cleanup
-    let active_raw_set: HashSet<String> =
-        all_sessions.iter().map(|s| s.raw_md_path.clone()).collect();
     let mut retained_raw_files: Vec<String> = active_raw_set.iter().cloned().collect();
     retained_raw_files.sort();
     retained_raw_files.dedup();
@@ -2059,19 +3054,18 @@ pub(crate) fn run_locked(
         if managed.clone().any(|rel| !is_safe_manifest_rel_path(rel)) {
             bail!("invalid managed path in staged archive");
         }
-        let staged_files = managed.map(String::as_str).chain([
-            "_system/engram.db",
-            "index.md",
-            "_system/graph.json",
-            "_system/gate.json",
-            "_system/manifest.json",
-        ]);
-        for rel in staged_files.clone() {
-            if !fs::symlink_metadata(staging_dir.join(rel))?.is_file() {
-                bail!("expected a regular staged file: {rel}");
-            }
-            check_promotion_target(kb_root, rel)?;
-        }
+        let staged_files = managed
+            .map(String::as_str)
+            .filter(|rel| !retained.contains_key(*rel))
+            .chain([
+                "_system/engram.db",
+                "index.md",
+                "_system/graph.json",
+                "_system/gate.json",
+                "_system/manifest.json",
+            ]);
+        let staged_files: Vec<_> = staged_files.collect();
+        check_staged_files(kb_root, &staging_dir, &staged_files)?;
         for rel in [
             "_system/build.intent",
             "_system/last_build.json",
@@ -2082,6 +3076,10 @@ pub(crate) fn run_locked(
             check_promotion_target(kb_root, rel)?;
         }
 
+        let needs_backup = !private_publish && live_db_path.try_exists()?;
+        if !retained.is_empty() && !needs_backup {
+            bail!("live database unavailable while reusing snapshots");
+        }
         if private_publish {
             check_promotion_target(kb_root, crate::privacy::FILE)?;
             for target in crate::privacy::ARCHIVE_BACKUPS {
@@ -2089,26 +3087,17 @@ pub(crate) fn run_locked(
             }
             crate::bindings::Bindings::load(&Database::open_readonly(kb_root)?)?;
             crate::memory::validate_store(kb_root)?;
-        } else if live_db_path.exists() {
+        } else if needs_backup {
             let backup = "_system/engram.db.bak";
             check_promotion_target(kb_root, backup)?;
             let staged_backup = staging_dir.join(backup);
-            // Include committed WAL pages. Keep the source read-only without query_only,
-            // which would also block SQLite from writing the new snapshot.
-            rusqlite::Connection::open_with_flags(
+            let scrubbed = prepare_backup(
+                kb_root,
+                &retained,
                 &live_db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?
-            .execute(
-                "VACUUM INTO ?1",
-                [staged_backup.to_str().context("invalid backup path")?],
-            )
-            .context("failed to back up live archive")?;
-            let scrubbed = Database::scrub_legacy_secret_cache_at_path(&staged_backup)
-                .context("failed to scrub legacy secret cache from backup")?;
-            if live_had_legacy_secret_cache && !scrubbed {
-                bail!("legacy secret cache was not scrubbed from backup");
-            }
+                &staged_backup,
+                live_had_legacy_secret_cache,
+            )?;
             if scrubbed {
                 warnings.push(
                     "legacy plaintext file_secret_cache was scrubbed from the migrated database and engram.db.bak (please review/clean any older external backups)".to_string(),
@@ -2130,14 +3119,7 @@ pub(crate) fn run_locked(
                 })?;
             }
         }
-        for rel in staged_files {
-            let dst = kb_root.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(staging_dir.join(rel), &dst)
-                .with_context(|| format!("failed to publish {}", dst.display()))?;
-        }
+        publish_staged_files(kb_root, &staging_dir, &staged_files)?;
 
         // Prune obsolete managed wiki pages & stale raw snapshots from live KB (preserving unmanaged wiki files!)
         let new_wiki_set: HashSet<String> = new_wiki_files.iter().cloned().collect();
@@ -2148,11 +3130,9 @@ pub(crate) fn run_locked(
         }
         for old_w in managed_prev_wiki {
             if !new_wiki_set.contains(&old_w) && is_safe_manifest_rel_path(&old_w) {
-                if let Err(e) = fs::remove_file(kb_root.join(&old_w)) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warnings.push(format!("failed removing stale wiki {old_w}: {e}"));
-                        pending_cleanup.push(old_w);
-                    }
+                if let Err(e) = remove_managed_file(kb_root, &old_w) {
+                    warnings.push(format!("failed removing stale wiki {old_w}: {e}"));
+                    pending_cleanup.push(old_w);
                 }
             }
         }
@@ -2162,11 +3142,9 @@ pub(crate) fn run_locked(
                 continue;
             }
             if !active_raw_set.contains(&old_raw) && !new_wiki_set.contains(&old_raw) {
-                if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warnings.push(format!("failed removing stale file {old_raw}: {e}"));
-                        pending_cleanup.push(old_raw);
-                    }
+                if let Err(e) = remove_managed_file(kb_root, &old_raw) {
+                    warnings.push(format!("failed removing stale file {old_raw}: {e}"));
+                    pending_cleanup.push(old_raw);
                 }
             }
         }
@@ -2196,11 +3174,9 @@ pub(crate) fn run_locked(
                 continue;
             }
             if !active_raw_set.contains(&old_raw) && !new_wiki_files.contains(&old_raw) {
-                if let Err(e) = fs::remove_file(kb_root.join(&old_raw)) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warnings.push(format!("failed removing stale file {old_raw}: {e}"));
-                        pending_cleanup.push(old_raw);
-                    }
+                if let Err(e) = remove_managed_file(kb_root, &old_raw) {
+                    warnings.push(format!("failed removing stale file {old_raw}: {e}"));
+                    pending_cleanup.push(old_raw);
                 }
             }
         }
@@ -2310,9 +3286,7 @@ fn merge_and_extract_winner(
         return None;
     }
 
-    let joined_all = format!("{}\n{}", prompts.join("\n"), asst.join("\n"));
-    let raw_chars = joined_all.chars().count();
-    let tokens = est_tokens(&joined_all);
+    let (raw_chars, tokens) = message_stats(&prompts, &asst);
     let conclusions = extract_turn_conclusions(&winner.prompts, &winner.asst, &winner.timeline, 14);
     let artifacts = extract_artifacts(&prompts, &asst, 12);
 
@@ -2407,214 +3381,373 @@ fn collect_generated_wiki_files(wiki_dir: &Path, out: &mut HashSet<String>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rebuild_wiki_and_graph(
+// Wiki, graph and gate generation use the prompts, conclusions and artifacts.
+// Validate assistant previews as usual, but never keep the whole archive's
+// previews in memory alongside those summaries.
+fn view_sessions(db: &Database) -> Result<Vec<StoredSession>> {
+    db.view_sessions()
+}
+
+struct TopicInput<'a> {
+    end: f64,
+    canonical_id: &'a str,
+    title: &'a str,
+    content_hash: &'a str,
+    prompts: std::borrow::Cow<'a, [String]>,
+}
+
+struct TopicPlan {
+    new_term_upserts: Vec<(String, CachedClusterTerms)>,
+    stale_term_cids: Vec<String>,
+    session_to_entities: HashMap<String, Vec<String>>,
+    session_to_topics: HashMap<String, Vec<String>>,
+    topic_to_sessions: HashMap<String, Vec<String>>,
+    final_topics: Vec<String>,
+    leftovers: Vec<String>,
+}
+
+struct WikiPage<'a> {
+    title: std::borrow::Cow<'a, str>,
+    slug: String,
+    members: std::borrow::Cow<'a, [String]>,
+    archive: bool,
+}
+
+// Both the initial insert and the final rendering must allocate slugs in
+// the same order, including title collisions and newest-first month pages.
+fn plan_pages<'a>(
+    topics: &'a [String],
+    members: &'a HashMap<String, Vec<String>>,
+    leftovers: &[String],
+    end: &dyn Fn(&str) -> Option<f64>,
+    mut used: HashSet<String>,
+) -> Vec<WikiPage<'a>> {
+    let mut pages = Vec::new();
+    for topic in topics {
+        if let Some(cids) = members.get(topic) {
+            pages.push(WikiPage {
+                title: topic.as_str().into(),
+                slug: unique_slug(topic, &mut used),
+                members: cids.as_slice().into(),
+                archive: false,
+            });
+        }
+    }
+    let mut by_month: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for cid in leftovers {
+        if let Some(ts) = end(cid) {
+            by_month.entry(format_ym(ts)).or_default().push(cid.clone());
+        }
+    }
+    for (ym, cids) in by_month.into_iter().rev() {
+        pages.push(WikiPage {
+            title: format!("{ym} 会话档案").into(),
+            slug: unique_slug(&format!("archive-{ym}"), &mut used),
+            members: cids.into(),
+            archive: true,
+        });
+    }
+    pages
+}
+
+fn page_links(pages: &[WikiPage<'_>]) -> HashMap<String, Vec<String>> {
+    let mut links: HashMap<String, Vec<String>> = HashMap::new();
+    for page in pages {
+        for cid in page.members.iter() {
+            links
+                .entry(cid.clone())
+                .or_default()
+                .push(page.slug.clone());
+        }
+    }
+    links
+}
+
+// Match the post-commit view's (end DESC, canonical_id ASC) order and
+// prompt sampling. Only read the narrow inputs of unchanged rows. Changed
+// winners must completely replace the old values, even on a title change.
+fn plan_updates(
     cfg: &Config,
-    out_root: &Path,
-    live_wiki_dir: &Path,
-    incremental_diff: bool,
-    db: &mut Database,
-    sessions: &[StoredSession],
+    rows: &mut [SessionUpsertEntry],
     tokenizer: &Tokenizer,
-    redactor: &Redactor,
-    prev_wiki_files: &[String],
-    manifest_corrupt: bool,
-) -> Result<(usize, usize, usize, GateState, Vec<String>)> {
+    previous: Option<&Database>,
+) -> Result<TopicPlan> {
+    let mut retained = Vec::new();
+    let mut cache = HashMap::new();
+    if let Some(db) = previous {
+        let changed: HashSet<_> = rows
+            .iter()
+            .map(|(s, _, _)| s.canonical_id.as_str())
+            .collect();
+        let mut select = db.conn.prepare(
+            "SELECT canonical_id, end_ts, title, content_hash, prompts_json FROM sessions",
+        )?;
+        let mut cursor = select.query([])?;
+        while let Some(row) = cursor.next()? {
+            let cid = row.get_ref(0)?.as_str()?;
+            if !changed.contains(cid) {
+                retained.push((
+                    cid.to_owned(),
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    serde_json::from_str::<Vec<String>>(row.get_ref(4)?.as_str()?)?,
+                ));
+            }
+        }
+        cache = db.load_session_cluster_terms()?;
+    }
+
+    let mut input: Vec<_> = rows
+        .iter()
+        .map(|(s, _, _)| TopicInput {
+            end: s.end,
+            canonical_id: &s.canonical_id,
+            title: &s.title,
+            content_hash: &s.content_hash,
+            prompts: std::borrow::Cow::Owned(crate::db::sample_prompts(&s.prompts, 16)),
+        })
+        .collect();
+    input.extend(
+        retained
+            .iter()
+            .map(|(id, end, title, hash, prompts)| TopicInput {
+                end: *end,
+                canonical_id: id,
+                title,
+                content_hash: hash,
+                prompts: std::borrow::Cow::Borrowed(prompts),
+            }),
+    );
+    input.sort_unstable_by(|a, b| {
+        b.end
+            .partial_cmp(&a.end)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_id.cmp(b.canonical_id))
+    });
+    let plan = plan_topics(cfg, &input, tokenizer, cache);
+    // Reserve unmanaged names and reconcile actual links in the final pass.
+    let mut links = if rows.len() >= 64 {
+        let ends: HashMap<_, _> = if plan.leftovers.is_empty() {
+            HashMap::new()
+        } else {
+            input.iter().map(|s| (s.canonical_id, s.end)).collect()
+        };
+        page_links(&plan_pages(
+            &plan.final_topics,
+            &plan.topic_to_sessions,
+            &plan.leftovers,
+            &|cid| ends.get(cid).copied(),
+            HashSet::new(),
+        ))
+    } else {
+        HashMap::new()
+    };
+    drop(input);
+    for (s, _, pages) in rows {
+        *pages = links.remove(&s.canonical_id).unwrap_or_default();
+        s.tags = plan
+            .session_to_topics
+            .get(&s.canonical_id)
+            .cloned()
+            .unwrap_or_default();
+        s.entities = plan
+            .session_to_entities
+            .get(&s.canonical_id)
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(plan)
+}
+
+fn plan_topics(
+    cfg: &Config,
+    sessions: &[TopicInput<'_>],
+    tokenizer: &Tokenizer,
+    cached_terms: HashMap<String, CachedClusterTerms>,
+) -> TopicPlan {
     let n_sessions = sessions.len();
 
-    let mut df_low: HashMap<String, usize> = HashMap::new();
-    let mut title_df_low: HashMap<String, usize> = HashMap::new();
-    let mut display_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    let mut per_session_terms: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    // A term's postings are already in session order. Coalesce the votes
+    // from all spellings and both fields in the last posting, so each
+    // session contributes to document frequency at most once.
+    #[derive(Default)]
+    struct Term {
+        votes: HashMap<String, usize>,
+        title_count: usize,
+        postings: Vec<(usize, f64)>,
+    }
+    let mut index = HashMap::<String, Term>::new();
 
     let tok_fp = cfg.tokenizer_fingerprint();
-    let cached_terms = db.load_session_cluster_terms()?;
     let mut new_term_upserts: Vec<(String, CachedClusterTerms)> = Vec::new();
-    let active_cids: HashSet<&str> = sessions.iter().map(|s| s.canonical_id.as_str()).collect();
+    let active_cids: HashSet<&str> = sessions.iter().map(|s| s.canonical_id).collect();
     let stale_term_cids: Vec<String> = cached_terms
         .keys()
         .filter(|cid| !active_cids.contains(cid.as_str()))
         .cloned()
         .collect();
 
-    for s in sessions {
-        let (title_terms, prompt_terms) = match cached_terms.get(&s.canonical_id) {
-            Some(c) if c.content_hash == s.content_hash && c.tok_fp == tok_fp => {
-                (c.title_terms.clone(), c.prompt_terms.clone())
+    // Cache misses are independent. Consume results in the original session
+    // order to keep frequency totals, tie-breaks and database writes stable.
+    use std::borrow::Cow;
+    let terms = sessions.chunks(128).flat_map(|batch| {
+        let cached: Vec<_> = batch
+            .iter()
+            .map(|s| {
+                cached_terms
+                    .get(s.canonical_id)
+                    .filter(|c| c.content_hash == s.content_hash && c.tok_fp == tok_fp)
+            })
+            .collect();
+        let prepare = |i: usize| {
+            let s = &batch[i];
+            if let Some(terms) = cached[i] {
+                return Cow::Borrowed(terms);
             }
-            _ => {
-                let tt = tokenizer.extract_topic_terms(&s.title);
-                let pt = tokenizer.extract_topic_terms(&s.prompts.join("\n"));
-                new_term_upserts.push((
-                    s.canonical_id.clone(),
-                    CachedClusterTerms {
-                        content_hash: s.content_hash.clone(),
-                        tok_fp: tok_fp.clone(),
-                        title_terms: tt.clone(),
-                        prompt_terms: pt.clone(),
-                    },
-                ));
-                (tt, pt)
-            }
+            Cow::Owned(CachedClusterTerms {
+                content_hash: s.content_hash.to_owned(),
+                tok_fp: tok_fp.clone(),
+                title_terms: tokenizer.extract_topic_terms(s.title),
+                prompt_terms: tokenizer.extract_topic_terms(&s.prompts.join("\n")),
+            })
         };
-
-        let mut combined_low: HashMap<String, f64> = HashMap::new();
-        let mut seen_title_low: HashSet<String> = HashSet::new();
-
-        for (t, c) in &title_terms {
-            let low = t.to_lowercase();
-            *display_votes
-                .entry(low.clone())
-                .or_default()
-                .entry(t.clone())
-                .or_insert(0) += *c * 3;
-            *combined_low.entry(low.clone()).or_insert(0.0) += (*c as f64) * 3.0;
-            if seen_title_low.insert(low.clone()) {
-                *title_df_low.entry(low).or_insert(0) += 1;
+        // A single append normally leaves most batches fully cached.
+        let prepared: Vec<_> = if cached.iter().filter(|v| v.is_none()).nth(1).is_some() {
+            (0..batch.len()).into_par_iter().map(prepare).collect()
+        } else {
+            (0..batch.len()).map(prepare).collect()
+        };
+        batch.iter().zip(prepared)
+    });
+    for (row, (s, entry)) in terms.enumerate() {
+        // Visit the title first. A new posting in this pass also marks the
+        // first title occurrence, even when the same word varies in case.
+        for (field, title) in [(&entry.title_terms, true), (&entry.prompt_terms, false)] {
+            let weight = if title { 3 } else { 1 };
+            for (text, &count) in field {
+                let term = index.entry(text.to_lowercase()).or_default();
+                let votes = count * weight;
+                if let Some(existing) = term.votes.get_mut(text) {
+                    *existing += votes;
+                } else {
+                    term.votes.insert(text.clone(), votes);
+                }
+                let score = count as f64 * weight as f64;
+                match term.postings.last_mut() {
+                    Some((last, total)) if *last == row => *total += score,
+                    _ => {
+                        term.title_count += usize::from(title);
+                        term.postings.push((row, score));
+                    }
+                }
             }
         }
-        for (t, c) in &prompt_terms {
-            let low = t.to_lowercase();
-            *display_votes
-                .entry(low.clone())
-                .or_default()
-                .entry(t.clone())
-                .or_insert(0) += *c;
-            *combined_low.entry(low.clone()).or_insert(0.0) += *c as f64;
+        if let Cow::Owned(terms) = entry {
+            new_term_upserts.push((s.canonical_id.to_owned(), terms));
         }
-        for low in combined_low.keys() {
-            *df_low.entry(low.clone()).or_insert(0) += 1;
-        }
-        per_session_terms.insert(s.canonical_id.clone(), combined_low);
     }
-    db.sync_session_cluster_terms(&new_term_upserts, &stale_term_cids)?;
 
-    let display_name: HashMap<String, String> = display_votes
-        .into_iter()
-        .map(|(low, votes)| {
-            let best = votes
+    let display_name: HashMap<_, _> = index
+        .iter_mut()
+        .map(|(low, term)| {
+            let best = std::mem::take(&mut term.votes)
                 .into_iter()
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(name, _)| name)
                 .unwrap_or_else(|| low.clone());
-            (low, best)
+            (low.clone(), best)
         })
         .collect();
-
     let max_df = ((n_sessions as f64) * cfg.clustering.max_topic_df_ratio)
         .ceil()
         .max(14.0) as usize;
     let min_df = cfg.clustering.min_sessions_per_topic.max(2);
 
-    let mut topic_candidates: Vec<(String, String, f64)> = Vec::new();
-    for (low, &d) in &df_low {
+    // Compute IDF once per term. Borrow labels until the final top lists
+    // are known; only those labels need to be stored with every session.
+    let mut entities = vec![Vec::new(); n_sessions];
+    let mut topic_candidates = Vec::new();
+    for (low, term) in &index {
+        let d = term.postings.len();
+        let idf = (((n_sessions + 1) as f64) / (d as f64 + 0.5)).ln().max(0.1);
+        let disp = display_name[low].as_str();
+        for &(row, weight) in &term.postings {
+            entities[row].push((disp, weight * idf));
+        }
         if d < min_df || (n_sessions >= 20 && d > max_df) {
             continue;
         }
-        let td = *title_df_low.get(low).unwrap_or(&0);
-        let disp = display_name
-            .get(low)
-            .cloned()
-            .unwrap_or_else(|| low.clone());
+        let td = term.title_count;
         if !disp.is_ascii() && disp.chars().count() == 2 && td == 0 && d < 3 {
             continue;
         }
-        let idf = (((n_sessions + 1) as f64) / ((d as f64) + 0.5))
-            .ln()
-            .max(0.1);
-        let len_bonus = ((disp.chars().count() as f64) + 1.0).ln();
-        let score = ((td as f64) * 4.0 + (d as f64)) * idf * len_bonus;
-        topic_candidates.push((low.clone(), disp, score));
+        let len_bonus = (disp.chars().count() as f64 + 1.0).ln();
+        let score = (td as f64 * 4.0 + d as f64) * idf * len_bonus;
+        topic_candidates.push((low.as_str(), score));
     }
-    topic_candidates.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
+    let by_score = |a: &(&str, f64), b: &(&str, f64)| {
+        b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+            .then_with(|| a.0.cmp(b.0))
+    };
+    topic_candidates.sort_unstable_by(by_score);
     topic_candidates.truncate(cfg.clustering.max_topics);
 
-    let topic_rank: HashMap<String, (String, f64)> = topic_candidates
-        .iter()
-        .map(|(low, disp, sc)| (low.clone(), (disp.clone(), *sc)))
-        .collect();
-
-    let mut session_to_entities: HashMap<String, Vec<String>> = HashMap::new();
-    let mut session_candidates: HashMap<String, Vec<(String, f64)>> = HashMap::new();
-
-    for s in sessions {
-        let mut matched: Vec<(String, f64)> = Vec::new();
-        let mut entities: Vec<(String, f64)> = Vec::new();
-        if let Some(tmap) = per_session_terms.get(&s.canonical_id) {
-            for (low, &w) in tmap {
-                let d = *df_low.get(low).unwrap_or(&1) as f64;
-                let idf = (((n_sessions + 1) as f64) / (d + 0.5)).ln().max(0.1);
-                let disp = display_name
-                    .get(low)
-                    .cloned()
-                    .unwrap_or_else(|| low.clone());
-                entities.push((disp, w * idf));
-                if let Some((canon_disp, tscore)) = topic_rank.get(low) {
-                    matched.push((canon_disp.clone(), w * (1.0 + tscore.ln().max(0.0))));
-                }
-            }
-        }
-        entities.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+    let mut session_to_entities = HashMap::with_capacity(n_sessions);
+    for (s, mut list) in sessions.iter().zip(entities) {
+        list.sort_unstable_by(by_score);
         session_to_entities.insert(
-            s.canonical_id.clone(),
-            entities.into_iter().take(8).map(|(e, _)| e).collect(),
+            s.canonical_id.to_owned(),
+            list.into_iter()
+                .take(8)
+                .map(|(e, _)| e.to_owned())
+                .collect(),
         );
-
-        matched.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        session_candidates.insert(s.canonical_id.clone(), matched);
     }
 
-    let mut pass1_counts: HashMap<String, usize> = HashMap::new();
-    for cands in session_candidates.values() {
-        for (topic, _) in cands.iter().take(cfg.clustering.max_topics_per_session) {
-            *pass1_counts.entry(topic.clone()).or_insert(0) += 1;
+    let mut matches = vec![Vec::new(); n_sessions];
+    for &(low, score) in &topic_candidates {
+        let gain = 1.0 + score.ln().max(0.0);
+        for &(row, weight) in &index[low].postings {
+            matches[row].push((display_name[low].as_str(), weight * gain));
+        }
+    }
+    let mut pass1_counts = HashMap::<&str, usize>::new();
+    for list in &mut matches {
+        list.sort_unstable_by(by_score);
+        for &(topic, _) in list.iter().take(cfg.clustering.max_topics_per_session) {
+            *pass1_counts.entry(topic).or_default() += 1;
         }
     }
     let valid_topics: Vec<String> = topic_candidates
-        .iter()
-        .map(|(_, disp, _)| disp.clone())
-        .filter(|t| *pass1_counts.get(t).unwrap_or(&0) >= min_df)
+        .into_iter()
+        .map(|(low, _)| &display_name[low])
+        .filter(|t| pass1_counts.get(t.as_str()).copied().unwrap_or(0) >= min_df)
+        .cloned()
         .collect();
-    let valid_set: HashSet<&String> = valid_topics.iter().collect();
+    let valid_set: HashSet<_> = valid_topics.iter().map(String::as_str).collect();
 
     let mut topic_to_sessions: HashMap<String, Vec<String>> = HashMap::new();
     let mut session_to_topics: HashMap<String, Vec<String>> = HashMap::new();
     let mut leftovers: Vec<String> = Vec::new();
-
-    for s in sessions {
-        let assigned: Vec<String> = session_candidates
-            .get(&s.canonical_id)
-            .map(|cands| {
-                cands
-                    .iter()
-                    .filter(|(t, _)| valid_set.contains(t))
-                    .take(cfg.clustering.max_topics_per_session)
-                    .map(|(t, _)| t.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+    for (s, list) in sessions.iter().zip(matches) {
+        let assigned: Vec<String> = list
+            .into_iter()
+            .filter(|(t, _)| valid_set.contains(t))
+            .take(cfg.clustering.max_topics_per_session)
+            .map(|(t, _)| t.to_owned())
+            .collect();
         if assigned.is_empty() {
-            leftovers.push(s.canonical_id.clone());
+            leftovers.push(s.canonical_id.to_owned());
         } else {
             for t in &assigned {
                 topic_to_sessions
                     .entry(t.clone())
                     .or_default()
-                    .push(s.canonical_id.clone());
+                    .push(s.canonical_id.to_owned());
             }
-            session_to_topics.insert(s.canonical_id.clone(), assigned);
+            session_to_topics.insert(s.canonical_id.to_owned(), assigned);
         }
     }
 
@@ -2627,79 +3760,118 @@ fn rebuild_wiki_and_graph(
                 .unwrap_or(false)
         })
         .collect();
+    TopicPlan {
+        new_term_upserts,
+        stale_term_cids,
+        session_to_entities,
+        session_to_topics,
+        topic_to_sessions,
+        final_topics,
+        leftovers,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_wiki_and_graph(
+    cfg: &Config,
+    out_root: &Path,
+    live_wiki_dir: &Path,
+    incremental_diff: bool,
+    db: &mut Database,
+    sessions: &[StoredSession],
+    tokenizer: &Tokenizer,
+    redactor: &Redactor,
+    prev_wiki_files: &[String],
+    manifest_corrupt: bool,
+    planned: Option<TopicPlan>,
+) -> Result<(usize, usize, usize, GateState, Vec<String>)> {
+    let TopicPlan {
+        new_term_upserts,
+        stale_term_cids,
+        session_to_entities,
+        session_to_topics,
+        topic_to_sessions,
+        final_topics,
+        leftovers,
+    } = if let Some(plan) = planned {
+        plan
+    } else {
+        let input: Vec<_> = sessions
+            .iter()
+            .map(|s| TopicInput {
+                end: s.end,
+                canonical_id: &s.canonical_id,
+                title: &s.title,
+                content_hash: &s.content_hash,
+                prompts: std::borrow::Cow::Borrowed(&s.prompts),
+            })
+            .collect();
+        plan_topics(cfg, &input, tokenizer, db.load_session_cluster_terms()?)
+    };
+    db.sync_session_cluster_terms(&new_term_upserts, &stale_term_cids)?;
+    drop(new_term_upserts);
     let final_set: HashSet<&String> = final_topics.iter().collect();
 
-    // Entity / Topic Co-occurrence Graph keyed by `canonical_id` (no cross-agent bare ID collision!)
-    let mut node_counts: HashMap<String, usize> = HashMap::new();
-    let mut edge_acc: HashMap<(String, String), Vec<String>> = HashMap::new();
+    // plan_topics chose exactly one display spelling per lowercase key,
+    // shared by both lists. Keep the first six distinct names in order.
+    let mut node_counts: HashMap<&str, usize> = HashMap::new();
+    let mut edge_acc: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
     for s in sessions {
-        let mut nodes_low: Vec<String> = Vec::new();
-        let mut seen_n: HashSet<String> = HashSet::new();
-        if let Some(ts) = session_to_topics.get(&s.canonical_id) {
-            for t in ts {
-                let low = t.to_lowercase();
-                if seen_n.insert(low.clone()) {
-                    nodes_low.push(low);
-                }
+        let topics = session_to_topics.get(&s.canonical_id).into_iter().flatten();
+        let entities = session_to_entities
+            .get(&s.canonical_id)
+            .into_iter()
+            .flatten()
+            .take(5);
+        let mut names = [""; 6];
+        let mut n = 0;
+        for name in topics.chain(entities) {
+            let name = name.as_str();
+            if names[..n].contains(&name) {
+                continue;
             }
-        }
-        if let Some(ents) = session_to_entities.get(&s.canonical_id) {
-            for e in ents.iter().take(5) {
-                let low = e.to_lowercase();
-                if seen_n.insert(low.clone()) {
-                    nodes_low.push(low);
-                }
+            *node_counts.entry(name).or_default() += 1;
+            for &other in &names[..n] {
+                let edge = if other < name {
+                    (other, name)
+                } else {
+                    (name, other)
+                };
+                edge_acc.entry(edge).or_default().push(&s.canonical_id);
             }
-        }
-        nodes_low.truncate(6);
-        for low in &nodes_low {
-            let disp = display_name
-                .get(low)
-                .cloned()
-                .unwrap_or_else(|| low.clone());
-            *node_counts.entry(disp).or_insert(0) += 1;
-        }
-        for i in 0..nodes_low.len() {
-            for j in (i + 1)..nodes_low.len() {
-                let da = display_name
-                    .get(&nodes_low[i])
-                    .cloned()
-                    .unwrap_or_else(|| nodes_low[i].clone());
-                let db_n = display_name
-                    .get(&nodes_low[j])
-                    .cloned()
-                    .unwrap_or_else(|| nodes_low[j].clone());
-                let (a, b) = if da <= db_n { (da, db_n) } else { (db_n, da) };
-                edge_acc
-                    .entry((a, b))
-                    .or_default()
-                    .push(s.canonical_id.clone());
+            names[n] = name;
+            n += 1;
+            if n == names.len() {
+                break;
             }
         }
     }
 
-    let mut graph_edges: Vec<GraphEdge> = edge_acc
+    // Only retained edges need to own their labels and session IDs.
+    let mut ranked: Vec<_> = edge_acc
         .into_iter()
-        .filter(|(_, sids)| sids.len() >= 2)
-        .map(|((source, target), mut sids)| {
-            sids.sort();
-            sids.dedup();
-            let weight = sids.len();
-            GraphEdge {
-                source,
-                target,
-                weight,
-                sessions: sids,
-            }
+        .filter(|(_, ids)| ids.len() >= 2)
+        .map(|(edge, mut ids)| {
+            ids.sort_unstable();
+            ids.dedup();
+            (edge, ids)
         })
         .collect();
-    graph_edges.sort_by(|a, b| {
-        b.weight
-            .cmp(&a.weight)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.target.cmp(&b.target))
-    });
-    graph_edges.truncate(500);
+    ranked.sort_unstable_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then_with(|| a.cmp(b)));
+    let graph_edges: Vec<_> = ranked
+        .into_iter()
+        .take(500)
+        .map(|((source, target), ids)| GraphEdge {
+            source: source.to_owned(),
+            target: target.to_owned(),
+            weight: ids.len(),
+            sessions: ids.into_iter().map(str::to_owned).collect(),
+        })
+        .collect();
+    let node_counts = node_counts
+        .into_iter()
+        .map(|(name, count)| (name.to_owned(), count))
+        .collect();
 
     let mut related_topics_map: HashMap<String, Vec<String>> = HashMap::new();
     for e in &graph_edges {
@@ -2751,32 +3923,37 @@ fn rebuild_wiki_and_graph(
         }
     }
 
-    let mut session_wiki_links: HashMap<String, Vec<String>> = HashMap::new();
-    let mut new_wiki_files: Vec<String> = Vec::new();
-
-    for topic in &final_topics {
-        let Some(cids) = topic_to_sessions.get(topic) else {
-            continue;
+    let pages = plan_pages(
+        &final_topics,
+        &topic_to_sessions,
+        &leftovers,
+        &|cid| sess_by_cid.get(cid).map(|s| s.end),
+        used_slugs,
+    );
+    let session_wiki_links = page_links(&pages);
+    let mut new_wiki_files: Vec<String> = Vec::with_capacity(pages.len());
+    let topic_pages_count = pages.iter().filter(|p| !p.archive).count();
+    let archive_pages_count = pages.len() - topic_pages_count;
+    for page in pages {
+        let rel_path = format!("wiki/{}.md", page.slug);
+        let related = if page.archive {
+            &[][..]
+        } else {
+            related_topics_map
+                .get(page.title.as_ref())
+                .map(|v| &v[..v.len().min(5)])
+                .unwrap_or_default()
         };
-        let slug = unique_slug(topic, &mut used_slugs);
-        let rel_path = format!("wiki/{slug}.md");
-        let related: Vec<String> = related_topics_map
-            .get(topic)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .take(5)
-            .collect();
         let (md, meta) = render_topic_page(
             cfg,
-            topic,
-            &slug,
+            &page.title,
+            &page.slug,
             &rel_path,
-            cids,
-            &related,
+            &page.members,
+            related,
             &sess_by_cid,
             &session_to_entities,
-            false,
+            page.archive,
             redactor,
         );
         if incremental_diff {
@@ -2789,63 +3966,8 @@ fn rebuild_wiki_and_graph(
             atomic_write(&out_root.join(&rel_path), &md)?;
         }
         new_wiki_files.push(rel_path);
-        for cid in cids {
-            session_wiki_links
-                .entry(cid.clone())
-                .or_default()
-                .push(slug.clone());
-        }
         all_pages.push(meta);
     }
-    let topic_pages_count = all_pages.len();
-
-    let mut by_month: HashMap<String, Vec<String>> = HashMap::new();
-    for cid in &leftovers {
-        if let Some(s) = sess_by_cid.get(cid.as_str()) {
-            by_month
-                .entry(format_ym(s.end))
-                .or_default()
-                .push(cid.clone());
-        }
-    }
-    let mut months: Vec<String> = by_month.keys().cloned().collect();
-    months.sort_by(|a, b| b.cmp(a));
-    for ym in months {
-        let cids = &by_month[&ym];
-        let title = format!("{ym} 会话档案");
-        let slug = unique_slug(&format!("archive-{ym}"), &mut used_slugs);
-        let rel_path = format!("wiki/{slug}.md");
-        let (md, meta) = render_topic_page(
-            cfg,
-            &title,
-            &slug,
-            &rel_path,
-            cids,
-            &[],
-            &sess_by_cid,
-            &session_to_entities,
-            true,
-            redactor,
-        );
-        if incremental_diff {
-            atomic_write_if_normalized_changed(
-                &out_root.join(&rel_path),
-                &md,
-                normalize_wiki_for_diff,
-            )?;
-        } else {
-            atomic_write(&out_root.join(&rel_path), &md)?;
-        }
-        new_wiki_files.push(rel_path);
-        for cid in cids {
-            session_wiki_links
-                .entry(cid.clone())
-                .or_default()
-                .push(slug.clone());
-        }
-        all_pages.push(meta);
-    }
-    let archive_pages_count = all_pages.len() - topic_pages_count;
 
     // In incremental mode, remove stale managed wiki files directly; staging mode prunes during promotion.
     if incremental_diff {
@@ -2866,19 +3988,25 @@ fn rebuild_wiki_and_graph(
         .filter_map(|s| {
             let tags = session_to_topics
                 .get(&s.canonical_id)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let ents = session_to_entities
                 .get(&s.canonical_id)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let pages = session_wiki_links
                 .get(&s.canonical_id)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let tags_changed = tags != s.tags || ents != s.entities;
             if tags_changed || pages != s.wiki_pages {
-                Some((s.doc_id, tags, ents, pages, tags_changed))
+                Some((
+                    s.doc_id,
+                    tags.to_vec(),
+                    ents.to_vec(),
+                    pages.to_vec(),
+                    tags_changed,
+                ))
             } else {
                 None
             }
@@ -2902,20 +4030,19 @@ fn rebuild_wiki_and_graph(
     let graph = EntityGraph {
         built_at: now_str(),
         nodes: node_counts,
-        edges: graph_edges.clone(),
+        edges: graph_edges,
     };
-    let graph_json = serde_json::to_string_pretty(&graph)?;
-    if incremental_diff {
-        atomic_write_if_normalized_changed(
-            &out_root.join("_system").join("graph.json"),
-            &graph_json,
-            normalize_graph_for_diff,
-        )?;
-    } else {
-        atomic_write(&out_root.join("_system").join("graph.json"), &graph_json)?;
+    let graph_path = out_root.join("_system").join("graph.json");
+    let unchanged = incremental_diff
+        && match fs::read_to_string(&graph_path) {
+            Ok(existing) => graph_unchanged(&existing, &graph)?,
+            Err(_) => false,
+        };
+    if !unchanged {
+        atomic_write(&graph_path, &serde_json::to_string_pretty(&graph)?)?;
     }
 
-    let index_md = render_index(&all_pages, &graph_edges, sessions.len());
+    let index_md = render_index(&all_pages, &graph.edges, sessions.len());
     if incremental_diff {
         atomic_write_if_normalized_changed(
             &out_root.join("index.md"),
@@ -2936,7 +4063,7 @@ fn rebuild_wiki_and_graph(
     Ok((
         topic_pages_count,
         archive_pages_count,
-        graph_edges.len(),
+        graph.edges.len(),
         gate,
         new_wiki_files,
     ))
@@ -3020,6 +4147,9 @@ fn render_topic_page(
     body.push_str(&format!("\n{sec_concl}\n\n"));
     let mut concl_count = 0usize;
     for s in &members {
+        if s.conclusions.is_empty() {
+            continue;
+        }
         let d = format_ymd(s.end);
         for c in s.conclusions.iter().take(4) {
             body.push_str(&format!(
@@ -3044,10 +4174,10 @@ fn render_topic_page(
     }
 
     let mut arts: Vec<(String, String, String)> = Vec::new();
-    let mut seen_art: HashSet<String> = HashSet::new();
+    let mut seen_art = HashSet::new();
     for s in &members {
         for a in &s.artifacts {
-            if seen_art.insert(a.value.clone()) {
+            if seen_art.insert(a.value.as_str()) {
                 arts.push((a.kind.clone(), a.value.clone(), s.canonical_id.clone()));
                 if arts.len() >= 18 {
                     break;
@@ -3095,10 +4225,10 @@ fn render_topic_page(
         .join(", ");
 
     let agents: Vec<String> = {
-        let mut set: Vec<String> = members.iter().map(|s| s.agent.clone()).collect();
+        let mut set: Vec<&str> = members.iter().map(|s| s.agent.as_str()).collect();
         set.sort();
         set.dedup();
-        set.into_iter().map(|a| yaml_quote(&a)).collect()
+        set.into_iter().map(yaml_quote).collect()
     };
     let related_quoted: Vec<String> = related.iter().map(|r| yaml_quote(r)).collect();
     let latest_date = members
@@ -3132,56 +4262,83 @@ fn render_topic_page(
     (full_md, meta)
 }
 
-fn render_raw_snapshot(s: &CleanSession, redactor: &Redactor) -> String {
-    let mut out = format!(
-        "---\nid: {}\ncanonical_id: {}\nagent: {}\ntitle: {}\ncwd: {}\nstart: {}\nend: {}\nmsgs: {}\ntokens: {}\ngenerated_by: {GENERATOR}\n---\n\n# {}\n\n",
-        yaml_quote(&s.id),
-        yaml_quote(&s.canonical_id),
-        yaml_quote(&s.agent),
-        yaml_quote(&s.title),
-        yaml_quote(&s.cwd),
-        yaml_quote(&format_ymdhms(s.start)),
-        yaml_quote(&format_ymdhms(s.end)),
-        s.msgs,
-        s.tokens,
-        s.title
-    );
-
-    out.push_str("## 用户请求\n\n");
-    for (i, p) in s.prompts.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n\n", i + 1, clip_str(p, 1000)));
+fn raw_field(out: &mut String, key: &str, text: &str) {
+    out.push_str(key);
+    out.push_str(": ");
+    // Ordinary front matter has no JSON escapes or normalized line
+    // breaks. Retain the normal encoder for every special character.
+    if text.bytes().any(|b| b < b' ' || matches!(b, b'\\' | b'"')) {
+        out.push_str(&yaml_quote(text));
+    } else {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
     }
+    out.push('\n');
+}
 
+/// Append the same preview as clip_str and report truncation in one pass.
+fn raw_excerpt(out: &mut String, text: &str, limit: usize) -> bool {
+    if text.len() > limit {
+        if let Some((at, _)) = text.char_indices().nth(limit) {
+            out.push_str(&text[..at]);
+            out.push_str("...");
+            return true;
+        }
+    }
+    out.push_str(text);
+    false
+}
+
+fn render_raw_snapshot(s: &CleanSession, redactor: &Redactor) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.raw_chars.clamp(256, 8192) + 640);
+    out.push_str("---\n");
+    raw_field(&mut out, "id", &s.id);
+    raw_field(&mut out, "canonical_id", &s.canonical_id);
+    raw_field(&mut out, "agent", &s.agent);
+    raw_field(&mut out, "title", &s.title);
+    raw_field(&mut out, "cwd", &s.cwd);
+    raw_field(&mut out, "start", &format_ymdhms(s.start));
+    raw_field(&mut out, "end", &format_ymdhms(s.end));
+    write!(
+        out,
+        "msgs: {}\ntokens: {}\ngenerated_by: {GENERATOR}\n---\n\n# {}\n\n",
+        s.msgs, s.tokens, s.title
+    )
+    .unwrap();
+
+    let mut truncated = s.asst.len() > 3;
+    out.push_str("## 用户请求\n\n");
+    for (i, prompt) in s.prompts.iter().enumerate() {
+        write!(out, "{}. ", i + 1).unwrap();
+        truncated |= raw_excerpt(&mut out, prompt, 1000);
+        out.push_str("\n\n");
+    }
     if !s.conclusions.is_empty() {
         out.push_str("## 抽取结论\n\n");
         for c in &s.conclusions {
-            out.push_str(&format!("- [{}] {}\n", c.kind, c.text));
+            writeln!(out, "- [{}] {}", c.kind, c.text).unwrap();
         }
         out.push('\n');
     }
-
     if !s.artifacts.is_empty() {
         out.push_str("## 产物与命令\n\n");
         for a in &s.artifacts {
-            out.push_str(&format!("- `{}` `{}`\n", a.kind, a.value));
+            writeln!(out, "- `{}` `{}`", a.kind, a.value).unwrap();
         }
         out.push('\n');
     }
-
     if !s.asst.is_empty() {
         out.push_str("## 末段助手摘录\n\n");
-        let start = s.asst.len().saturating_sub(3);
-        for a in &s.asst[start..] {
-            out.push_str(&format!("{}\n\n---\n\n", clip_str(a, 1500)));
+        for a in &s.asst[s.asst.len().saturating_sub(3)..] {
+            truncated |= raw_excerpt(&mut out, a, 1500);
+            out.push_str("\n\n---\n\n");
         }
     }
-
-    let prompts_truncated = s.prompts.iter().any(|p| p.chars().count() > 1000);
-    let asst_truncated = s.asst.len() > 3 || s.asst.iter().any(|a| a.chars().count() > 1500);
-    if prompts_truncated || asst_truncated {
+    if truncated {
         out.push_str("> 此快照最多保留每条请求的前 1,000 个字符和最后 3 条回复的前 1,500 个字符。使用 `engram show <id> --mode full --query <关键词>` 可在 `source_records` 已归档的脱敏正文中定位。\n\n");
     }
-
     redactor.redact_page(&out)
 }
 
@@ -3413,6 +4570,22 @@ fn extract_frontmatter_keys(text: &str) -> Option<HashSet<String>> {
 /// Comprehensive Lint: acquires shared KB lock; audits raw/, wiki/, index.md, _system/graph.json,
 /// _system/last_build.json, staging/intent leftovers, DB <-> file reconciliation, AND SQLite tables.
 pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
+    // Large pools multiply regex scratch buffers and concurrent small reads.
+    // Limit only this audit, leaving the caller's pool and build parallelism
+    // alone. Honor explicit Rayon settings and custom pools.
+    if rayon::current_thread_index().is_none()
+        && std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && std::env::var_os("RAYON_RS_NUM_CPUS").is_none()
+        && thread::available_parallelism().is_ok_and(|n| n.get() > 4)
+    {
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+            return pool.install(|| lint_archive(kb_root));
+        }
+    }
+    lint_archive(kb_root)
+}
+
+fn lint_archive(kb_root: &Path) -> Result<LintReport> {
     let read_lock = KbReadLock::acquire(kb_root)?;
 
     let mut files_checked = 0usize;
@@ -3453,34 +4626,38 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
     let mut raw_on_disk: HashSet<String> = HashSet::new();
     let raw_dir = kb_root.join("raw");
     if raw_dir.is_dir() {
-        for entry_res in WalkDir::new(&raw_dir) {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(e) => {
-                    io_errors += 1;
-                    issues.push(LintIssue {
-                        file: "raw/".to_string(),
-                        severity: "io_error".to_string(),
-                        message: format!("遍历失败: {e}"),
-                    });
-                    continue;
-                }
-            };
-            let p = entry.path();
-            if entry.file_type().is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("md"))
-                    .unwrap_or(false)
-            {
+        // Drain ordered batches so parallel reads and scans cannot reorder
+        // traversal errors, unreadable files or credential findings.
+        let mut scan = |entries: &mut Vec<Result<walkdir::DirEntry, walkdir::Error>>| {
+            let results: Vec<Result<_, walkdir::Error>> = entries
+                .par_drain(..)
+                .map(|entry| {
+                    let path = entry?.into_path();
+                    let hits = fs::read_to_string(&path).map(|text| Redactor::scan(&text));
+                    Ok((path, hits))
+                })
+                .collect();
+            for result in results {
+                let (p, hits) = match result {
+                    Ok(item) => item,
+                    Err(e) => {
+                        io_errors += 1;
+                        issues.push(LintIssue {
+                            file: "raw/".to_string(),
+                            severity: "io_error".to_string(),
+                            message: format!("遍历失败: {e}"),
+                        });
+                        continue;
+                    }
+                };
                 files_checked += 1;
                 let rel = p
                     .strip_prefix(kb_root)
-                    .unwrap_or(p)
+                    .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
                 raw_on_disk.insert(rel.clone());
-                match fs::read_to_string(p) {
+                match hits {
                     Err(e) => {
                         io_errors += 1;
                         issues.push(LintIssue {
@@ -3489,8 +4666,7 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                             message: format!("读取失败: {e}"),
                         });
                     }
-                    Ok(text) => {
-                        let hits = Redactor::scan(&text);
+                    Ok(hits) => {
                         if !hits.is_empty() {
                             leak_count += hits.len();
                             issues.push(LintIssue {
@@ -3502,7 +4678,34 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                     }
                 }
             }
+        };
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for item in WalkDir::new(&raw_dir) {
+            let mut size = 0;
+            if let Ok(entry) = &item {
+                if !entry.file_type().is_file()
+                    || !entry
+                        .path()
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    continue;
+                }
+                // Unknown or large files still go through the original read,
+                // on their own. Metadata is only used for scheduling.
+                size = entry.metadata().map_or(u64::MAX, |m| m.len());
+            }
+            if !batch.is_empty()
+                && (batch.len() == 64 || size > (2 * 1024 * 1024u64).saturating_sub(bytes))
+            {
+                scan(&mut batch);
+                bytes = 0;
+            }
+            batch.push(item);
+            bytes += size;
         }
+        scan(&mut batch);
     }
 
     // 2. Scan wiki/ Markdown files (check leaks on ALL files; check structure ONLY on managed pages!)
@@ -3774,7 +4977,8 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
             });
         }
         // Reconcile DB sessions <-> raw/ files on disk
-        let db_sessions = db.load_all_sessions()?;
+        let mut db_sessions = Vec::new();
+        db.visit_all_sessions(&mut |s| db_sessions.push((s.canonical_id, s.raw_md_path)))?;
         if (!db_sessions.is_empty() || !manifest.wiki_files.is_empty())
             && !kb_root.join("index.md").exists()
         {
@@ -3785,17 +4989,17 @@ pub fn run_lint(kb_root: &Path) -> Result<LintReport> {
                 message: "知识库 index.md 缺失（请运行 engram build 修复）".to_string(),
             });
         }
-        let mut expected_raw: HashSet<String> = HashSet::new();
-        for s in &db_sessions {
-            expected_raw.insert(s.raw_md_path.clone());
-            if !kb_root.join(&s.raw_md_path).exists() {
+        let mut expected_raw = HashSet::with_capacity(db_sessions.len());
+        for (id, path) in db_sessions {
+            if !kb_root.join(&path).exists() {
                 structural_errors += 1;
                 issues.push(LintIssue {
-                    file: s.raw_md_path.clone(),
+                    file: path.clone(),
                     severity: "error".to_string(),
-                    message: format!("DB 会话 {} 引用的 raw 文件缺失", s.canonical_id),
+                    message: format!("DB 会话 {id} 引用的 raw 文件缺失"),
                 });
             }
+            expected_raw.insert(path);
         }
         for orphan in raw_on_disk.difference(&expected_raw) {
             structural_errors += 1;
@@ -3931,6 +5135,475 @@ mod tests {
     use super::*;
 
     #[test]
+    fn escaped_secret_probe_matches_the_ordered_replacements() {
+        fn verify(line: &str) {
+            let expected = line
+                .replace("\\\"", "\"")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\\\", "\\");
+            assert_eq!(unescape_json_escapes(line), expected, "{line:?}");
+        }
+        // Include runs followed by unknown escapes, adjacent runs, Unicode,
+        // and trailing backslashes. Some pairs deliberately overlap.
+        for n in 0..=128 {
+            let run = "\\".repeat(n);
+            for suffix in ["", "n", "t", "\"", "u1234", "r", "中", "🙂"] {
+                verify(&format!("中{run}{suffix}{run}n\\t{run}"));
+            }
+        }
+        for code in 0..6_usize.pow(5) {
+            let mut code = code;
+            let mut line = String::new();
+            for _ in 0..5 {
+                line.push(['\\', '"', 'n', 't', 'r', '中'][code % 6]);
+                code /= 6;
+            }
+            verify(&line);
+        }
+    }
+
+    #[test]
+    fn snapshot_fields_and_clipped_previews_keep_original_bytes() {
+        for field in [
+            "",
+            "plain",
+            "标题：\u{feff}\t尾部",
+            "quote:\" and \\",
+            "A\nB\r\nC",
+            "\0\u{1f}中",
+            "\u{2028}😊",
+        ] {
+            let mut raw = String::new();
+            raw_field(&mut raw, "title", field);
+            assert_eq!(raw, format!("title: {}\n", yaml_quote(field)));
+        }
+        for limit in [0, 1, 1000, 1500] {
+            for pattern in ["a", "三", "🙂", "e\u{301}"] {
+                for size in [limit, limit + 1, 2000] {
+                    let message = pattern.repeat(size);
+                    let mut text = String::from("prefix");
+                    let clipped = raw_excerpt(&mut text, &message, limit);
+                    assert_eq!(clipped, message.chars().count() > limit);
+                    assert_eq!(text, format!("prefix{}", clip_str(&message, limit)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monthly_inventory_matches_individual_path_checks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut files = Vec::new();
+        for month in ["2025-02", "2025-03"] {
+            fs::create_dir_all(root.join("raw").join(month))?;
+            for i in 0..80 {
+                let file = format!("raw/{month}/会话-{i}.md");
+                fs::write(root.join(&file), "a")?;
+                files.push(file);
+            }
+        }
+        let compare = |files: &[String], expected| {
+            let individual = files
+                .iter()
+                .any(|s| is_safe_manifest_rel_path(s) && !root.join(s).exists());
+            assert_eq!(individual, expected);
+            assert_eq!(missing_raw_snapshots(root, files), individual);
+        };
+        compare(&files, false);
+        let path = root.join(&files[24]);
+        fs::remove_file(&path)?;
+        compare(&files, true);
+        fs::write(root.join("raw/2025-02/manual.md"), "manual")?;
+        compare(&files, true);
+        fs::create_dir(&path)?;
+        compare(&files, false);
+        fs::remove_dir(&path)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("会话-23.md", &path)?;
+            compare(&files, false);
+            fs::remove_file(&path)?;
+            std::os::unix::fs::symlink("absent.md", &path)?;
+            compare(&files, true);
+            fs::remove_file(&path)?;
+        }
+        fs::write(&path, "a")?;
+        files.extend([
+            "raw/../../missing".into(),
+            "/unsafe".into(),
+            files[0].clone(),
+        ]);
+        compare(&files, false);
+        files.reverse();
+        compare(&files, false);
+        files.push("raw/2025-02/nested/missing.md".into());
+        compare(&files, true);
+        Ok(())
+    }
+
+    #[test]
+    fn view_rows_validate_previews_but_do_not_collect_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path())?;
+        db.conn.execute_batch(
+            r#"INSERT INTO sessions VALUES
+             (1,'z','id1','a','Title','user','/demo',0,1.25,3,4,1,
+              'file1','z.md','["q"]','["one\nline","\ud83d\ude00"]','[]','[]','[]','[]','[]','key'),
+             (2,'a','id2','a','Title','user','/demo',0,1.25,1,1,1,
+              'file2','a.md','[]','[]','[]','[]','[]','[]','[]','key');"#,
+        )?;
+        let mut full = db.load_all_sessions()?;
+        assert_eq!(full[0].canonical_id, "a");
+        assert_eq!(full[1].asst_tail, ["one\nline", "😀"]);
+        full[1].asst_tail.clear();
+        assert_eq!(view_sessions(&db)?, full);
+        for bad in [r#"["ok",false]"#, "[{}]", r#"["\uD800"]"#, "[]x", "null"] {
+            db.conn.execute(
+                "UPDATE sessions SET asst_tail_json = ?1 WHERE doc_id = 1",
+                [bad],
+            )?;
+            let full = db.load_all_sessions().unwrap_err();
+            assert_eq!(
+                view_sessions(&db).unwrap_err().to_string(),
+                full.to_string()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_comparison_ignores_only_time_and_object_order() -> Result<()> {
+        let graph = EntityGraph {
+            built_at: "new".into(),
+            nodes: HashMap::from([("Alpha".into(), 3), ("Beta".into(), 2)]),
+            edges: vec![GraphEdge {
+                source: "Alpha".into(),
+                target: "Beta".into(),
+                weight: 2,
+                sessions: vec!["a".into(), "b".into()],
+            }],
+        };
+        let mut value = serde_json::to_value(&graph)?;
+        value["built_at"] = "old".into();
+        assert!(graph_unchanged(&value.to_string(), &graph)?);
+        for (path, replacement) in [
+            ("/nodes/Beta", serde_json::json!(2.0)),
+            ("/edges/0/sessions", serde_json::json!(["b", "a"])),
+            ("/edges/0/weight", serde_json::json!(3)),
+            ("/edges/0/source", serde_json::json!("ALPHA")),
+        ] {
+            let mut altered = value.clone();
+            *altered.pointer_mut(path).unwrap() = replacement;
+            assert!(!graph_unchanged(&altered.to_string(), &graph)?);
+        }
+        value["extra"] = true.into();
+        assert!(!graph_unchanged(&value.to_string(), &graph)?);
+        assert!(!graph_unchanged("{", &graph)?);
+        Ok(())
+    }
+
+    #[test]
+    fn topic_votes_coalesce_case_variants_without_counting_a_session_twice() {
+        let mut cfg = Config::default();
+        cfg.clustering.max_topics = 2;
+        cfg.clustering.max_topics_per_session = 1;
+        let ids = ["a", "b", "c", "d", "e"];
+        let sessions = ids.map(|canonical_id| TopicInput {
+            end: 0.,
+            canonical_id,
+            content_hash: "hash",
+            title: "",
+            prompts: std::borrow::Cow::Borrowed(&[]),
+        });
+        let terms = |title: &[&str], prompt: &str, n| CachedClusterTerms {
+            content_hash: "hash".into(),
+            tok_fp: cfg.tokenizer_fingerprint(),
+            title_terms: title.iter().map(|t| (t.to_string(), 1)).collect(),
+            prompt_terms: HashMap::from([(prompt.to_owned(), n)]),
+        };
+        let cache = HashMap::from([
+            ("a".into(), terms(&["Alpha", "ALPHA", "gamma"], "alpha", 3)),
+            ("b".into(), terms(&["alpha", "Gamma"], "ALPHA", 3)),
+            ("c".into(), terms(&["BRAVO"], "bravo", 1)),
+            ("d".into(), terms(&["BRAVO"], "bravo", 1)),
+            ("e".into(), terms(&["EXTRA", "Extra"], "extra", 20)),
+        ]);
+        let plan = plan_topics(&cfg, &sessions, &Tokenizer::new(&[], &[]), cache);
+        assert!(plan.new_term_upserts.is_empty());
+        // All three eligible terms tie. Select by lowercase key, then
+        // break equal spelling votes by the original spelling.
+        assert_eq!(plan.final_topics, ["ALPHA", "BRAVO"]);
+        assert_eq!(plan.topic_to_sessions["ALPHA"], ["a", "b"]);
+        assert_eq!(plan.topic_to_sessions["BRAVO"], ["c", "d"]);
+        assert_eq!(plan.session_to_entities["a"], ["ALPHA", "Gamma"]);
+        assert_eq!(plan.leftovers, ["e"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_month_must_not_delete_an_external_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let kb = tmp.path().join("kb");
+        let outside = tmp.path().join("original");
+        fs::create_dir_all(kb.join("raw"))?;
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("s.md"), "retained")?;
+        std::os::unix::fs::symlink(&outside, kb.join("raw/2026-10"))?;
+        assert!(remove_managed_file(&kb, "raw/2026-10/s.md").is_err());
+        assert_eq!(fs::read_to_string(outside.join("s.md"))?, "retained");
+        assert!(remove_managed_file(&kb, "raw/missing/s.md").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn private_backup_cannot_pass_a_failed_snapshot_check() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        drop(Database::open(root)?);
+        let db = root.join("_system/engram.db");
+        let live_backup = root.join("_system/engram.db.bak");
+        let stage = root.join("_system/staging/_system");
+        fs::create_dir_all(&stage)?;
+        fs::write(&live_backup, "last good backup")?;
+        let rel = "raw/2026-11/s.md";
+        let expected = b"first";
+        let retained = RetainedSnapshots::from([(
+            rel.to_owned(),
+            (expected.len(), Sha256::digest(expected).into()),
+        )]);
+        fs::create_dir_all(root.join("raw/2026-11"))?;
+        fs::write(root.join(rel), "other")?;
+        let error = prepare_backup(root, &retained, &db, &stage.join("first"), false)
+            .expect_err("a stale retained snapshot must prevent publication");
+        assert!(error.to_string().contains("snapshot changed"));
+        assert_eq!(fs::read_to_string(&live_backup)?, "last good backup");
+        fs::write(root.join(rel), expected)?;
+        assert!(!prepare_backup(
+            root,
+            &retained,
+            &db,
+            &stage.join("second"),
+            false
+        )?);
+        assert!(stage.join("second").is_file());
+        assert_eq!(fs::read_to_string(&live_backup)?, "last good backup");
+        // An error from either side of the join must stop publication.
+        assert!(prepare_backup(root, &retained, &db, &live_backup, false).is_err());
+        assert_eq!(fs::read_to_string(&live_backup)?, "last good backup");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_snapshot_is_rechecked_before_publication() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let rel = "raw/2026-11/s.md";
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let original = b"complete";
+        let retained = RetainedSnapshots::from([(
+            rel.to_owned(),
+            (original.len(), Sha256::digest(original).into()),
+        )]);
+        fs::write(&path, original)?;
+        check_retained_snapshots(root, &retained)?;
+        #[cfg(unix)]
+        {
+            let alias = root.join("previous-generation.md");
+            fs::hard_link(&path, &alias)?;
+            assert!(check_retained_snapshots(root, &retained).is_err());
+            fs::remove_file(alias)?;
+        }
+        for content in ["completE", "complete!", "in"] {
+            fs::write(&path, content)?;
+            assert!(check_retained_snapshots(root, &retained).is_err());
+        }
+        fs::remove_file(&path)?;
+        assert!(check_retained_snapshots(root, &retained).is_err());
+        #[cfg(unix)]
+        {
+            let external = root.join("other");
+            fs::write(&external, original)?;
+            std::os::unix::fs::symlink(external, path)?;
+            assert!(check_retained_snapshots(root, &retained).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_new_month_requires_every_regular_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let kb = tmp.path();
+        let stage = kb.join("_system/staging");
+        let month = stage.join("raw/2026-11");
+        fs::create_dir_all(&month)?;
+        fs::create_dir_all(kb.join("raw"))?;
+        let files: Vec<_> = (0..128).map(|i| format!("raw/2026-11/{i}.md")).collect();
+        let paths: Vec<_> = files.iter().map(String::as_str).collect();
+        for rel in &paths {
+            fs::write(stage.join(rel), rel)?;
+        }
+        check_staged_files(kb, &stage, &paths)?;
+        // An extra name must not mask a missing entry, a directory or a link.
+        fs::write(month.join("unmanaged"), "retain")?;
+        let absent = stage.join(paths[107]);
+        fs::remove_file(&absent)?;
+        assert!(check_staged_files(kb, &stage, &paths).is_err());
+        fs::remove_file(month.join("unmanaged"))?;
+        assert!(check_staged_files(kb, &stage, &paths).is_err());
+        fs::create_dir(&absent)?;
+        assert!(check_staged_files(kb, &stage, &paths).is_err());
+        fs::remove_dir(&absent)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(stage.join(paths[0]), &absent)?;
+            assert!(check_staged_files(kb, &stage, &paths).is_err());
+            fs::remove_file(&absent)?;
+        }
+        fs::write(absent, "restored")?;
+        check_staged_files(kb, &stage, &paths)?;
+        fs::write(month.join("unmanaged"), "retain")?;
+        publish_staged_files(kb, &stage, &paths)?;
+        assert!(!kb.join("raw/2026-11/unmanaged").exists());
+        assert_eq!(fs::read_to_string(kb.join(paths[107]))?, "restored");
+        Ok(())
+    }
+
+    #[test]
+    fn staged_months_only_move_the_managed_snapshots() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let kb = tmp.path();
+        let stage = kb.join("_system/staging");
+        fs::create_dir_all(kb.join("raw/old"))?;
+        fs::write(kb.join("raw/old/manual"), "keep")?;
+        fs::write(kb.join("raw/old/a"), "previous")?;
+        let files = [
+            "raw/new/a",
+            "raw/new/b",
+            "raw/old/a",
+            "raw/old/b",
+            "raw/extra/a",
+            "raw/extra/b",
+        ];
+        for rel in files {
+            let path = stage.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, rel)?;
+            check_promotion_target(kb, rel)?;
+        }
+        fs::write(stage.join("raw/extra/unexpected"), "not managed")?;
+        publish_staged_files(kb, &stage, &files)?;
+        for rel in files {
+            assert_eq!(fs::read_to_string(kb.join(rel))?, rel);
+        }
+        assert!(!stage.join("raw/new").exists());
+        assert!(stage.join("raw/old").is_dir());
+        assert_eq!(fs::read_to_string(kb.join("raw/old/manual"))?, "keep");
+        assert!(!kb.join("raw/extra/unexpected").exists());
+        assert!(stage.join("raw/extra/unexpected").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_rollout_observes_invalid_utf8_before_filtering_and_counts_raw_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-lossy.jsonl");
+        let bytes = concat!(
+            r#"{"type":"session_meta","payload":{"id":"lossy"}}"#,
+            "\n",
+            r#"{"type":"tool_result","message":"? password=SampleOnly42!"}"#,
+            "\r\n",
+            r#"{"type":"response_item","timestamp":1765000010,"payload":{"type":"message","role":"user","content":"check"}}"#,
+            "\n",
+        );
+        let mut raw = bytes.as_bytes().to_vec();
+        raw[bytes.find('?').unwrap()] = 0xff;
+        fs::write(&path, &raw)?;
+        let mut collector = Redactor::new();
+        let Some(ScannedInput::Rollout(input)) =
+            scan_file_for_secrets(&path, &mut collector, true, None, true)?
+        else {
+            panic!("missing first-pass input");
+        };
+        let cursor = input?.cursor.expect("line-terminated rollout");
+        assert_eq!(cursor.offset, raw.len() as u64);
+        assert_eq!(cursor.prefix_sha256, hex::encode(Sha256::digest(&raw)));
+        assert_eq!(collector.redact("SampleOnly42!"), "***");
+        Ok(())
+    }
+
+    #[test]
+    fn new_short_rollouts_match_the_two_pass_scan_at_the_replay_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-single.jsonl");
+        let meta =
+            r#"{"type":"session_meta","timestamp":1765000000,"payload":{"session_id":"short"}}"#;
+        let user = r#"{"type":"response_item","timestamp":1765000010,"payload":{"type":"message","role":"user","content":"查看内容 📚"}}"#;
+        let ignored = r#"{"type":"tool_result","message":"API_KEY=sk-bench1234567890abcdef"}"#;
+        let full = format!("{meta}\r\n{ignored}\n{user}\n");
+        let mut cases = vec![
+            full.clone(),
+            full.trim_end().to_owned(),
+            format!("{full}{{bad-json\n"),
+            format!("{meta}\n{ignored}\n"),
+            r#"{"type":"session_meta","payload":{"source":"subagent","id":"sub"}}"#.to_owned(),
+            "{broken".to_owned(),
+            String::new(),
+        ];
+        let bound = scan::MIN_BYTES as usize;
+        for n in [bound - 1, bound, bound + 1] {
+            cases.push(format!(
+                "{}{}\n",
+                full.trim_end(),
+                " ".repeat(n - full.len())
+            ));
+        }
+        for text in cases {
+            fs::write(&path, &text)?;
+            let mut reference = Redactor::new();
+            let Some(ScannedInput::Snapshot(snapshot)) =
+                scan_file_for_secrets(&path, &mut reference, true, None, false)?
+            else {
+                panic!("missing two-pass snapshot")
+            };
+            let expected = adapters::parse_codex_log(&path, None, Some(&snapshot.cursor));
+            let mut current = Redactor::new();
+            let actual = match scan_file_for_secrets(&path, &mut current, true, None, true)? {
+                Some(ScannedInput::Rollout(result)) if text.len() < bound => result,
+                Some(ScannedInput::Snapshot(log)) if text.len() >= bound => {
+                    assert_eq!(log.cursor.prefix_sha256, snapshot.cursor.prefix_sha256);
+                    assert!(log.plan.is_some());
+                    adapters::parse_codex_log(&path, None, Some(&log.cursor))
+                }
+                _ => panic!("incorrect scan path at {} bytes", text.len()),
+            };
+            if text.contains(ignored) {
+                assert!(
+                    current.has_secrets(),
+                    "tool event ignored before collecting context"
+                );
+            }
+            assert_eq!(
+                current.context_fingerprint(),
+                reference.context_fingerprint()
+            );
+            match (actual, expected) {
+                (Ok(a), Ok(b)) => {
+                    let cursor =
+                        |s: ParsedSource| (s.reused, s.cursor.map(|c| (c.offset, c.prefix_sha256)));
+                    assert_eq!(format!("{:?}", a.outcome), format!("{:?}", b.outcome));
+                    assert_eq!(cursor(a), cursor(b));
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                _ => panic!("parse outcome changed at {} bytes", text.len()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_log_reads_the_scanned_prefix_despite_live_appends_but_rejects_rewrites() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("rollout-live.jsonl");
@@ -3940,10 +5613,12 @@ mod tests {
         );
         let appended="{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"later\"}}\n";
         fs::write(&path, original).unwrap();
-        let snapshot = scan_file_for_secrets(&path, &mut Redactor::new(), true, None)
-            .unwrap()
-            .unwrap()
-            .cursor;
+        let Some(ScannedInput::Snapshot(log)) =
+            scan_file_for_secrets(&path, &mut Redactor::new(), true, None, false).unwrap()
+        else {
+            panic!("missing scan snapshot");
+        };
+        let snapshot = log.cursor;
         fs::write(&path, format!("{original}{appended}")).unwrap();
         let parsed = adapters::parse_codex_log(&path, None, Some(&snapshot)).unwrap();
         let ParseOutcome::Sessions(records) = parsed.outcome else {

@@ -1,0 +1,28 @@
+$ cargo test --locked --lib recall::rank::bounds:: && cargo test --locked --test quality broad_search_bounds_ && cargo test --locked --test quality synonym_scores_and_later_pages
+mutate bounds
+files src/recall/rank/bounds.rs, src/recall/rank/projection.rs, src/recall.rs
+planted 13 edits from the list you wrote.
+killed    13. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     13 of 13 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/recall/rank/bounds.rs:150  edit: Drop a tied score at the cutoff.. exit 101
+  killed    src/recall/rank/bounds.rs:193  edit: Trust the header for a different block.. exit 101
+  killed    src/recall/rank/bounds.rs:50  edit: Keep a stale destination block when an id is reassigned.. exit 101
+  killed    src/recall/rank/bounds.rs:205  edit: Understate the best title score.. exit 101
+  killed    src/recall/rank/projection.rs:87  edit: Index original-case assistant text instead of the folded preview.. exit 101
+  killed    src/recall.rs:1270  edit: Lose a low-ranked row promoted by full source verification.. exit 101
+  killed    src/recall.rs:989  edit: Mask synonym rows needed by a later page.. exit 101
+  killed    src/recall.rs:434  edit: Filter despite a missing validation row.. exit 101
+  killed    src/recall/rank/projection.rs:328  edit: Forget Unicode case folding when a retained assistant sample alone holds a phrase.. exit 101
+  killed    src/recall/rank/projection.rs:253  edit: Trust oversized legacy assistant message lists during block repair.. exit 101
+  killed    src/recall/rank/projection.rs:311  edit: Ignore invalid JSON when a retained projection fails its digest.. exit 101
+  killed    src/recall/rank/bounds.rs:207  edit: Underestimate a phrase in a prompt or conclusion.. exit 101
+  killed    src/recall/rank/projection.rs:315  edit: Omit the retained tags from the maximum term bonus.. exit 101

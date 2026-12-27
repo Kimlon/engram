@@ -1,0 +1,53 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib --test staging --test source_signatures --test substring_search -- monthly_inventory mixed_incremental bulk_fts permuted_and_overlapping metadata_batches lossy_discovery_paths deferred_size_checks view_batches_keep
+# defect: src/db.rs:2148 edit: Guess a key after an AUTOINCREMENT gap.
+# exit: 101
+# digest: 317bf87bb518c4df
+FAIL  inventory. a planted defect made the check fail at src/db.rs:2148: edit: Guess a key after an AUTOINCREMENT gap. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.13s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 2 tests
+test builder::tests::monthly_inventory_matches_individual_path_checks ... ok
+test db::tests::view_batches_keep_sql_order_and_report_the_first_bad_field ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 101 filtered out; finished in 0.04s
+
+     Running tests/source_signatures.rs (target/debug/build/engram/9dd058f3db3661ad/out/source_signatures-9dd058f3db3661ad)
+
+running 4 tests
+test lossy_discovery_paths_keep_first_owner_semantics ... ok
+test permuted_and_overlapping_lists_preserve_the_first_owner ... ok
+test deferred_size_checks_match_full_discovery_on_growth_caps_and_overlapping_roots ... ok
+test metadata_batches_keep_size_diagnostics_and_late_subdirectories ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.24s
+
+     Running tests/staging.rs (target/debug/build/engram/aa14cdc94b563367/out/staging-aa14cdc94b563367)
+
+running 1 test
+test mixed_incremental_winners_keep_canonical_write_order_and_snapshot_bytes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.33s
+
+     Running tests/substring_search.rs (target/debug/build/engram/7c4ba00dc69b4d98/out/substring_search-7c4ba00dc69b4d98)
+
+running 1 test
+test bulk_fts_uses_real_rowids_even_after_replacement_or_trigger_redirects ... FAILED
+
+failures:
+
+---- bulk_fts_uses_real_rowids_even_after_replacement_or_trigger_redirects stdout ----
+
+thread 'bulk_fts_uses_real_rowids_even_after_replacement_or_trigger_redirects' (16058005) panicked at tests/substring_search.rs:81:42:
+missing full text row
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    bulk_fts_uses_real_rowids_even_after_replacement_or_trigger_redirects
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--test substring_search`

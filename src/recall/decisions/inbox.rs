@@ -37,7 +37,7 @@ pub use query::{
     EmptyReason, InboxEmpty, InboxExcerpt, InboxMatch, InboxQuery, TermCount, TermDiagnosis,
     TermReason,
 };
-pub(crate) use spans::refresh_inbox_spans;
+pub(crate) use spans::{prepare_inbox_spans, refresh_inbox_spans};
 pub use summary::{InboxSummary, UnshownReason, UnshownTerm};
 
 #[derive(Default, Serialize)]

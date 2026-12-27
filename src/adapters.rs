@@ -3,6 +3,7 @@ use crate::extract::{clean_text, is_boilerplate};
 use crate::model::{JsonlCursor, RawSession, Turn};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
+use rayon::prelude::*;
 use regex::Regex;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -193,27 +194,47 @@ pub(crate) fn read_bounded_lines(
     mut cb: impl FnMut(&[u8]),
 ) -> Result<()> {
     let mut reader = BufReader::new(input.take(max_bytes + 1));
-    let mut buf = Vec::with_capacity(8192);
-    let mut total = 0;
+    let mut partial = Vec::new();
+    let mut start = 0;
     loop {
-        buf.clear();
-        let n = reader
+        // Probe at most one byte past the line limit, even when the
+        // buffered data also extends beyond the file limit.
+        let mut line = reader
             .by_ref()
-            .take(max_line as u64 + 1)
-            .read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
+            .take(max_line as u64 + 1 - partial.len() as u64);
+        let buf = match line.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let (part, complete) = match memchr::memchr(b'\n', buf) {
+            Some(i) => (&buf[..=i], true),
+            None => (buf, buf.is_empty()),
+        };
+        let len = partial.len() + part.len();
+        if len == 0 {
+            return Ok(());
         }
-        total += n as u64;
-        if total > max_bytes {
+        if start + len as u64 > max_bytes {
             bail!("source exceeds {max_bytes} bytes during read");
         }
-        if n > max_line {
-            bail!("line exceeds {max_line} bytes at byte {}", total - n as u64);
+        if len > max_line {
+            bail!("line exceeds {max_line} bytes at byte {start}");
         }
-        cb(&buf);
+        if complete {
+            if partial.is_empty() {
+                cb(part);
+            } else {
+                partial.extend_from_slice(part);
+                cb(&partial);
+                partial.clear();
+            }
+            start += len as u64;
+        } else {
+            partial.extend_from_slice(part);
+        }
+        let consumed = part.len();
+        line.consume(consumed);
     }
-    Ok(())
 }
 
 fn for_each_lossy_line(path: &Path, mut cb: impl FnMut(&str)) -> Result<()> {
@@ -285,6 +306,18 @@ impl SignatureBatch {
             }
         }
         dependency_signature(path, agent)
+    }
+
+    /// Check a newly enumerated candidate. Database companions, entire
+    /// directories and WorkBuddy are already sized by normal discovery.
+    pub(crate) fn current_file(&mut self, path: &Path, agent: &str, expected: &str) -> bool {
+        if matches!(agent, "workbuddy" | "opencode") || sqlite_file(path) {
+            return self.signature(path, agent) == expected;
+        }
+        self.regular_file(path).is_some_and(|(file, meta)| {
+            (within_all_limits(meta.len()) || meta.len() <= size_cap_for(path, agent))
+                && hash_dependencies(agent, [(file, Some(meta))]) == expected
+        })
     }
 
     fn regular_file(&mut self, path: &Path) -> Option<(PathBuf, fs::Metadata)> {
@@ -974,7 +1007,7 @@ pub(crate) fn parse_codex_log(
     checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
     snapshot: Option<&JsonlCursor>,
 ) -> Result<ParsedSource> {
-    parse_rollout(path, checkpoint, snapshot, |_| {})
+    parse_rollout(path, checkpoint, snapshot, |_, _| {})
 }
 
 // Scan compressed records before filtering any events, including tools and
@@ -983,26 +1016,45 @@ pub(crate) fn parse_rollout(
     path: &Path,
     checkpoint: Option<(JsonlCursor, crate::db::SourceRecordRow)>,
     snapshot: Option<&JsonlCursor>,
-    mut observe: impl FnMut(&[u8]),
+    mut observe: impl FnMut(&[u8], &str),
 ) -> Result<ParsedSource> {
     let packed = compressed_rollout(path);
     if packed && (checkpoint.is_some() || snapshot.is_some()) {
         bail!("compressed Codex logs cannot be resumed");
     }
-    let mut input = JsonlInput::open(path, checkpoint, snapshot)?;
+    let input = JsonlInput::open(path, checkpoint, snapshot)?;
+    parse_rollout_input(path, input, packed, &mut observe)
+}
+
+// The builder already checked the regular file and bounded its length.
+// The observer and parser see the very same bytes, including ignored events.
+pub(crate) fn parse_new_rollout(
+    path: &Path,
+    file: File,
+    size: u64,
+    observe: &mut dyn FnMut(&[u8], &str),
+) -> Result<ParsedSource> {
+    let input = JsonlInput {
+        file,
+        size,
+        hash: Sha256::new(),
+        reused: 0,
+        prior: None,
+        snapshot: None,
+    };
+    parse_rollout_input(path, input, false, observe)
+}
+
+fn parse_rollout_input(
+    path: &Path,
+    mut input: JsonlInput<'_>,
+    packed: bool,
+    observe: &mut dyn FnMut(&[u8], &str),
+) -> Result<ParsedSource> {
     let reused = input.reused;
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut sid = UUID_RE
-        .captures(fname)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| {
-            if packed {
-                path_derived_id(&path.with_extension(""), "codex")
-            } else {
-                path_derived_id(path, "codex")
-            }
-        });
+    // Resume state or the first session_meta normally supplies the identity.
+    // Resolve the fallback path only for logs that actually need it.
+    let mut sid = None;
     let mut cwd = String::new();
     let mut prompts: Vec<String> = Vec::new();
     let mut asst: Vec<String> = Vec::new();
@@ -1019,7 +1071,7 @@ pub(crate) fn parse_rollout(
     let mut bad_json_lines = 0usize;
 
     if let Some(prior) = input.prior.take() {
-        sid = prior.native_id;
+        sid = Some(prior.native_id);
         cwd = prior.cwd;
         prompts = prior.prompts;
         asst = prior.asst;
@@ -1030,8 +1082,10 @@ pub(crate) fn parse_rollout(
         seen_meta = true;
     }
     let cursor = input.read(packed.then_some(path), |bytes| {
-        observe(bytes);
         let decoded = String::from_utf8_lossy(bytes);
+        // Both passes need the same lossy view. Observe even ignored and
+        // malformed records before trimming or filtering anything.
+        observe(bytes, &decoded);
         let line = decoded.trim_end_matches(['\r', '\n']);
         if is_subagent || line.trim().is_empty() {
             return;
@@ -1073,7 +1127,7 @@ pub(crate) fn parse_rollout(
                         .or_else(|| field("session_id"))
                         .filter(|id| !subagent || Some(*id) != field("parent_thread_id"))
                     {
-                        sid = id.to_owned();
+                        sid = Some(id.to_owned());
                     }
                     if subagent {
                         is_subagent = true;
@@ -1114,8 +1168,11 @@ pub(crate) fn parse_rollout(
                 {
                     return;
                 }
-                let raw_txt = blocks_text(p.get("content"));
-                let cleaned = clean_text(&raw_txt);
+                let content = p.get("content");
+                let cleaned = match content.and_then(Value::as_str) {
+                    Some(text) => clean_text(text),
+                    None => clean_text(&blocks_text(content)),
+                };
                 let trimmed = cleaned.trim();
                 if trimmed.is_empty() || is_boilerplate(trimmed) {
                     return;
@@ -1138,7 +1195,11 @@ pub(crate) fn parse_rollout(
                         Turn::assistant(asst.len(), ts)
                             .with_phase(p.get("phase").and_then(Value::as_str)),
                     );
-                    asst.push(trimmed.to_string());
+                    asst.push(if trimmed.len() == cleaned.len() {
+                        cleaned
+                    } else {
+                        trimmed.to_owned()
+                    });
                     msgs += 1;
                 }
             }
@@ -1149,6 +1210,16 @@ pub(crate) fn parse_rollout(
     if packed && bad_json_lines != 0 {
         bail!("empty or malformed compressed Codex log");
     }
+    let sid = sid.unwrap_or_else(|| {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(m) = UUID_RE.captures(fname).and_then(|c| c.get(1)) {
+            m.as_str().to_owned()
+        } else if packed {
+            path_derived_id(&path.with_extension(""), "codex")
+        } else {
+            path_derived_id(path, "codex")
+        }
+    });
     if is_subagent {
         return Ok(ParseOutcome::Excluded(vec![format!("codex:{sid}")]).into());
     }
@@ -2806,28 +2877,47 @@ fn check_size_cap(
     explicit_source: bool,
     skipped: &mut Vec<SkippedSourceFile>,
 ) -> bool {
-    let Ok(meta) = fs::symlink_metadata(p) else {
+    check_size_metadata(p, regular_file_size(p), agent, explicit_source, skipped)
+}
+
+fn regular_file_size(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
+}
+
+fn within_all_limits(size: u64) -> bool {
+    size <= MAX_JSON_BYTES
+        .min(MAX_JSONL_BYTES)
+        .min(MAX_DSH_BYTES)
+        .min(MAX_SQLITE_BYTES)
+}
+
+fn check_size_metadata(
+    p: &Path,
+    size: Option<u64>,
+    agent: &str,
+    explicit_source: bool,
+    skipped: &mut Vec<SkippedSourceFile>,
+) -> bool {
+    let Some(size) = size else {
         return false;
     };
-    if !meta.file_type().is_file() {
-        return false;
+    // Files below every cap need no extension or client-specific checks.
+    if within_all_limits(size) {
+        return true;
     }
     let limit = size_cap_for(p, agent);
-    if meta.len() <= limit {
+    if size <= limit {
         return true;
     }
     if !skipped.iter().any(|s| s.path == p) {
         skipped.push(SkippedSourceFile {
             agent: agent.to_string(),
             path: p.to_path_buf(),
-            size_bytes: meta.len(),
+            size_bytes: size,
             limit_bytes: limit,
             explicit_source,
-            reason: format!(
-                "exceeds size limit ({} bytes > {} bytes)",
-                meta.len(),
-                limit
-            ),
+            reason: format!("exceeds size limit ({} bytes > {} bytes)", size, limit),
         });
     }
     false
@@ -2876,6 +2966,7 @@ fn files_under(
     explicit_source: bool,
     skipped: &mut Vec<SkippedSourceFile>,
     unsupported: &mut UnsupportedLogs,
+    defer_sizes: bool,
 ) -> Vec<PathBuf> {
     let Ok(meta) = fs::metadata(root) else {
         return Vec::new();
@@ -2891,6 +2982,7 @@ fn files_under(
             Vec::new()
         };
     }
+    let mut siblings = false;
     let mut got = Vec::new();
     match agent {
         "dsh" => {
@@ -2927,32 +3019,83 @@ fn files_under(
                 "workbuddy" | "cline" | "continue" => 3,
                 _ => 4,
             };
-            for entry in WalkDir::new(root).max_depth(depth).into_iter().flatten() {
-                let p = entry.path();
-                if !entry.file_type().is_file() || unsupported.observe(agent, p) {
-                    continue;
+            // Limit concurrent metadata reads and retain traversal order,
+            // including oversized-file diagnostics.
+            let mut candidates = Vec::new();
+            let mut check = |paths: &mut Vec<PathBuf>| {
+                if paths.len() < 128 {
+                    got.extend(
+                        paths
+                            .drain(..)
+                            .filter(|p| check_size_cap(p, agent, explicit_source, skipped)),
+                    );
+                    return;
                 }
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let parent = p
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|n| n.to_str());
-                let ext = p.extension().and_then(|x| x.to_str());
-                let matches = match agent {
-                    "codex" => {
-                        name.starts_with("rollout-")
-                            && (name.ends_with(".jsonl") || compressed_rollout(p))
+                let sizes: Vec<_> = paths
+                    .par_iter()
+                    .with_min_len(paths.len().div_ceil(8))
+                    .map(|p| regular_file_size(p))
+                    .collect();
+                for (p, size) in paths.drain(..).zip(sizes) {
+                    if check_size_metadata(&p, size, agent, explicit_source, skipped) {
+                        got.push(p);
                     }
-                    "claude" | "workbuddy" => ext == Some("jsonl"),
-                    "gemini" | "qwen" => ext == Some("json") && parent == Some("chats"),
-                    "cline" => name == "api_conversation_history.json",
-                    "copilot" => ext == Some("json") && parent == Some("chatSessions"),
-                    "continue" => ext == Some("json"),
-                    _ => false,
-                };
-                if matches && check_size_cap(p, agent, explicit_source, skipped) {
-                    got.push(entry.into_path());
                 }
+            };
+            siblings = true;
+            let mut entries = WalkDir::new(root)
+                .max_depth(depth)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let p = entry.path();
+                    if !entry.file_type().is_file() {
+                        return None;
+                    }
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !name.ends_with(".jsonl")
+                        && !name.ends_with(".json")
+                        && unsupported.observe(agent, p)
+                    {
+                        return None;
+                    }
+                    siblings &= entry.depth() == 1;
+                    let parent = || {
+                        p.parent()
+                            .and_then(Path::file_name)
+                            .and_then(|n| n.to_str())
+                    };
+                    let ext = || p.extension().and_then(|x| x.to_str());
+                    let matches = match agent {
+                        "codex" => {
+                            name.starts_with("rollout-")
+                                && (name.ends_with(".jsonl") || compressed_rollout(p))
+                        }
+                        "claude" | "workbuddy" => ext() == Some("jsonl"),
+                        "gemini" | "qwen" => ext() == Some("json") && parent() == Some("chats"),
+                        "cline" => name == "api_conversation_history.json",
+                        "copilot" => ext() == Some("json") && parent() == Some("chatSessions"),
+                        "continue" => ext() == Some("json"),
+                        _ => false,
+                    };
+                    matches.then(|| entry.into_path())
+                });
+            if defer_sizes && agent != "workbuddy" {
+                got.extend(entries);
+            } else {
+                // Keep at most one additional batch while checking the current one.
+                let mut next = Vec::new();
+                let mut batch = 512;
+                candidates.extend(entries.by_ref().take(batch));
+                while candidates.len() == batch {
+                    batch = (batch * 2).min(2048);
+                    rayon::join(
+                        || next.extend(entries.by_ref().take(batch)),
+                        || check(&mut candidates),
+                    );
+                    std::mem::swap(&mut candidates, &mut next);
+                }
+                check(&mut candidates);
             }
         }
         "opencode" => {
@@ -2972,8 +3115,17 @@ fn files_under(
     {
         return walk_generic(root, agent, explicit_source, skipped, unsupported);
     }
-    got.sort();
-    got.dedup();
+    // Native order is cheaper for siblings. The position of a directory
+    // separator can change component order for nested paths, so verify it.
+    got.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    if siblings {
+        got.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+    } else {
+        if !got.is_sorted() {
+            got.sort();
+        }
+        got.dedup();
+    }
     got
 }
 
@@ -2992,7 +3144,12 @@ impl crate::config::Config {
     }
 
     pub fn discover_sources(&self) -> DiscoveryReport {
-        discover_roots(&self.sources, self.discovery_defaults())
+        discover_roots(&self.sources, self.discovery_defaults(), false)
+    }
+    // Candidates for an unchanged archive only. Each path still requires
+    // an independent size and signature check before it can be accepted.
+    pub(crate) fn unchecked_candidates(&self) -> Vec<DiscoveredSource> {
+        discover_roots(&self.sources, self.discovery_defaults(), true).sources
     }
 
     pub(crate) fn active_roots(&self) -> Vec<PathBuf> {
@@ -3012,10 +3169,15 @@ pub fn discover_with_report(extra: &[SourceConfig], use_defaults: bool) -> Disco
         } else {
             Vec::new()
         },
+        false,
     )
 }
 
-fn discover_roots(extra: &[SourceConfig], defaults: Vec<(&str, PathBuf)>) -> DiscoveryReport {
+fn discover_roots(
+    extra: &[SourceConfig],
+    defaults: Vec<(&str, PathBuf)>,
+    defer_sizes: bool,
+) -> DiscoveryReport {
     let mut sources = Vec::new();
     let mut skipped_files = Vec::new();
     let mut unsupported_logs = UnsupportedLogs::default();
@@ -3038,6 +3200,7 @@ fn discover_roots(extra: &[SourceConfig], defaults: Vec<(&str, PathBuf)>) -> Dis
             explicit_source,
             &mut skipped_files,
             &mut unsupported_logs,
+            defer_sizes,
         );
         if !files.is_empty() {
             sources.push(DiscoveredSource {
@@ -3059,29 +3222,37 @@ fn discover_roots(extra: &[SourceConfig], defaults: Vec<(&str, PathBuf)>) -> Dis
     }
     // Prefer the active plain log, even when overlapping roots list the
     // compressed copy separately. Never shadow a file in a different directory.
-    let plain: HashSet<_> = sources
-        .iter()
-        .filter(|s| s.agent == "codex")
-        .flat_map(|s| &s.files)
-        // A rejected live rollout must not silently fall back to stale history.
-        .chain(
-            skipped_files
-                .iter()
-                .filter(|s| s.agent == "codex")
-                .map(|s| &s.path),
-        )
-        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-        .cloned()
-        .collect();
-    for src in sources.iter_mut().filter(|s| s.agent == "codex") {
-        src.files
-            .retain(|p| !compressed_rollout(p) || !plain.contains(&p.with_extension("")));
-        if src.files.is_empty()
-            && skipped_files.iter().any(|sk| {
-                sk.agent == "codex" && sk.explicit_source && sk.path.starts_with(&src.root)
-            })
-        {
-            explicit_roots_all_skipped.push(src.root.clone());
+    // Most archives contain only live logs. Avoid cloning and hashing all
+    // their paths unless a compressed sibling actually needs resolution.
+    if sources.iter().filter(|s| s.agent == "codex").any(|s| {
+        s.files.iter().any(|p| {
+            p.as_os_str().as_encoded_bytes().ends_with(b".jsonl.zst") && compressed_rollout(p)
+        })
+    }) {
+        let plain: HashSet<_> = sources
+            .iter()
+            .filter(|s| s.agent == "codex")
+            .flat_map(|s| &s.files)
+            // A rejected live rollout must not silently fall back to stale history.
+            .chain(
+                skipped_files
+                    .iter()
+                    .filter(|s| s.agent == "codex")
+                    .map(|s| &s.path),
+            )
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .cloned()
+            .collect();
+        for src in sources.iter_mut().filter(|s| s.agent == "codex") {
+            src.files
+                .retain(|p| !compressed_rollout(p) || !plain.contains(&p.with_extension("")));
+            if src.files.is_empty()
+                && skipped_files.iter().any(|sk| {
+                    sk.agent == "codex" && sk.explicit_source && sk.path.starts_with(&src.root)
+                })
+            {
+                explicit_roots_all_skipped.push(src.root.clone());
+            }
         }
     }
     sources.retain(|s| !s.files.is_empty());
@@ -3107,4 +3278,118 @@ pub fn probe_sources(mut sources: Vec<DiscoveredSource>) -> Vec<DiscoveredSource
         source.files.retain(|file| files.insert(file.clone()));
     }
     sources
+}
+
+#[cfg(test)]
+mod bounded_lines_tests {
+    use super::*;
+    use std::io::{self, ErrorKind};
+
+    // Keep the original two nested byte limits as an independent oracle.
+    fn reference(
+        input: impl Read,
+        max_bytes: u64,
+        max_line: usize,
+        mut cb: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        let mut reader = BufReader::new(input.take(max_bytes + 1));
+        let mut buf = Vec::with_capacity(8192);
+        let mut total = 0;
+        loop {
+            buf.clear();
+            let n = reader
+                .by_ref()
+                .take(max_line as u64 + 1)
+                .read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            total += n as u64;
+            if total > max_bytes {
+                bail!("source exceeds {max_bytes} bytes during read");
+            }
+            if n > max_line {
+                bail!("line exceeds {max_line} bytes at byte {}", total - n as u64);
+            }
+            cb(&buf);
+        }
+    }
+
+    #[derive(Clone)]
+    struct ShortReads<'a> {
+        data: &'a [u8],
+        width: usize,
+        calls: usize,
+        fail_at_end: bool,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 2 == 1 {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self.fail_at_end && self.data.is_empty() {
+                return Err(io::Error::other("injected read failure"));
+            }
+            let n = self.width.min(buf.len());
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    fn compare(data: &[u8], width: usize, fail_at_end: bool, bytes: u64, line: usize) {
+        let mut input = ShortReads {
+            data,
+            width,
+            calls: 0,
+            fail_at_end,
+        };
+        let mut old = input.clone();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        let before = reference(&mut old, bytes, line, |s| expected.push(s.to_vec()));
+        let after = read_bounded_lines(&mut input, bytes, line, |s| actual.push(s.to_vec()));
+        assert_eq!(
+            after.map_err(|e| e.to_string()),
+            before.map_err(|e| e.to_string())
+        );
+        assert_eq!(actual, expected);
+        assert_eq!((input.calls, input.data.len()), (old.calls, old.data.len()));
+    }
+
+    #[test]
+    fn short_reads_preserve_bytes_and_limit_error_priority() {
+        let data = b"\n\0\xff\r\nabc\rdef\nend";
+        for width in [1, 2, 5, data.len()] {
+            for bytes in 0..=data.len() + 1 {
+                for line in 0..=data.len() + 1 {
+                    compare(data, width, false, bytes as u64, line);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_failures_never_emit_a_partial_line() {
+        let data = b"ok\n\nabc\r\ntail";
+        for end in 0..=data.len() {
+            for width in [1, 3, data.len()] {
+                for (bytes, line) in [(99, 99), (8, 4), (7, 6), (8, 3)] {
+                    compare(&data[..end], width, true, bytes, line);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_lines_cross_buffers_with_and_without_a_final_newline() {
+        let mut data = b"ok\n".to_vec();
+        data.resize(data.len() + 16384, b'x');
+        for suffix in [b"".as_slice(), b"\n", b"tail\n"] {
+            data.extend_from_slice(suffix);
+            for line in [16383, 16384, 16385] {
+                compare(&data, 8192, false, data.len() as u64, line);
+            }
+        }
+    }
 }

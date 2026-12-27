@@ -1,0 +1,24 @@
+$ cargo test --locked --lib -- extract::tests:: boolean_classifiers_preserve repeated_lines_retain repeated_statements_keep alternating_statements_keep
+mutate extraction
+files src/extract.rs, src/recall/decisions.rs
+planted 9 edits from the list you wrote.
+killed    9. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     9 of 9 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/extract.rs:270  edit: Lose a blank line in a user request.. exit 101
+  killed    src/extract.rs:354  edit: Forget the separator between roles.. exit 101
+  killed    src/extract.rs:377  edit: Collapse repeated sentences in the public offsets.. exit 101
+  killed    src/extract.rs:428  edit: Ignore the Unicode word boundary on the left of a correction.. exit 101
+  killed    src/extract.rs:399  edit: Lose the original evidence offset.. exit 101
+  killed    src/extract.rs:703  edit: Split a version following its product name on the next line.. exit 101
+  killed    src/extract.rs:618  edit: Leak fenced content when the only marker is a tilde.. exit 101
+  killed    src/extract.rs:734  edit: Overshoot a cross-category artifact quota.. exit 101
+  killed    src/recall/decisions.rs:759  edit: Reuse the prior evidence offset for the repeated line.. exit 101

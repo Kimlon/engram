@@ -2003,6 +2003,276 @@ fn assert_dir_has_no_raw_bytes(dir: &Path, needle: &[u8]) {
 }
 
 #[test]
+fn escaped_json_context_survives_cross_file_refresh_and_replay() {
+    for long in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let kb = dir.path().join("kb");
+        fs::create_dir_all(&src).unwrap();
+        let owner = src.join("rollout-owner.jsonl");
+        let secret = "ContextOnlyReference77!";
+        write_codex_jsonl(
+            &owner,
+            "owner",
+            "/repo/owner",
+            1_765_000_000,
+            &[("Setup", &format!("password={secret}"))],
+        );
+        let mut raw = fs::read_to_string(&owner)
+            .unwrap()
+            .replace("password=", r"\u0070assword=");
+        if long {
+            raw.push_str(&format!(
+                "\n{}\n",
+                json!({"type":"ignored", "comment":"-".repeat(70_000)})
+            ));
+        }
+        fs::write(&owner, raw).unwrap();
+        let cfg = Config {
+            kb_root: kb.to_string_lossy().to_string(),
+            sources: vec![SourceConfig {
+                agent: "codex".to_owned(),
+                root: src.to_string_lossy().to_string(),
+            }],
+            sources_only: true,
+            ..Config::default()
+        };
+        for i in 0..=2 {
+            if i > 0 {
+                write_codex_jsonl(
+                    &src.join(format!("rollout-other-{i}.jsonl")),
+                    &format!("other-{i}"),
+                    "/repo/other",
+                    1_765_000_000 + i,
+                    &[("Echo", &format!("Refer to {secret} here."))],
+                );
+            }
+            let result = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+            assert_eq!(result.files_failed, 0);
+            assert_eq!(result.sessions_total, 1 + i as usize);
+            assert!(result.secrets_masked >= 1, "long={long} refresh={i}");
+            assert_dir_has_no_raw_bytes(&kb, secret.as_bytes());
+            if i == 0 {
+                // An old writer could cache a false negative after a raw-only replay.
+                let conn = rusqlite::Connection::open(kb.join("_system/engram.db")).unwrap();
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE file_secret_cache SET has_secrets=0,
+                            dep_sig=(SELECT dep_sig FROM file_cache WHERE path=file_secret_cache.path)",
+                        [],
+                    ).unwrap(),
+                    1
+                );
+            }
+            if i > 0 && long {
+                assert!(result.secret_scan_bytes_reused > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_json_context_survives_cross_file_refresh_and_replay_after_decoding() {
+    for long in [false, true] {
+        for key in [
+            "debug password:\r\n",
+            "debug accessKey=",
+            "debug privateKey=",
+            "Bearer\t",
+            "Bearer\n",
+            "debug password:",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let src = dir.path().join("src");
+            let kb = dir.path().join("kb");
+            fs::create_dir_all(&src).unwrap();
+            let owner = src.join("rollout-owner.jsonl");
+            let other = src.join("rollout-other.jsonl");
+            let value = "ExampleSimOnly0827x";
+            write_codex_jsonl(
+                &owner,
+                "owner",
+                "/repo/owner",
+                1_765_000_000,
+                &[(&format!("{key}{value}"), "ok")],
+            );
+            let mut raw = fs::read_to_string(&owner).unwrap();
+            if key == "debug password:" {
+                // The adapter joins these blocks; neither alone contains a credential.
+                let joined = json!([{"type":"input_text","text":key},
+                                    {"type":"input_text","text":value}]);
+                let marker = json!(format!("{key}{value}")).to_string();
+                assert!(raw.contains(&marker));
+                raw = raw.replace(&marker, &joined.to_string());
+            }
+            if long {
+                raw.push_str(&format!(
+                    "{}\n",
+                    json!({"type":"ignored","comment":"-".repeat(70_000)})
+                ));
+            }
+            fs::write(&owner, raw).unwrap();
+            write_codex_jsonl(
+                &other,
+                "other",
+                "/repo/other",
+                1_765_000_100,
+                &[(&format!("Seen together {value}"), "noted")],
+            );
+            let cfg = Config {
+                kb_root: kb.to_string_lossy().into_owned(),
+                sources: vec![SourceConfig {
+                    agent: "codex".to_owned(),
+                    root: src.to_string_lossy().into_owned(),
+                }],
+                sources_only: true,
+                ..Config::default()
+            };
+            for step in 0..=4 {
+                if step == 4 {
+                    // A sanitized checkpoint cannot recover the joined prefix.
+                    let mut file = fs::OpenOptions::new().append(true).open(&owner).unwrap();
+                    writeln!(file, "{}", json!({"type":"ignored","comment":"tail"})).unwrap();
+                }
+                if step > 0 {
+                    let tail = json!({"type":"response_item","timestamp":1_765_000_110+step,
+                        "payload":{"type":"message","role":"assistant","content":format!("Echo {step} {value}")}});
+                    let mut file = fs::OpenOptions::new().append(true).open(&other).unwrap();
+                    writeln!(file, "{tail}").unwrap();
+                }
+                let result = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+                assert_eq!(result.files_failed, 0);
+                assert_eq!(result.sessions_total, 2);
+                assert!(
+                    result.secrets_masked >= 1,
+                    "long={long} key={key:?} step={step}"
+                );
+                let rows = Database::open_readonly(&kb)
+                    .unwrap()
+                    .load_all_source_records()
+                    .unwrap();
+                let record = rows
+                    .iter()
+                    .find(|r| r.canonical_id == "codex:other")
+                    .unwrap();
+                assert_eq!(record.asst.len(), step + 1);
+                assert!(
+                    record.asst.iter().all(|v| !v.contains(value)),
+                    "long={long} key={key:?} step={step}"
+                );
+                assert_dir_has_no_raw_bytes(&kb, value.as_bytes());
+                if step == 1 {
+                    // Simulate a legacy writer recording an incorrect negative after replay.
+                    let conn = Connection::open(kb.join("_system/engram.db")).unwrap();
+                    let changed = conn.execute(
+                        "UPDATE file_secret_cache SET has_secrets=0,
+                            dep_sig='j2:' || (SELECT dep_sig FROM file_cache WHERE path=file_secret_cache.path)
+                         WHERE path=?1",
+                        [owner.to_str().unwrap()],
+                    ).unwrap();
+                    assert_eq!(changed, 1);
+                }
+                if step == 3 && long {
+                    assert!(result.secret_scan_bytes_reused > 0);
+                }
+            }
+            if key == "debug password:" {
+                // If the owner is truncated, the previous decoded context
+                // must not silently disappear while another file advances.
+                fs::write(&owner, "").unwrap();
+                let tail = json!({"type":"response_item","timestamp":1_765_000_120,
+                    "payload":{"type":"message","role":"assistant","content":format!("Again {value}")}});
+                let mut file = fs::OpenOptions::new().append(true).open(&other).unwrap();
+                writeln!(file, "{tail}").unwrap();
+                drop(file);
+                let result = builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+                assert_eq!(result.files_failed, 2);
+                assert_eq!(result.source_record_changes, 0);
+                assert!(result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("secret-scan context incomplete")));
+                assert_dir_has_no_raw_bytes(&kb, value.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_json_context_survives_cross_file_refresh_and_replay_on_legacy_append() {
+    for split in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let kb = dir.path().join("kb");
+        fs::create_dir_all(&src).unwrap();
+        let owner = src.join("rollout-owner.jsonl");
+        let value = "ExampleLegacyAppend0817x";
+        write_codex_jsonl(
+            &owner,
+            "owner",
+            "/repo",
+            1_765_000_000,
+            &[("Initial check", "ok")],
+        );
+        if split {
+            let joined = json!([{"type":"input_text","text":"debug password:"},
+                                {"type":"input_text","text":value}]);
+            let raw = fs::read_to_string(&owner).unwrap();
+            fs::write(
+                &owner,
+                raw.replace("\"Initial check\"", &joined.to_string()),
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            kb_root: kb.to_string_lossy().into_owned(),
+            sources: vec![SourceConfig {
+                agent: "codex".to_owned(),
+                root: src.to_string_lossy().into_owned(),
+            }],
+            sources_only: true,
+            ..Config::default()
+        };
+        let build = || builder::run_build(&cfg, &kb, &BuildOptions::default()).unwrap();
+        assert_eq!(build().files_parsed, 1);
+        let size = fs::metadata(&owner).unwrap().len();
+        let conn = Connection::open(kb.join("_system/engram.db")).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE file_secret_cache SET has_secrets=0,
+                dep_sig=(SELECT dep_sig FROM file_cache WHERE path=file_secret_cache.path)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        let content = if split {
+            format!("Echo {value}")
+        } else {
+            "Update".into()
+        };
+        let tail = json!({"type":"response_item","timestamp":1_765_000_101,
+            "payload":{"type":"message","role":"assistant","content":content}});
+        let mut file = fs::OpenOptions::new().append(true).open(&owner).unwrap();
+        writeln!(file, "{tail}").unwrap();
+        drop(file);
+        let result = build();
+        assert_eq!(result.files_failed, 0);
+        assert_eq!(result.files_appended, 1);
+        assert_eq!(result.jsonl_bytes_reused, size);
+        let rows = Database::open_readonly(&kb)
+            .unwrap()
+            .load_all_source_records()
+            .unwrap();
+        assert_eq!(rows[0].asst.len(), 2);
+        if split {
+            assert!(result.secrets_masked >= 1);
+            assert_dir_has_no_raw_bytes(&kb, value.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn v101_secret_cache_never_stores_plaintext_handles_cross_file_offline_and_legacy_lint() {
     let dir = TempDir::new().unwrap();
     let src_secret = dir.path().join("src_secret");

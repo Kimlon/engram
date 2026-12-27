@@ -25,7 +25,9 @@ pub use inbox::{
     InboxMatch, InboxQuery, InboxSummary, InboxUpdate, InboxView, ItemDetail, SnoozeUntil,
     TermCount, TermDiagnosis, TermReason, UnshownReason, UnshownTerm,
 };
-pub(crate) use inbox::{refresh_inbox_spans, validate_checkpoints, validate_marks};
+pub(crate) use inbox::{
+    prepare_inbox_spans, refresh_inbox_spans, validate_checkpoints, validate_marks,
+};
 mod status;
 use pages::PageRequest;
 pub use pages::{DecisionCursor, DecisionPage};
@@ -496,13 +498,18 @@ pub(super) static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
         \b(?:failed|failing|not\s+(?:yet\s+)?(?:passed|passing|implemented|committed|completed|all\s+tests)|
             did(?:n't|\s+not)\s+pass|could\s+not\s+verify|wasn't\s+verified)\b").unwrap()
 });
-pub(super) static VERIFIED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)(?:测试|回归|验证|检查|验收|编译|构建|用例|单测).{0,16}(?:通过|成功|已完成)|(?:已通过|通过了).{0,12}(?:验证|测试|回归|检查|验收)|\b(?:(?:tests?|build|checks?|verification|regressions?)\s+(?:(?:all|have|has|were)\s+)*(?:passed|succeeded|green)|\d+\s+passed|verified that)\b").unwrap()
+// The boolean check can consume neighbors since the English alternatives
+// start and end with word characters. Snippet offsets still use VERIFIED.
+const VERIFIED_CN: &str = r"(?:测试|回归|验证|检查|验收|编译|构建|用例|单测).{0,16}(?:通过|成功|已完成)|(?:已通过|通过了).{0,12}(?:验证|测试|回归|检查|验收)";
+const VERIFIED_EN: &str = r"(?:(?:tests?|build|checks?|verification|regressions?)\s+(?:(?:all|have|has|were)\s+)*(?:passed|succeeded|green)|\d+\s+passed|verified that)";
+pub(super) static VERIFIED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i){VERIFIED_CN}|\b{VERIFIED_EN}\b")).unwrap());
+static HAS_VERIFIED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i){VERIFIED_CN}|(?:^|\W){VERIFIED_EN}(?:$|\W)")).unwrap()
 });
 static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)建议|计划|打算|是否|如果|可能|考虑|暂定|拟采用|尚未决定|没决定|可以采用|待决定|准备|要不要|\b(?:could|propose|suggest|should|would|might|recommend|plan to|if)\b").unwrap()
+    r"(?i)建议|计划|打算|是否|如果|可能|考虑|暂定|拟采用|尚未决定|没决定|可以采用|待决定|准备|要不要|(?:^|\W)(?:could|propose|suggest|should|would|might|recommend|plan to|if)(?:$|\W)").unwrap()
 });
 static IMPLEMENTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -522,7 +529,7 @@ pub(super) fn classify(role: Role, s: &str) -> Option<Kind> {
             r"(?i)(?:我|我们|已经|最终)决定|确定采用|就用这个|\b(?:i|we) (?:have )?(?:decided|chose)\b").unwrap()
         });
         return Some(
-            if !question && (extract::USER_CHANGE.is_match(s) || s.contains("改回")) {
+            if !question && (extract::HAS_CHANGE.is_match(s) || s.contains("改回")) {
                 Kind::UserUpdate
             } else if !question && CHOICE.is_match(s) {
                 Kind::Decision
@@ -545,7 +552,7 @@ pub(super) fn classify(role: Role, s: &str) -> Option<Kind> {
     if question {
         return None;
     }
-    if VERIFIED.is_match(s) {
+    if HAS_VERIFIED.is_match(s) {
         return Some(Kind::Verification);
     }
     if extract::DONE.is_match(s) || IMPLEMENTED.is_match(s) {
@@ -557,7 +564,7 @@ pub(super) fn classify(role: Role, s: &str) -> Option<Kind> {
     if extract::COMMIT_RE.is_match(s)
         || extract::REL_CODE_PATH_RE.is_match(s)
         || extract::QUOTED_PATH_RE.is_match(s)
-        || extract::VER_RE.is_match(s)
+        || extract::VER_WITH_CONTEXT.is_match(s)
     {
         return Some(Kind::Artifact);
     }
@@ -602,6 +609,10 @@ fn statements(role: Role, s: &str, mut emit: impl FnMut(Kind, usize, &str)) {
         let mut parts = Vec::new();
         for raw in s.split_inclusive(['，', ',', ';']) {
             offset += raw.len();
+            // With no earlier match a final clause cannot yield two hits.
+            if offset == s.len() && parts.is_empty() {
+                break;
+            }
             let part = raw.trim_start();
             let start = offset - part.len();
             let part = part.trim_end_matches(['，', ',', ';']).trim_end();
@@ -678,7 +689,7 @@ pub(super) fn priority(
             "user_update" => return Correction,
             "pending" => Pending,
             "decision" | "earlier_decision" => Decision,
-            "reported_done" | "fix" if VERIFIED.is_match(&c.text) => Check,
+            "reported_done" | "fix" if HAS_VERIFIED.is_match(&c.text) => Check,
             "reported_done" | "fix" => Report,
             _ => Mention,
         });
@@ -716,9 +727,11 @@ pub(super) fn priority(
 
 // Keep byte slices, including their punctuation, so the location always points
 // back to the quotation in the original redacted role array.
-pub(super) fn sentences(text: &str, mut visit: impl FnMut(usize, &str)) {
+pub(super) fn sentences<'a>(text: &'a str, mut visit: impl FnMut(usize, &'a str)) {
     let mut fence = None;
     let mut offset = 0;
+    let mut previous = "";
+    let mut parts: Vec<(usize, usize)> = Vec::new();
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
@@ -739,7 +752,21 @@ pub(super) fn sentences(text: &str, mut visit: impl FnMut(usize, &str)) {
         {
             continue;
         }
-        for (i, part) in extract::sentence_spans(line) {
+        // Repeated log lines have identical sentence boundaries. Always
+        // emit slices of the current line so references retain their origin.
+        if previous == line {
+            for &(i, len) in &parts {
+                visit(start + i, &line[i..i + len]);
+            }
+            continue;
+        }
+        // Stream long lines without retaining their sentence boundaries.
+        previous = if line.len() <= 512 { line } else { "" };
+        parts.clear();
+        for (i, part) in extract::sentences(line, false) {
+            if !previous.is_empty() {
+                parts.push((i, part.len()));
+            }
             visit(start + i, part);
         }
     }
@@ -1636,5 +1663,52 @@ mod tests {
         ] {
             assert_eq!(classify(Role::Assistant, s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn boolean_classifiers_preserve_unicode_boundaries_and_exact_quotes() {
+        let neighbors = ["", "_", "中", "K", "\u{301}", "\u{200d}", "🌐", " ", "."];
+        for left in neighbors {
+            for right in neighbors {
+                for claim in ["TESTS passed", "checks have succeeded", "١٣ passed"] {
+                    let text = format!("{left}{claim}{right}");
+                    assert_eq!(
+                        HAS_VERIFIED.is_match(&text),
+                        VERIFIED.is_match(&text),
+                        "{text}"
+                    );
+                }
+                let version = format!("{left}v1.2.3{right}");
+                assert_eq!(
+                    extract::VER_WITH_CONTEXT.is_match(&version),
+                    extract::VER_RE.is_match(&version),
+                    "{version}"
+                );
+            }
+        }
+        assert_eq!(
+            VERIFIED.find("🌐TESTS passed!").unwrap().as_str(),
+            "TESTS passed"
+        );
+        assert_eq!(classify(Role::Assistant, "🌐might! tests passed"), None);
+        assert_eq!(
+            classify(Role::Assistant, "中might! tests passed"),
+            Some(Kind::Verification)
+        );
+    }
+
+    #[test]
+    fn repeated_lines_retain_the_current_slice_and_clause_offsets() {
+        let line = "  🧪，已实现，测试通过。仍需复测。\r\n";
+        let text = format!("{line}{line}~~~\n{line}~~~\n{line}");
+        let mut quotes = Vec::new();
+        sentences(&text, |at, s| {
+            assert_eq!(s.as_ptr(), text[at..].as_ptr());
+            statements(Role::Assistant, s, |_, off, quote| {
+                assert_eq!(quote.as_ptr(), text[at + off..].as_ptr());
+                quotes.push(quote.to_owned());
+            });
+        });
+        assert_eq!(quotes, ["已实现", "测试通过。", "仍需复测。"].repeat(3));
     }
 }

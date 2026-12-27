@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{Read, Seek};
 
 const META: &str = "jsonl_secret_replay_v1";
-const MIN_BYTES: u64 = 64 * 1024;
+pub(super) const MIN_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Plan {
@@ -38,13 +38,16 @@ impl Plans {
     }
 
     pub(super) fn get(&self, path: &str) -> Option<&Plan> {
+        if self.0.is_empty() {
+            return None;
+        }
         self.0.get(&key(path))
     }
 
     pub(super) fn update(&mut self, path: &str, next: Option<Plan>) {
         if let Some(plan) = next {
             self.0.insert(key(path), plan);
-        } else {
+        } else if !self.0.is_empty() {
             self.0.remove(&key(path));
         }
     }
@@ -68,7 +71,7 @@ pub(super) struct Log {
 // offsets must not silently omit the only occurrence of a secret.
 fn seal(hash: &Sha256, lines: &[u64], through: u64) -> String {
     let mut state = hash.clone();
-    state.update(b"engram-jsonl-replay-1");
+    state.update(b"engram-jsonl-replay-3");
     state.update(REDACT_RULES_VERSION.as_bytes());
     state.update(through.to_le_bytes());
     for line in lines {

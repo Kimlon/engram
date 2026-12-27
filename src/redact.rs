@@ -1,194 +1,208 @@
 use aho_corasick::AhoCorasick;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 // Earlier clean-file caches only scanned the first 2 MiB of a line.
 pub const REDACT_RULES_VERSION: &str = "4";
 
-static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-        .unwrap()
-});
+// Keep the negative filter and each lazily compiled rule on exactly the
+// same pattern strings. Most inputs never need the individual matchers.
+macro_rules! secret_patterns {
+    ($($name:ident = $pattern:literal;)+) => {
+        $(static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());)+
+        // The discriminants are the RegexSet slots, in the same order as
+        // the patterns. Use the rule names in the capture pass below.
+        #[allow(non_camel_case_types)]
+        enum Rule { $($name),+ }
+        const SECRET_PATTERNS: &[(Rule, &str)] = &[$((Rule::$name, $pattern)),+];
+    };
+}
 
-static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(^|[^A-Za-z0-9_\-])(eyJ[A-Za-z0-9_\-]{10,}=*\.eyJ[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*)",
-    )
-    .unwrap()
-});
+secret_patterns! {
+    PEM_RE = r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----";
 
-// Compact 5-part JWE token: header.encrypted_key.iv.ciphertext.tag
-static JWE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(^|[^A-Za-z0-9_\-])(eyJ[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*)",
-    )
-    .unwrap()
-});
+    JWT_RE = r"(^|[^A-Za-z0-9_\-])(eyJ[A-Za-z0-9_\-]{10,}=*\.eyJ[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*)";
 
-static BEARER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-+/=]{16,})").unwrap());
+    // Compact 5-part JWE token: header.encrypted_key.iv.ciphertext.tag
+    JWE_RE = r"(^|[^A-Za-z0-9_\-])(eyJ[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*\.[A-Za-z0-9_\-]{10,}=*)";
 
-static BASIC_AUTH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})\b").unwrap());
+    BEARER_RE = r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-+/=]{16,})";
 
-// Allows empty usernames (e.g. `redis://:password@host`, `mongodb+srv://:pw@host`) and broad schemes.
-static URI_CRED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b((?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps|https?|ftps?|sftp|ssh|smtps?|ldaps?|wss?|clickhouse|mssql)://[^:\s/@]{0,64}:)([^@\s]{4,128})(@)",
-    )
-    .unwrap()
-});
+    BASIC_AUTH_RE = r"(?i)\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})\b";
+
+    // Allows empty usernames (e.g. `redis://:password@host`, `mongodb+srv://:pw@host`) and broad schemes.
+    URI_CRED_RE = r"(?i)\b((?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps|https?|ftps?|sftp|ssh|smtps?|ldaps?|wss?|clickhouse|mssql)://[^:\s/@]{0,64}:)([^@\s]{4,128})(@)";
+
+    // Quoted KV values (handles spaces inside quotes like `password: "correct horse battery"`).
+    // Boundary-anchored on key start so `pageToken` / `next_token` / `max_tokens` do not match `token`.
+    KV_EN_QUOTED_DQ_RE = r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)"([^"\r\n]{4,128})""#;
+
+    KV_EN_QUOTED_SQ_RE = r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)'([^'\r\n]{4,128})'"#;
+
+    // Unquoted KV values; captures 1 trailing lookahead char (if any) so we can skip call/generic syntax
+    // such as `token = tokenizer.encode(...)`, `password: Optional[str]`, `client_secret: Option<String>`.
+    KV_EN_RE = r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)(`?)([^\s,;，；"'`（）()|\[\]{}<>]{4,128})([(\[<]?)"#;
+
+    // YAML block scalar secrets: `password: |\n  my-secret-value`
+    KV_YAML_BLOCK_RE = r#"(?im)^([ \t]*(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|token)\s*:\s*[|>][+-]?\s*\r?\n)([ \t]+)([^\r\n]{4,128})"#;
+
+    KV_CN_RE = r"(密码|口令|密钥|验证码)(\s*(?:是|为)?\s*[:：=]?\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})";
+
+    // Require non-path boundary before admin/root/user AND require password-like value
+    // so POSIX paths like `/home/user/project`, `user/README.md`, `root/app-1.py` are NEVER matched.
+    USER_PASS_SLASH_RE = r"(?i)(^|[\s(,;\[])((?:admin|root|username|user))(\s*/\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})";
+
+    // Note: masks 11-digit mainland CN mobile numbers starting with 13-19.
+    // Uses non-alphanumeric boundaries so hex hashes (SHA-256, UUIDs, git commits) never false-match!
+    PHONE_CN_RE = r"(^|[^0-9A-Za-z_])(1[3-9]\d)\d{4}(\d{4})([^0-9A-Za-z_]|$)";
+
+    FINDER_EN_RE = r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:pass(?:word|wd)?|pwd|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["'`]?([^\s,;，；"'`（）()|\[\]{}<>]{6,64})([(\[<]?)"#;
+
+    FINDER_EN_QUOTED_RE = r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:pass(?:word|wd)?|pwd|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["']([^"'\r\n]{6,64})["']"#;
+
+    FINDER_CN_RE = r"(?:密码|口令|密钥|验证码)\s*(?:是|为|[:：=])?\s*([A-Za-z0-9!@#$%^&*._\-]{6,64})";
+}
 
 // Prefix-style API keys. Group 1 is boundary prefix, group 2 is secret, optional group 3 is suffix.
+const PREFIX_RULES: &[(&str, bool, &str)] = &[
+    (
+        r"(^|[^A-Za-z0-9])(sk-(?:proj-|ant-|live-|test-|or-v1-)?[A-Za-z0-9._\-]{12,})",
+        true,
+        "api_key_sk",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])((?:sk|rk|pk)_live_[A-Za-z0-9]{16,})",
+        false,
+        "api_key_stripe",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,})",
+        false,
+        "api_key_github",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(github_pat_[A-Za-z0-9_]{20,})",
+        false,
+        "api_key_github_pat",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_\-]{20,})",
+        false,
+        "api_key_gitlab",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(whsec_[A-Za-z0-9_\-]{20,})",
+        false,
+        "api_key_webhook",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})([^A-Z0-9]|$)",
+        false,
+        "api_key_aws",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(AIza[0-9A-Za-z_\-]{20,})",
+        false,
+        "api_key_google",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(xox[baprs]-[0-9A-Za-z\-]{10,})",
+        false,
+        "api_key_slack",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(xapp-[0-9A-Za-z\-]{20,})",
+        false,
+        "api_key_slack_app",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])((?:hf_|gsk_|npm_)[A-Za-z0-9]{20,})",
+        false,
+        "api_key_provider",
+    ),
+    (
+        r"(^|[^A-Za-z0-9])(pypi-[A-Za-z0-9_\-]{30,})",
+        false,
+        "api_key_pypi",
+    ),
+    (
+        r"(^|[^A-Za-z0-9:])(\d{8,10}:[A-Za-z0-9_\-]{30,})([^A-Za-z0-9_\-]|$)",
+        false,
+        "api_key_telegram",
+    ),
+];
+
 static PREFIX_RE: LazyLock<Vec<(Regex, bool, &'static str)>> = LazyLock::new(|| {
-    vec![
-        (
-            Regex::new(
-                r"(^|[^A-Za-z0-9])(sk-(?:proj-|ant-|live-|test-|or-v1-)?[A-Za-z0-9._\-]{12,})",
-            )
-            .unwrap(),
-            true,
-            "api_key_sk",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])((?:sk|rk|pk)_live_[A-Za-z0-9]{16,})").unwrap(),
-            false,
-            "api_key_stripe",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,})").unwrap(),
-            false,
-            "api_key_github",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(github_pat_[A-Za-z0-9_]{20,})").unwrap(),
-            false,
-            "api_key_github_pat",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_\-]{20,})").unwrap(),
-            false,
-            "api_key_gitlab",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(whsec_[A-Za-z0-9_\-]{20,})").unwrap(),
-            false,
-            "api_key_webhook",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})([^A-Z0-9]|$)").unwrap(),
-            false,
-            "api_key_aws",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(AIza[0-9A-Za-z_\-]{20,})").unwrap(),
-            false,
-            "api_key_google",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(xox[baprs]-[0-9A-Za-z\-]{10,})").unwrap(),
-            false,
-            "api_key_slack",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(xapp-[0-9A-Za-z\-]{20,})").unwrap(),
-            false,
-            "api_key_slack_app",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])((?:hf_|gsk_|npm_)[A-Za-z0-9]{20,})").unwrap(),
-            false,
-            "api_key_provider",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9])(pypi-[A-Za-z0-9_\-]{30,})").unwrap(),
-            false,
-            "api_key_pypi",
-        ),
-        (
-            Regex::new(r"(^|[^A-Za-z0-9:])(\d{8,10}:[A-Za-z0-9_\-]{30,})([^A-Za-z0-9_\-]|$)")
-                .unwrap(),
-            false,
-            "api_key_telegram",
-        ),
-    ]
+    PREFIX_RULES
+        .iter()
+        .map(|&(rule, check_digit, category)| (Regex::new(rule).unwrap(), check_digit, category))
+        .collect()
 });
 
-// Quoted KV values (handles spaces inside quotes like `password: "correct horse battery"`).
-// Boundary-anchored on key start so `pageToken` / `next_token` / `max_tokens` do not match `token`.
-static KV_EN_QUOTED_DQ_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)"([^"\r\n]{4,128})""#,
-    )
-    .unwrap()
-});
+/// One negative check for collection, redaction and lint. A positive always
+/// goes through the original predicates in order. The global purge of
+/// previously collected values runs separately, even after a negative.
+static PATTERN_FILTER: OnceLock<Option<regex::RegexSet>> = OnceLock::new();
 
-static KV_EN_QUOTED_SQ_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)'([^'\r\n]{4,128})'"#,
-    )
-    .unwrap()
-});
+fn compile_pattern_filter() -> Option<regex::RegexSet> {
+    let mut patterns = Vec::new();
+    for pattern in SECRET_PATTERNS
+        .iter()
+        .map(|rule| rule.1)
+        .chain(PREFIX_RULES.iter().map(|rule| rule.0))
+    {
+        // Unicode word boundaries force a slower engine on non-ASCII text.
+        // For the auth and URI rules, omit only the outer assertions in this
+        // probe. This can only add candidates. Retain Unicode case folding.
+        if let Some(body) = pattern.strip_prefix(r"(?i)\b") {
+            let core = body.strip_suffix(r"\b").unwrap_or(body);
+            if core.ends_with('\\') {
+                return None;
+            }
+            patterns.push(Cow::Owned(format!("(?i:{core})")));
+        } else {
+            patterns.push(Cow::Borrowed(pattern));
+        }
+    }
+    // A compile limit must never disable the original checks.
+    regex::RegexSet::new(patterns).ok()
+}
 
-// Unquoted KV values; captures 1 trailing lookahead char (if any) so we can skip call/generic syntax
-// such as `token = tokenizer.encode(...)`, `password: Optional[str]`, `client_secret: Option<String>`.
-static KV_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(^|[^A-Za-z0-9_])(["']?(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|token)["']?\s*[:=]\s*)(`?)([^\s,;，；"'`（）()|\[\]{}<>]{4,128})([(\[<]?)"#,
-    )
-    .unwrap()
-});
+// A short-lived reader often renders only a few ordinary fields. Defer
+// compiling the full union until one of its mandatory fragments occurs.
+// English key names all end in pass(word|wd)?, pwd, secret, key or token.
+// Use the same Unicode folding, whitespace and decimal classes as the rules.
+// Keep the per-rule witnesses below in sync when changing either list.
+fn cold_candidate(text: &str) -> bool {
+    static MARKERS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"-----BEGIN |eyJ|://|(?i:bearer|basic)\s",
+            r#"|(?i:pass(?:word|wd)?|pwd|secret|key|token)["']?\s*[:=]"#,
+            r"|密码|口令|密钥|验证码|(?i:admin|root|user(?:name)?)\s*/|1[3-9]\d{9}",
+            r"|sk-|_live_|gh[pousr]_|github_pat_|glpat-|whsec_|AKIA|ASIA|AIza",
+            r"|xox|xapp-|hf_|gsk_|npm_|pypi-|\d{8}:",
+        ))
+        .ok()
+    });
+    MARKERS
+        .as_ref()
+        .is_none_or(|markers| markers.is_match(text))
+}
 
-// YAML block scalar secrets: `password: |\n  my-secret-value`
-static KV_YAML_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?im)^([ \t]*(?:pass(?:word|wd)?|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|token)\s*:\s*[|>][+-]?\s*\r?\n)([ \t]+)([^\r\n]{4,128})"#,
-    )
-    .unwrap()
-});
+fn pattern_candidate(text: &str) -> bool {
+    !text.is_empty() && (PATTERN_FILTER.get().is_some() || cold_candidate(text))
+}
 
-static KV_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(密码|口令|密钥|验证码)(\s*(?:是|为)?\s*[:：=]?\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})",
-    )
-    .unwrap()
-});
-
-// Require non-path boundary before admin/root/user AND require password-like value
-// so POSIX paths like `/home/user/project`, `user/README.md`, `root/app-1.py` are NEVER matched.
-static USER_PASS_SLASH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(^|[\s(,;\[])((?:admin|root|username|user))(\s*/\s*)([A-Za-z0-9!@#$%^&*._\-]{4,64})",
-    )
-    .unwrap()
-});
-
-// Note: masks 11-digit mainland CN mobile numbers starting with 13-19.
-// Uses non-alphanumeric boundaries so hex hashes (SHA-256, UUIDs, git commits) never false-match!
-static PHONE_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(^|[^0-9A-Za-z_])(1[3-9]\d)\d{4}(\d{4})([^0-9A-Za-z_]|$)").unwrap()
-});
-
-static FINDER_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:pass(?:word|wd)?|pwd|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["'`]?([^\s,;，；"'`（）()|\[\]{}<>]{6,64})([(\[<]?)"#,
-    )
-    .unwrap()
-});
-
-static FINDER_EN_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:pass(?:word|wd)?|pwd|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key|mysql_pwd|secret(?:[_-]?key)?|token)["']?\s*[:=]\s*["']([^"'\r\n]{6,64})["']"#,
-    )
-    .unwrap()
-});
-
-static FINDER_CN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:密码|口令|密钥|验证码)\s*(?:是|为|[:：=])?\s*([A-Za-z0-9!@#$%^&*._\-]{6,64})")
-        .unwrap()
-});
+fn may_match_pattern(text: &str) -> bool {
+    pattern_candidate(text)
+        && PATTERN_FILTER
+            .get_or_init(compile_pattern_filter)
+            .as_ref()
+            .is_none_or(|re| re.is_match(text))
+}
 
 static IPV4_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}$").unwrap());
@@ -417,7 +431,7 @@ fn should_redact_slash_cred(val: &str) -> bool {
     (has_digit && has_alpha) || has_pwd_sym
 }
 
-/// Quick byte-level prefilter synced with ALL redaction/collection rules.
+/// Conservative prefilter for Redactor::collect on raw and replayed lines.
 pub fn line_may_contain_secret_context(line: &str) -> bool {
     static NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
         AhoCorasick::builder()
@@ -432,11 +446,17 @@ pub fn line_may_contain_secret_context(line: &str) -> bool {
                 "apikey",
                 "access_key",
                 "access-key",
+                "accesskey",
                 "private_key",
                 "private-key",
+                "privatekey",
                 "private key",
-                "bearer ",
-                "basic ",
+                "bearer",
+                "basic",
+                // Non-ASCII equivalents of ASCII letters under regex's
+                // Unicode case folding. The automaton folds ASCII only.
+                "ſ",
+                "K",
                 "://",
                 "eyj",
                 "sk-",
@@ -467,7 +487,15 @@ pub fn line_may_contain_secret_context(line: &str) -> bool {
             ])
             .expect("constant secret context patterns")
     });
+    // Numeric provider IDs can also use Unicode decimal digits. A JSON
+    // structural colon normally follows a quote, not a decimal digit.
     NEEDLES.is_match(line)
+        || memchr::memchr_iter(b':', line.as_bytes()).any(|i| {
+            i >= 8
+                && line.as_bytes()[i - 8..i]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || !b.is_ascii())
+        })
 }
 
 /// Thread-safe, deterministic redactor shared by build, recall, and lint.
@@ -498,6 +526,17 @@ impl fmt::Debug for Redactor {
     }
 }
 
+// Avoid allocating capture groups on a miss. Always check the exact regex
+// against the current text, including all replacements made by earlier rules.
+fn replace_if_matched(out: &mut Cow<'_, str>, re: &Regex, replacement: impl regex::Replacer) {
+    if matches!(out, Cow::Borrowed(_)) && !re.is_match(out) {
+        return;
+    }
+    if let Cow::Owned(updated) = re.replace_all(out, replacement) {
+        *out = Cow::Owned(updated);
+    }
+}
+
 impl Redactor {
     pub fn new() -> Self {
         Self::default()
@@ -505,11 +544,29 @@ impl Redactor {
 
     /// Collect strong-context secrets from raw text for global purging.
     pub fn collect(&mut self, text: &str) {
-        if text.is_empty() {
+        if !pattern_candidate(text) {
             return;
         }
+        // Preserve every individual capture and its original order, but
+        // avoid rescanning the whole line for rules already known to miss.
+        let matches = PATTERN_FILTER
+            .get_or_init(compile_pattern_filter)
+            .as_ref()
+            .map(|re| re.matches(text));
+        if matches.as_ref().is_some_and(|found| !found.matched_any()) {
+            return;
+        }
+        let candidate = |index| matches.as_ref().is_none_or(|found| found.matched(index));
+        macro_rules! captures {
+            ($rule:ident) => {
+                candidate(Rule::$rule as usize)
+                    .then(|| $rule.captures_iter(text))
+                    .into_iter()
+                    .flatten()
+            };
+        }
         let prev_len = self.secrets.len();
-        for cap in FINDER_EN_QUOTED_RE.captures_iter(text) {
+        for cap in captures!(FINDER_EN_QUOTED_RE) {
             if let Some(m) = cap.get(1) {
                 let v = m.as_str().trim();
                 if looks_like_real_secret(v) {
@@ -517,7 +574,7 @@ impl Redactor {
                 }
             }
         }
-        for cap in FINDER_EN_RE.captures_iter(text) {
+        for cap in captures!(FINDER_EN_RE) {
             let trailing = cap.get(2).map(|m| m.as_str()).unwrap_or("");
             if !trailing.is_empty() {
                 continue;
@@ -531,7 +588,7 @@ impl Redactor {
                 }
             }
         }
-        for cap in FINDER_CN_RE.captures_iter(text) {
+        for cap in captures!(FINDER_CN_RE) {
             if let Some(m) = cap.get(1) {
                 let v = m
                     .as_str()
@@ -541,7 +598,10 @@ impl Redactor {
                 }
             }
         }
-        for (re, require_digit, _) in PREFIX_RE.iter() {
+        for (i, (re, require_digit, _)) in PREFIX_RE.iter().enumerate() {
+            if !candidate(SECRET_PATTERNS.len() + i) {
+                continue;
+            }
             for cap in re.captures_iter(text) {
                 if let Some(m) = cap.get(2) {
                     let s = m.as_str();
@@ -551,7 +611,7 @@ impl Redactor {
                 }
             }
         }
-        for cap in URI_CRED_RE.captures_iter(text) {
+        for cap in captures!(URI_CRED_RE) {
             if let Some(pass) = cap.get(2) {
                 let s = pass.as_str();
                 if looks_like_real_secret(s) {
@@ -559,7 +619,7 @@ impl Redactor {
                 }
             }
         }
-        for cap in BEARER_RE.captures_iter(text) {
+        for cap in captures!(BEARER_RE) {
             if let Some(tok) = cap.get(2) {
                 let s = tok.as_str();
                 if should_redact_bearer(s) && s.len() <= 64 {
@@ -606,6 +666,10 @@ impl Redactor {
 
     pub fn has_secrets(&self) -> bool {
         !self.secrets.is_empty()
+    }
+
+    pub(crate) fn covers(&self, decoded: &Self) -> bool {
+        decoded.secrets.is_subset(&self.secrets)
     }
 
     pub fn secrets_snapshot(&self) -> Vec<String> {
@@ -656,163 +720,155 @@ impl Redactor {
 
     /// In-place pattern redaction (safe for structured fields).
     pub fn redact_inplace(text: &str) -> String {
-        if text.is_empty() {
-            return String::new();
+        Self::redact_patterns(text).into_owned()
+    }
+
+    pub(crate) fn redact_owned(text: String) -> String {
+        match Self::redact_patterns(&text) {
+            Cow::Borrowed(_) => text,
+            Cow::Owned(updated) => updated,
         }
-        let mut out = PEM_RE
-            .replace_all(text, "[REDACTED PRIVATE KEY]")
-            .into_owned();
+    }
 
-        out = URI_CRED_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let pass = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                if is_already_masked(pass) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!(
-                        "{}***{}",
-                        caps.get(1).map(|m| m.as_str()).unwrap_or(""),
-                        caps.get(3).map(|m| m.as_str()).unwrap_or("")
-                    )
-                }
-            })
-            .into_owned();
+    fn redact_patterns(text: &str) -> Cow<'_, str> {
+        if !may_match_pattern(text) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = PEM_RE.replace_all(text, "[REDACTED PRIVATE KEY]");
 
-        out = JWE_RE.replace_all(&out, "${1}***").into_owned();
-        out = JWT_RE.replace_all(&out, "${1}***").into_owned();
+        replace_if_matched(&mut out, &URI_CRED_RE, |caps: &regex::Captures| {
+            let pass = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if is_already_masked(pass) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!(
+                    "{}***{}",
+                    caps.get(1).map(|m| m.as_str()).unwrap_or(""),
+                    caps.get(3).map(|m| m.as_str()).unwrap_or("")
+                )
+            }
+        });
 
-        out = BEARER_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_bearer(tok) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{}***", caps.get(1).map(|m| m.as_str()).unwrap_or(""))
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &JWE_RE, "${1}***");
+        replace_if_matched(&mut out, &JWT_RE, "${1}***");
 
-        out = BASIC_AUTH_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_basic(tok) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{}***", caps.get(1).map(|m| m.as_str()).unwrap_or(""))
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &BEARER_RE, |caps: &regex::Captures| {
+            let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_bearer(tok) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{}***", caps.get(1).map(|m| m.as_str()).unwrap_or(""))
+            }
+        });
+
+        replace_if_matched(&mut out, &BASIC_AUTH_RE, |caps: &regex::Captures| {
+            let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_basic(tok) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{}***", caps.get(1).map(|m| m.as_str()).unwrap_or(""))
+            }
+        });
 
         for (re, require_digit, _) in PREFIX_RE.iter() {
-            out = re
-                .replace_all(&out, |caps: &regex::Captures| {
-                    let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let key = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    if *require_digit && !key.chars().any(|c| c.is_ascii_digit()) {
-                        caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                    } else {
-                        format!("{prefix}***{suffix}")
-                    }
-                })
-                .into_owned();
+            replace_if_matched(&mut out, re, |caps: &regex::Captures| {
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let key = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                if *require_digit && !key.chars().any(|c| c.is_ascii_digit()) {
+                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                } else {
+                    format!("{prefix}***{suffix}")
+                }
+            });
         }
 
-        out = KV_YAML_BLOCK_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let head = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let indent = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(3).map(|m| m.as_str()).unwrap_or("").trim();
-                if !should_redact_kv_value(val, true, "") {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{head}{indent}***")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &KV_YAML_BLOCK_RE, |caps: &regex::Captures| {
+            let head = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let indent = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or("").trim();
+            if !should_redact_kv_value(val, true, "") {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{head}{indent}***")
+            }
+        });
 
-        out = KV_EN_QUOTED_DQ_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_kv_value(val, true, "") {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{lead}{head}\"***\"")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &KV_EN_QUOTED_DQ_RE, |caps: &regex::Captures| {
+            let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_kv_value(val, true, "") {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{lead}{head}\"***\"")
+            }
+        });
 
-        out = KV_EN_QUOTED_SQ_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_kv_value(val, true, "") {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{lead}{head}'***'")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &KV_EN_QUOTED_SQ_RE, |caps: &regex::Captures| {
+            let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_kv_value(val, true, "") {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{lead}{head}'***'")
+            }
+        });
 
-        out = KV_EN_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let quote = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let trailing = caps.get(5).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_kv_value(val, !quote.is_empty(), trailing) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{lead}{head}{quote}***{trailing}")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &KV_EN_RE, |caps: &regex::Captures| {
+            let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let head = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let quote = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            let trailing = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_kv_value(val, !quote.is_empty(), trailing) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{lead}{head}{quote}***{trailing}")
+            }
+        });
 
-        out = KV_CN_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_kv_value(val, false, "") {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{k}{sep}***")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &KV_CN_RE, |caps: &regex::Captures| {
+            let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_kv_value(val, false, "") {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{k}{sep}***")
+            }
+        });
 
-        out = USER_PASS_SLASH_RE
-            .replace_all(&out, |caps: &regex::Captures| {
-                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let k = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let sep = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                if !should_redact_slash_cred(val) {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                } else {
-                    format!("{lead}{k}{sep}***")
-                }
-            })
-            .into_owned();
+        replace_if_matched(&mut out, &USER_PASS_SLASH_RE, |caps: &regex::Captures| {
+            let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let k = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let sep = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            if !should_redact_slash_cred(val) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{lead}{k}{sep}***")
+            }
+        });
 
-        out = PHONE_CN_RE
-            .replace_all(&out, "${1}${2}****${3}${4}")
-            .into_owned();
+        replace_if_matched(&mut out, &PHONE_CN_RE, "${1}${2}****${3}${4}");
 
         out
     }
 
-    fn purge_collected(&self, mut out: String) -> String {
-        if self.secrets.is_empty() {
+    fn redact_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out = Self::redact_patterns(text);
+        if text.is_empty() || self.secrets.is_empty() {
             return out;
         }
         let fallback;
         let patterns = if let Some(compiled) = &self.compiled {
-            if compiled.matcher.as_ref().is_some_and(|m| !m.is_match(&out)) {
+            if compiled
+                .matcher
+                .as_ref()
+                .is_some_and(|m| !m.is_match(out.as_ref()))
+            {
                 return out;
             }
             &compiled.patterns
@@ -822,7 +878,7 @@ impl Redactor {
         };
         for s in patterns {
             if out.contains(s) {
-                out = out.replace(s, "***");
+                out = Cow::Owned(out.replace(s, "***"));
             }
         }
         out
@@ -830,11 +886,7 @@ impl Redactor {
 
     /// Full redaction: in-place patterns + global collected secret purge.
     pub fn redact(&self, text: &str) -> String {
-        if text.is_empty() {
-            return String::new();
-        }
-        let out = Self::redact_inplace(text);
-        self.purge_collected(out)
+        self.redact_cow(text).into_owned()
     }
 
     /// Page-safe redaction: handles BOM/CRLF/`...` YAML frontmatter, preserving YAML keys while
@@ -846,30 +898,38 @@ impl Redactor {
             ("", text)
         };
         if let Some((head, body)) = split_frontmatter(body_all) {
-            let mut clean_head = String::with_capacity(head.len());
+            let mut page = String::with_capacity(text.len());
+            page.push_str(bom);
             for segment in head.split_inclusive('\n') {
                 let trimmed = segment.trim();
                 if trimmed == "---" || trimmed == "..." || trimmed.is_empty() {
-                    clean_head.push_str(segment);
+                    page.push_str(segment);
                     continue;
                 }
                 if let Some(colon) = segment.find(':') {
                     let key_part = &segment[..=colon];
                     let val_part = &segment[colon + 1..];
-                    clean_head.push_str(key_part);
-                    clean_head.push_str(&self.redact(val_part));
+                    page.push_str(key_part);
+                    page.push_str(&self.redact_cow(val_part));
                 } else {
-                    clean_head.push_str(&self.redact(segment));
+                    page.push_str(&self.redact_cow(segment));
                 }
             }
-            return format!("{bom}{clean_head}{}", self.redact(body));
+            page.push_str(&self.redact_cow(body));
+            return page;
         }
-        format!("{bom}{}", self.redact(body_all))
+        if bom.is_empty() {
+            return self.redact(body_all);
+        }
+        format!("{bom}{}", self.redact_cow(body_all))
     }
 
     /// Single-source-of-truth leak scanner sharing exact predicates with `redact_inplace`.
     /// Diagnostics NEVER echo secret prefixes or URI usernames — only category + count.
     pub fn scan(text: &str) -> Vec<String> {
+        if !may_match_pattern(text) {
+            return Vec::new();
+        }
         let mut counts: HashMap<&'static str, usize> = HashMap::new();
 
         for _ in PEM_RE.find_iter(text) {
@@ -1021,6 +1081,111 @@ mod compiled_tests {
     use super::{line_may_contain_secret_context, Redactor};
 
     #[test]
+    fn cold_filter_covers_every_rule_including_unicode_variants() {
+        // These must exercise each actual rule even if another test has
+        // already initialized the full union and bypassed the cold path.
+        let witnesses = [
+            "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+            "eyJ1111111111.eyJ3333333333.1234567890",
+            "eyJ1111111111..1111111111.1234567890.1234567890",
+            "BEARER\u{2003}SampleOnly123456789",
+            "Baſic\tQUJDREVGRzEyMzQ1Ng==",
+            "REDIS://:ForTest42@localhost",
+            r#"api-Key = "ExampleOnly""#,
+            "paſſwd\u{2003}: 'ExampleOnly'",
+            "mysql_pwd=ExampleOnly",
+            "client-ſecret: |\n  ExampleOnly",
+            "口令为：ExampleOnly",
+            "uſername\u{2003}/ExampleOnly",
+            "电话 13١٢٣٤٥٦٧٨٩",
+            "auth_toKen=ExampleOnly",
+            r#""ſecret" = "Example Only""#,
+            "验证码是ExampleOnly",
+        ];
+        assert_eq!(super::SECRET_PATTERNS.len(), witnesses.len());
+        let filter = super::compile_pattern_filter().unwrap();
+        for (i, ((_, rule), text)) in super::SECRET_PATTERNS.iter().zip(witnesses).enumerate() {
+            assert!(filter.matches(text).matched(i));
+            assert!(regex::Regex::new(rule).unwrap().is_match(text));
+            assert!(super::cold_candidate(text));
+            let mut r = Redactor::new();
+            r.collect(text);
+            assert!(!r.has_secrets() || line_may_contain_secret_context(text));
+        }
+        let prefixes = [
+            "sk-",
+            "pk_live_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+            "whsec_",
+            "ASIA",
+            "AIza",
+            "xoxr-",
+            "xapp-",
+            "npm_",
+            "pypi-",
+            "١٢٣٤٥٦٧٨:",
+        ];
+        assert_eq!(super::PREFIX_RULES.len(), prefixes.len());
+        for (i, ((rule, _, _), prefix)) in super::PREFIX_RULES.iter().zip(prefixes).enumerate() {
+            let n = if prefix == "ASIA" { 16 } else { 36 };
+            let text = format!("{prefix}{}", "0".repeat(n));
+            assert!(filter
+                .matches(&text)
+                .matched(super::SECRET_PATTERNS.len() + i));
+            assert!(regex::Regex::new(rule).unwrap().is_match(&text));
+            assert!(super::cold_candidate(&text));
+            assert!(line_may_contain_secret_context(&text));
+        }
+        assert!(!super::cold_candidate(
+            "/Users/demo/工作区\n第 138 条，核对令牌状态和 SQL 返回值。"
+        ));
+    }
+
+    #[test]
+    fn union_preserves_word_boundaries_unicode_and_separate_collected_values() {
+        assert!(super::PATTERN_FILTER
+            .get_or_init(super::compile_pattern_filter)
+            .is_some());
+        assert!(!super::may_match_pattern("普通话题 normal text 2026"));
+        for text in [
+            "BEARER\u{2003}SampleOnly123456789",
+            "Baſic QUJDREVGRzEyMzQ1Ng==",
+            "REDIS://:ForTest42@localhost",
+            "password: |\n  ForTest42!",
+            "密码是ForTest42!",
+            "电话 13١٢٣٤٥٦٧٨٩",
+        ] {
+            assert!(super::may_match_pattern(text));
+            assert!(!Redactor::scan(text).is_empty());
+        }
+        // The coarse union accepts these, but the actual Unicode boundary
+        // assertions still reject the adjacent letter.
+        for text in [
+            "文Bearer SampleOnly123456789",
+            "Basic QUJDREVGRzEyMzQ1Ng文",
+            "文redis://:ForTest42@localhost",
+        ] {
+            assert!(super::may_match_pattern(text));
+            assert!(Redactor::scan(text).is_empty());
+            assert_eq!(Redactor::redact_inplace(text), text);
+            let mut collector = Redactor::new();
+            collector.collect(text);
+            assert!(!collector.has_secrets());
+        }
+        let mut r = Redactor::new();
+        r.collect("password=SampleOnly42!");
+        r.finalize();
+        assert!(!super::may_match_pattern("SampleOnly42!"));
+        assert_eq!(r.redact("SampleOnly42!"), "***");
+        assert_eq!(
+            r.scan_with_collected("SampleOnly42!"),
+            ["collected_secret×1"]
+        );
+    }
+
+    #[test]
     fn compiled_purge_keeps_encoded_variants_and_rebuilds_after_mutation() {
         let mut r = Redactor::new();
         r.extend_secrets(
@@ -1057,6 +1222,12 @@ mod compiled_tests {
             "口令",
             "://",
             "BeArEr ",
+            "Bearer\t",
+            "Bearer\n",
+            "accessKey",
+            "privatekey",
+            "paſſword",
+            "auth_toKen",
         ] {
             assert!(line_may_contain_secret_context(marker), "{marker}");
         }

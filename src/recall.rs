@@ -22,14 +22,29 @@ pub use memories::{
 };
 mod question;
 mod quote;
+mod rank;
+pub(crate) use rank::{project_new_archive, projection_audit_text, refresh_search_projection};
 mod snippet;
 mod substring;
 mod unified;
 pub use unified::{search_preview, Answer, Intent, Request};
 mod workspace;
+pub(crate) use substring::blocks::{
+    prepare as prepare_substrings, refresh as refresh_substring_blocks,
+};
+
 use substring::{run_substring_fallback_candidates, Scan};
 pub use workspace::workspace_matches;
 use workspace::Workspace;
+
+// Build the optional ranking data at the same archive size on a fresh
+// import, on growth, and on a clean rebuild of an older database.
+pub(crate) const MIN_PROJECTION_SESSIONS: usize = 64;
+
+pub(crate) fn backfill_search_indexes(db: &Database, count: usize) -> Result<()> {
+    substring::backfill_substring_blocks(db, count)?;
+    rank::backfill_search_projection(db, count)
+}
 
 pub(crate) fn scope_key(cfg: &Config, scope: &str) -> String {
     match Workspace::new(cfg, scope) {
@@ -295,9 +310,12 @@ fn build_fts_or_query(terms: &[String]) -> Option<String> {
     }
 }
 
+mod candidates;
 mod context;
 mod decisions;
+pub(crate) mod frequencies;
 mod reference;
+use candidates::{Candidates, Pass};
 pub use context::{
     candidate_kind, project_brief, project_context, ContextReport, IndexSnapshot, ProjectBrief,
 };
@@ -311,7 +329,9 @@ pub use decisions::{
     Kind as DecisionKind, SnoozeUntil, StatusItem, TermCount, TermDiagnosis, TermReason,
     UnshownReason, UnshownTerm,
 };
-pub(crate) use decisions::{refresh_inbox_spans, validate_checkpoints, validate_marks};
+pub(crate) use decisions::{
+    prepare_inbox_spans, refresh_inbox_spans, validate_checkpoints, validate_marks,
+};
 pub use reference::{show_at, Reference};
 
 /// Default candidate count and text budget. Explicit limits override each independently.
@@ -370,49 +390,216 @@ fn build_filter_clauses(filters: &SearchFilters, params_out: &mut Vec<SqlValue>)
 /// Merge overlapping chunks by session, keeping only the strongest hit.
 fn run_fts_candidates(
     db: &Database,
+    root: &Path,
+    lock: &KbReadLock,
     fts_query: &str,
     filters: &SearchFilters,
-) -> Result<HashMap<i64, f64>> {
+    primary: Option<Vec<u8>>,
+    push: &mut impl FnMut(&[(i64, f64)]),
+) -> Result<frequencies::Postings> {
+    let mut evidence = frequencies::Postings::default();
     let mut values = vec![SqlValue::Text(fts_query.to_string())];
     let filters = build_filter_clauses(filters, &mut values);
     let filter_sql = filters
         .iter()
         .map(|f| format!(" AND {f}"))
         .collect::<String>();
-    let sql = format!(
-        "SELECT s.doc_id, -bm25(sessions_fts, 10.0, 8.0, 5.0, 6.0, 4.0, 1.5)
-         FROM sessions_fts
-         LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
-         JOIN sessions s ON s.doc_id = COALESCE(c.doc_id, sessions_fts.rowid)
-         WHERE sessions_fts MATCH ?1{filter_sql}"
-    );
-    let mut stmt = db.conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(&values))?;
-    let mut scores = HashMap::<i64, f64>::new();
-    while let Some(row) = rows.next()? {
-        let score = row.get::<_, f64>(1)?;
-        let best = scores.entry(row.get(0)?).or_default();
-        *best = (*best).max(score);
+    let score = frequencies::BM25;
+    let can_split = filters.is_empty() && lock.is_held();
+    // When the session keys fill [1,max] and every chunk ID is positive,
+    // a positive posting maps directly to its session. Probe for a miss
+    // before counting rows. Any hole, redirect or filter needs the joins.
+    let dense = if can_split {
+        let mut probe = db.conn.prepare_cached(
+            "SELECT CASE
+                WHEN NOT EXISTS(SELECT 1 FROM sessions_fts WHERE sessions_fts MATCH ?1) THEN 0
+                WHEN (SELECT min(doc_id) FROM sessions) IS 1
+                    AND (SELECT count(*) FROM sessions)=(SELECT max(doc_id) FROM sessions)
+                    AND NOT EXISTS(SELECT 1 FROM session_chunks WHERE chunk_id<=0)
+                THEN (SELECT max(doc_id) FROM sessions)
+             END",
+        )?;
+        probe.query_row([fts_query], |r| r.get::<_, Option<i64>>(0))?
+    } else {
+        None
+    };
+    if dense == Some(0) {
+        evidence.miss(fts_query);
+        return Ok(evidence);
     }
-    Ok(scores)
+    // The primary bitmap can address only positive, unredirected rowids.
+    // Keep every chunk, including one whose parent only matches a synonym.
+    // An incomplete projection can require validating JSON outside the page.
+    let mask = if let (Some(bitmap), Some(max)) = (primary, dense) {
+        if rank::complete_projection(db, max) {
+            values.push(SqlValue::Blob(bitmap));
+            " AND (rowid <= 0 OR substr(?2,rowid,1)=x'01')"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    if let Some(max) = dense {
+        let accept = match values.get(1) {
+            Some(SqlValue::Blob(value)) => Some(value.as_slice()),
+            _ => None,
+        };
+        if let Ok(Some(results)) =
+            frequencies::grouped(&mut evidence, &db.conn, max, fts_query, accept, score)
+        {
+            push(&results);
+            return Ok(evidence);
+        }
+    }
+    let sql = if let Some(max) = dense {
+        // Only negative rowids require a chunk lookup. A missing chunk
+        // resolves to 0, which cannot be a session under this guard.
+        format!(
+            "SELECT rowid, CASE WHEN rowid>0 THEN rowid ELSE coalesce(
+                (SELECT s.doc_id FROM session_chunks c JOIN sessions s ON s.doc_id=c.doc_id
+                 WHERE c.chunk_id=-sessions_fts.rowid),0)
+                END, {score}
+             FROM sessions_fts WHERE sessions_fts MATCH ?1 AND rowid<={max}{mask}"
+        )
+    } else {
+        format!(
+            "SELECT sessions_fts.rowid, s.doc_id, {score}
+             FROM sessions_fts
+             LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
+             JOIN sessions s ON s.doc_id = COALESCE(c.doc_id, sessions_fts.rowid)
+             WHERE sessions_fts MATCH ?1{filter_sql}"
+        )
+    };
+    let mut emit = |id: i64, score| {
+        if dense.is_none() || id > 0 {
+            push(&[(id, score)]);
+        }
+    };
+    let mut ordered = sql.clone();
+    if can_split {
+        ordered.push_str(" ORDER BY sessions_fts.rowid");
+    }
+    let mut stmt = db.conn.prepare(&ordered)?;
+    let mut rows = stmt
+        .query_map(rusqlite::params_from_iter(&values), fts_row)?
+        .peekable();
+    if can_split {
+        // Do not pay for a second connection on selective queries. Split
+        // only the unread suffix of a broad posting list on a large archive.
+        let mut last = 0;
+        for _ in 0..256 {
+            let Some(row) = rows.next() else {
+                return Ok(evidence);
+            };
+            let (rowid, doc, score) = row?;
+            last = rowid;
+            emit(doc, score);
+        }
+        let max = match dense {
+            Some(bound) => bound,
+            None => db
+                .conn
+                .query_row("SELECT coalesce(max(doc_id),0) FROM sessions", [], |r| {
+                    r.get(0)
+                })?,
+        };
+        if max >= 4096 && last < max / 2 && rayon::current_num_threads() > 1 {
+            let cut = max / 2 + last.max(0) / 2;
+            let read_suffix = || -> Result<Vec<_>> {
+                let reader = Database::open_for_search(root, lock)?;
+                reader.ensure_consistent_for_read(root)?;
+                let base = if dense.is_some() {
+                    format!(
+                        "SELECT rowid, rowid, {score} FROM sessions_fts
+                        WHERE sessions_fts MATCH ?1 AND rowid <= {max}{mask}"
+                    )
+                } else {
+                    sql
+                };
+                let cut_param = values.len() + 1;
+                let mut query = reader
+                    .conn
+                    .prepare(&format!("{base} AND sessions_fts.rowid > ?{cut_param}"))?;
+                let lower = SqlValue::Integer(cut);
+                let params = values.iter().chain([&lower]);
+                let data = query
+                    .query_map(rusqlite::params_from_iter(params), fts_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(data)
+            };
+            let mut suffix = None;
+            rayon::in_place_scope(|scope| -> Result<()> {
+                scope.spawn(|_| suffix = Some(read_suffix()));
+                while let Some(row) = rows.next_if(|r| !matches!(r,Ok((id,_,_)) if *id>cut)) {
+                    let (_, doc, score) = row?;
+                    emit(doc, score);
+                }
+                Ok(())
+            })?;
+            // The original cursor is parked on the first unconsumed row.
+            // Resume it normally if the extra connection was unavailable.
+            if let Some(Ok(matches)) = suffix {
+                for (_, doc, score) in matches {
+                    emit(doc, score);
+                }
+                return Ok(evidence);
+            }
+        }
+    }
+    for row in rows {
+        let (_, doc, score) = row?;
+        emit(doc, score);
+    }
+    Ok(evidence)
+}
+
+fn fts_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, f64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get::<_, f64>(2)?.max(0.0)))
+}
+
+const TITLE_BONUS: f64 = 0.60;
+const SUMMARY_BONUS: f64 = 0.25;
+const TERMS_BONUS: f64 = 0.35;
+
+fn recency_boost(ref_ts: f64, end: f64) -> f64 {
+    let age_days = ((ref_ts - end).max(0.0)) / 86400.0;
+    1.0 + 0.35 * (-age_days / 90.0).exp()
 }
 
 #[derive(Default)]
 struct Candidate {
     tier: u8,
+    synonym: f64,
     bm25: f64,
     coverage: usize,
+    last_concept: usize,
     symbols: usize,
+}
+
+// SQLite substr() uses a one-based offset on a blob. Avoid a large sparse
+// allocation for archives with holes or a high AUTOINCREMENT watermark.
+fn primary_bitmap(candidates: &Candidates) -> Option<Vec<u8>> {
+    let len = usize::try_from(candidates.keys().max()?).ok()?;
+    if len > candidates.len().saturating_mul(16) || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut bits = vec![0; len];
+    for id in candidates.keys() {
+        let n = usize::try_from(id).ok()?.checked_sub(1)?;
+        bits[n] = 1;
+    }
+    Some(bits)
 }
 
 /// A long session can accumulate many unrelated matches. Reward distinct
 /// concepts in its title or a single conclusion, without counting aliases
 /// twice. Short queries retain the strict all-concepts-first ordering.
-fn focus_score(
+fn focus_score<'a>(
     candidate: &Candidate,
     groups: &[QueryConcept],
     title: &str,
-    conclusions: &str,
+    conclusions: impl FnOnce() -> &'a str,
 ) -> usize {
     let base = candidate.coverage * 2;
     // A single literal title word must never tie a bilingual match for two
@@ -422,7 +609,7 @@ fn focus_score(
     }
     let count = |text: &str| groups.iter().filter(|g| g.matches(text)).count();
     let headline = count(title).min(2);
-    let local = conclusions.lines().map(count).max().unwrap_or(0).min(3);
+    let local = conclusions().lines().map(count).max().unwrap_or(0).min(3);
     base + 2 * headline + local.saturating_sub(1)
 }
 
@@ -431,19 +618,22 @@ fn focus_score(
 fn count_concepts(
     db: &Database,
     groups: &[QueryConcept],
-    candidates: &mut HashMap<i64, Candidate>,
+    candidates: &mut Candidates,
+    evidence: &frequencies::Postings,
 ) -> Result<()> {
     if candidates.len() < 2 || (groups.len() == 1 && !groups[0].exact_symbol) {
         return Ok(());
     }
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         let Some(query) = build_fts_or_query(&group.terms) else {
             continue;
         };
         let mut sql = String::from(
-            "SELECT DISTINCT COALESCE(c.doc_id, sessions_fts.rowid)
-             FROM sessions_fts
-             LEFT JOIN session_chunks c ON c.chunk_id = -sessions_fts.rowid
+            "SELECT CASE WHEN rowid>0 AND NOT EXISTS(
+                SELECT 1 FROM session_chunks WHERE chunk_id<=0
+             ) THEN rowid ELSE coalesce(
+                (SELECT doc_id FROM session_chunks WHERE chunk_id=-sessions_fts.rowid),rowid)
+             END FROM sessions_fts
              WHERE sessions_fts MATCH ?1",
         );
         let mut values = vec![query];
@@ -456,15 +646,30 @@ fn count_concepts(
             );
             values.push(format!(" {} ", group.terms[0]));
         }
+        let mut vote = |doc_id: i64| {
+            if let Some(candidate) = candidates.get_mut(&doc_id) {
+                // A session may match in several non-adjacent chunks.
+                // Use one marker per candidate instead of a DISTINCT
+                // temporary B-tree for every concept.
+                if candidate.last_concept == index + 1 {
+                    return;
+                }
+                candidate.last_concept = index + 1;
+                candidate.coverage += 1;
+                candidate.symbols += usize::from(group.exact_symbol);
+            }
+        };
+        // Positive IDs have no chunk redirect on the dense path. Keep
+        // the lookup for every negative row, including disjoint chunks.
+        if values.len() == 1 && evidence.apply(&group.terms, &mut vote) {
+            sql.push_str(" AND rowid<=0");
+        }
         let mut stmt = db.conn.prepare_cached(&sql)?;
         let ids = stmt.query_map(rusqlite::params_from_iter(&values), |row| {
             row.get::<_, i64>(0)
         })?;
         for doc_id in ids {
-            if let Some(candidate) = candidates.get_mut(&doc_id?) {
-                candidate.coverage += 1;
-                candidate.symbols += usize::from(group.exact_symbol);
-            }
+            vote(doc_id?);
         }
     }
     Ok(())
@@ -568,6 +773,46 @@ pub fn search_page(cfg: &Config, root: &Path, opts: &SearchOptions) -> Result<Se
     search(cfg, root, opts, SearchMode::Search)
 }
 
+/// Report callers hold the gate's shared lock across both operations.
+/// Keep the two errors distinct so MCP can identify a failed source check.
+pub fn search_page_with_snapshot(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    lock: &KbReadLock,
+) -> (Result<SearchPage>, Result<IndexSnapshot>) {
+    search_and_check(cfg, root, opts, lock, SearchMode::Search)
+}
+
+fn search_and_check(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    lock: &KbReadLock,
+    mode: SearchMode,
+) -> (Result<SearchPage>, Result<IndexSnapshot>) {
+    // Each request still discovers and re-stats every source independently.
+    // Do not retain a directory listing, a SQLite handle or results across
+    // requests. Without a shared lock keep the original read order.
+    let snapshot = || IndexSnapshot::read(cfg, root);
+    let preview = matches!(mode, SearchMode::Preview);
+    let page = || search(cfg, root, opts, mode);
+    if lock.is_held()
+        && root
+            .join("_system/engram.db")
+            .metadata()
+            .is_ok_and(|meta| meta.len() >= 2 * 1024 * 1024)
+    {
+        let (snapshot, page) = rayon::join(snapshot, page);
+        (page, snapshot)
+    } else if preview {
+        let snapshot = snapshot();
+        (page(), snapshot)
+    } else {
+        (page(), snapshot())
+    }
+}
+
 fn search(
     cfg: &Config,
     kb_root: &Path,
@@ -578,8 +823,8 @@ fn search(
         SearchMode::Decisions(range) => range,
         _ => DecisionRange::parse(opts.since.as_deref(), None)?,
     };
-    let _read_lock = KbReadLock::acquire(kb_root)?;
-    let db = Database::open_readonly(kb_root)?;
+    let read_lock = KbReadLock::acquire(kb_root)?;
+    let (db, quiet) = Database::locked_reader(kb_root, &read_lock)?;
     db.ensure_consistent_for_read(kb_root)?;
     let preview = matches!(mode, SearchMode::Preview);
     let keyword_search = matches!(mode, SearchMode::Search | SearchMode::Preview);
@@ -666,76 +911,15 @@ fn search(
         Vec::new()
     };
 
-    // Score the same set before slicing pages, including offsets beyond the first 1000 matches.
-    let mut cand_map = HashMap::new();
-
-    // Filter indexed terms in the requested column before scoring. Confirm
-    // them against the actual message before consuming a position on a page.
-    let scoped_fts = |query: String| match opts.role {
-        Some(Role::Prompt) => format!("prompts_tok: ({query})"),
-        Some(Role::Assistant) => format!("body_tok: ({query})"),
-        None => query,
+    let pool = match mode {
+        SearchMode::Context => 8,
+        SearchMode::Decisions(_) => 24,
+        SearchMode::Search | SearchMode::Preview => limit,
     };
-    // Tier 3: Primary FTS5 BM25
-    if let Some(fts_q) = build_fts_or_query(&primary_terms) {
-        for (doc_id, bm) in run_fts_candidates(&db, &scoped_fts(fts_q), &filters)? {
-            cand_map.insert(
-                doc_id,
-                Candidate {
-                    tier: 3,
-                    bm25: bm.max(0.0),
-                    ..Default::default()
-                },
-            );
-        }
-    }
-
-    // Tier 2: Synonym expansion FTS5 BM25
-    if !synonym_terms.is_empty() {
-        if let Some(syn_q) = build_fts_or_query(&synonym_terms) {
-            for (doc_id, bm) in run_fts_candidates(&db, &scoped_fts(syn_q), &filters)? {
-                let positive_bm = bm.max(0.0);
-                cand_map
-                    .entry(doc_id)
-                    .and_modify(|e| {
-                        e.bm25 += positive_bm * 0.20;
-                    })
-                    .or_insert(Candidate {
-                        tier: 2,
-                        bm25: positive_bm,
-                        ..Default::default()
-                    });
-            }
-        }
-    }
-
+    // Include a lookahead for the next page and the entire reranking pool,
+    // including offsets beyond the first 1,000 matches.
+    let keep = offset.saturating_add(pool + 1).max(8);
     let raw_low = expanded.raw.to_lowercase();
-    let excluded =
-        decisions::outside_window(&db, cand_map.keys().copied(), range, &groups, &raw_low)?;
-    for id in &excluded {
-        cand_map.remove(id);
-    }
-    count_concepts(&db, &groups, &mut cand_map)?;
-    // A question such as "…后来做了哪些修改？" carries an action as
-    // well as a subject. Let it rank existing subject hits, without ever
-    // introducing an unrelated session that only mentions the action.
-    let question = (matches!(mode, SearchMode::Decisions(_))
-        && topic != opts.query.trim()
-        && cand_map.len() > limit)
-        .then(|| tokenizer.expand_query(&opts.query))
-        .filter(|full| full.primary_terms != primary_terms);
-    if let Some(full) = &question {
-        // Use one BM25 score per matching chunk. Summing independent
-        // maxima would reward two words from entirely different turns.
-        if let Some(query) = build_fts_or_query(&full.primary_terms) {
-            for (id, score) in run_fts_candidates(&db, &query, &filters)? {
-                if let Some(candidate) = cand_map.get_mut(&id) {
-                    candidate.bm25 = candidate.bm25.max(score);
-                }
-            }
-        }
-    }
-
     // Only ordinary search is looking for quoted text. Context and decision
     // ranking must still prefer answers and corrections over repeated questions.
     // A mixed-language quote may cut both identifiers in half, leaving
@@ -751,6 +935,92 @@ fn search(
     let literal = keyword_search
         && !raw_low.contains(['?', '？'])
         && (mixed || cjk >= 4 || raw_low.split_whitespace().nth(1).is_some());
+
+    let mut cand_map = Candidates::default();
+
+    // Filter indexed terms in the requested column before scoring. Confirm
+    // them against the actual message before consuming a position on a page.
+    let scoped_fts = |query: String| match opts.role {
+        Some(Role::Prompt) => format!("prompts_tok: ({query})"),
+        Some(Role::Assistant) => format!("body_tok: ({query})"),
+        None => query,
+    };
+    // A miss only needs a handful of pages. Map on the first large result
+    // set and keep the mapping for subsequent scans on this connection.
+    let mut until_map: usize = if quiet { 32 } else { 0 };
+    let mut evidence = frequencies::Postings::default();
+    let mut scan_fts = |query: &str, primary, map: &mut Candidates, pass: Pass| {
+        run_fts_candidates(
+            &db,
+            kb_root,
+            &read_lock,
+            query,
+            &filters,
+            primary,
+            &mut |rows| {
+                if until_map > 0 {
+                    until_map = until_map.saturating_sub(rows.len());
+                    if until_map == 0 {
+                        db.map_search_pages();
+                    }
+                }
+                map.apply(pass, rows);
+            },
+        )
+    };
+
+    // Tier 3: Primary FTS5 BM25
+    if let Some(fts_q) = build_fts_or_query(&primary_terms) {
+        evidence = scan_fts(&scoped_fts(fts_q), None, &mut cand_map, Pass::Primary)?;
+    }
+
+    // One maximum per session and tier, including non-adjacent chunks.
+    // Finish the primary score once, after seeing every synonym posting.
+    if let Some(syn_q) = build_fts_or_query(&synonym_terms) {
+        // In a plain, single-concept search, every primary match precedes
+        // every synonym-only match. Only prune if the entire requested
+        // prefix is already present. Synonyms can still change the scores
+        // and ordering of those primary matches.
+        let primary = if keyword_search
+            && preferred.is_none()
+            && !literal
+            && groups.len() == 1
+            && !groups[0].exact_symbol
+            && cand_map.len() >= keep.max(128)
+            && read_lock.is_held()
+        {
+            primary_bitmap(&cand_map)
+        } else {
+            None
+        };
+        let alias_terms = scan_fts(&scoped_fts(syn_q), primary, &mut cand_map, Pass::Synonym)?;
+        evidence.extend(alias_terms);
+        for hit in cand_map.values_mut() {
+            hit.bm25 += hit.synonym * 0.20;
+        }
+    }
+
+    let excluded = decisions::outside_window(&db, cand_map.keys(), range, &groups, &raw_low)?;
+    for id in &excluded {
+        cand_map.remove(id);
+    }
+    count_concepts(&db, &groups, &mut cand_map, &evidence)?;
+    // A question such as "…后来做了哪些修改？" carries an action as
+    // well as a subject. Let it rank existing subject hits, without ever
+    // introducing an unrelated session that only mentions the action.
+    let question = (matches!(mode, SearchMode::Decisions(_))
+        && topic != opts.query.trim()
+        && cand_map.len() > limit)
+        .then(|| tokenizer.expand_query(&opts.query))
+        .filter(|full| full.primary_terms != primary_terms);
+    if let Some(full) = &question {
+        // Use one BM25 score per matching chunk. Summing independent
+        // maxima would reward two words from entirely different turns.
+        if let Some(query) = build_fts_or_query(&full.primary_terms) {
+            scan_fts(&query, None, &mut cand_map, Pass::Question)?;
+        }
+    }
+
     let required_symbols = groups.iter().filter(|g| g.exact_symbol).count();
     let question_low = question.as_ref().map(|q| q.raw.to_lowercase());
     let phrase = question_low.as_deref().unwrap_or(&raw_low);
@@ -774,15 +1044,20 @@ fn search(
         let outside =
             decisions::outside_window(&db, fallback.iter().copied(), range, &groups, &raw_low)?;
         for doc_id in fallback.into_iter().filter(|id| !outside.contains(id)) {
-            cand_map.entry(doc_id).or_insert(Candidate {
-                tier: 1,
-                bm25: 1.0,
-                ..Default::default()
-            });
+            cand_map.insert(
+                doc_id,
+                Candidate {
+                    tier: 1,
+                    bm25: 1.0,
+                    ..Default::default()
+                },
+            );
         }
     }
 
-    let doc_ids: Vec<i64> = cand_map.keys().copied().collect();
+    let mut doc_ids: Vec<i64> = cand_map.keys().collect();
+    // Keep neighboring rows in the same batch, regardless of hash iteration order.
+    doc_ids.sort_unstable();
 
     // Keep only scores in memory across the full set. Defer quote verification
     // until we know whether the indexed samples already contain the phrase.
@@ -801,119 +1076,105 @@ fn search(
         recency: f64,
         cwd: f64,
     }
-    let mut scored = Vec::with_capacity(cand_map.len());
-    for batch in doc_ids.chunks(256) {
-        for s in db.load_sessions_by_doc_ids(batch)?.into_values() {
-            let candidate = &cand_map[&s.doc_id];
-            let title_low = s.title.to_lowercase();
-            let prompts_low = s.prompts.join("\n").to_lowercase();
-            let concl_low = s
-                .conclusions
-                .iter()
-                .map(|c| c.text.to_lowercase())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tags_low = s.tags.join(" ").to_lowercase();
-            let in_prompt = opts.role != Some(Role::Assistant) && prompts_low.contains(phrase);
-            let in_conclusion = if let Some(role) = opts.role {
-                s.conclusions.iter().any(|c| {
-                    c.origin.is_some_and(|o| o.role == role)
-                        && c.text.to_lowercase().contains(phrase)
-                })
-            } else {
-                concl_low.contains(phrase)
-            };
-            let mut bonus = 1.0;
-            if title_low.contains(phrase) {
-                bonus += 0.60;
-            } else if in_prompt || in_conclusion {
-                bonus += 0.25;
-            }
-            if !scoring_terms.is_empty()
-                && scoring_terms.iter().all(|t| {
-                    [&title_low, &prompts_low, &concl_low, &tags_low]
+    let score = |s: rank::Input<'_>| {
+        let (doc_id, canonical_id, source_cwd, end) = s.metadata();
+        let candidate = &cand_map[&doc_id];
+        let title_low = s.title();
+        let prompts_low = std::cell::LazyCell::new(|| s.prompts());
+        let concl_low = std::cell::LazyCell::new(|| s.conclusions());
+        let tags_low = std::cell::LazyCell::new(|| s.tags());
+        let in_title = title_low.contains(phrase);
+        let check_body = !in_title || literal || preferred.is_some();
+        let in_prompt =
+            check_body && opts.role != Some(Role::Assistant) && prompts_low.contains(phrase);
+        let in_summary = in_prompt
+            || (check_body
+                && if let Some(role) = opts.role {
+                    s.original()
+                        .expect("role queries use full sessions")
+                        .conclusions
                         .iter()
-                        .any(|field| field.contains(t.as_str()))
-                })
-            {
-                bonus += 0.35;
-            }
-
-            let cwd = bindings.get(&s.canonical_id).unwrap_or(&s.cwd);
-            let cwd_boost = if workspace.exact(cwd) { 1.15 } else { 1.0 };
-
-            let age_days = ((ref_ts - s.end).max(0.0)) / 86400.0;
-            let recency_boost = 1.0 + 0.35 * (-age_days / 90.0).exp();
-
-            // Never move a page-dependent substring fallback ahead of a
-            // previously shown hit. Mixed prompt matches are always probed.
-            let in_tail = opts.role != Some(Role::Prompt)
-                && (literal || preferred.is_some())
-                && s.asst_tail
-                    .iter()
-                    .any(|a| a.to_lowercase().contains(phrase));
-            let stable = candidate.tier > 1 || no_fts || opts.role.is_some();
-            let exact_phrase = if mixed && in_prompt {
-                true
-            } else if literal && stable && candidate.symbols >= required_symbols {
-                in_prompt || in_conclusion || in_tail
-            } else {
-                false
-            };
-            scored.push(Ranked {
-                doc_id: s.doc_id,
-                end: s.end,
-                literal: exact_phrase,
-                update: if stable && preferred == Some(Role::Prompt) {
-                    context::latest_update(&s, &groups, &raw_low)
+                        .any(|c| {
+                            c.origin.is_some_and(|o| o.role == role)
+                                && c.text.to_lowercase().contains(phrase)
+                        })
                 } else {
-                    None
-                },
-                speaker_match: stable
-                    && match preferred {
-                        Some(Role::Prompt) => in_prompt,
-                        Some(Role::Assistant) => in_tail,
-                        None => false,
-                    },
-                canonical_id: s.canonical_id,
-                symbols: candidate.symbols,
-                coverage: focus_score(candidate, &groups, &title_low, &concl_low),
-                tier: candidate.tier,
-                score: candidate.bm25 * bonus * recency_boost * cwd_boost,
-                bm25: candidate.bm25,
-                recency: (recency_boost * 100.0).round() / 100.0,
-                cwd: cwd_boost,
+                    concl_low.contains(phrase)
+                });
+        let mut bonus = 1.0;
+        if in_title {
+            bonus += TITLE_BONUS;
+        } else if in_summary {
+            bonus += SUMMARY_BONUS;
+        }
+        if !scoring_terms.is_empty()
+            && scoring_terms.iter().all(|t| {
+                title_low.contains(t.as_str())
+                    || prompts_low.contains(t.as_str())
+                    || concl_low.contains(t.as_str())
+                    || tags_low.contains(t.as_str())
+            })
+        {
+            bonus += TERMS_BONUS;
+        }
+
+        let cwd = bindings.get(canonical_id).unwrap_or(source_cwd);
+        let cwd_boost = if workspace.exact(cwd) { 1.15 } else { 1.0 };
+
+        let recency_boost = recency_boost(ref_ts, end);
+
+        // Never move a page-dependent substring fallback ahead of a
+        // previously shown hit. Mixed prompt matches are always probed.
+        let in_tail = opts.role != Some(Role::Prompt)
+            && (preferred == Some(Role::Assistant) || (literal && !in_summary))
+            && s.original().is_some_and(|full| {
+                full.asst_tail
+                    .iter()
+                    .any(|a| a.to_lowercase().contains(phrase))
             });
+        let stable = candidate.tier > 1 || no_fts || opts.role.is_some();
+        let exact_phrase = if mixed && in_prompt {
+            true
+        } else if literal && stable && candidate.symbols >= required_symbols {
+            in_summary || in_tail
+        } else {
+            false
+        };
+        Ranked {
+            doc_id,
+            end,
+            literal: exact_phrase,
+            update: if stable && preferred == Some(Role::Prompt) {
+                context::latest_update(
+                    s.original().expect("speaker queries use full sessions"),
+                    &groups,
+                    &raw_low,
+                )
+            } else {
+                None
+            },
+            speaker_match: stable
+                && match preferred {
+                    Some(Role::Prompt) => in_prompt,
+                    Some(Role::Assistant) => in_tail,
+                    None => false,
+                },
+            canonical_id: canonical_id.to_owned(),
+            symbols: candidate.symbols,
+            coverage: focus_score(candidate, &groups, &title_low, || &concl_low),
+            tier: candidate.tier,
+            score: candidate.bm25 * bonus * recency_boost * cwd_boost,
+            bm25: candidate.bm25,
+            recency: (recency_boost * 100.0).round() / 100.0,
+            cwd: cwd_boost,
         }
-    }
-    // A complete quote in the indexed samples already gives the default
-    // search a reliable lead. With a speaker preference verify that role.
-    // A speaker question can contain just one technical name. The indexed
-    // assistant samples omit the middle of long replies; verify those names
-    // in the same bounded shortlist as multi-word quotations.
-    let speaker_symbol = speaker.is_some() && required_symbols > 0;
-    let verified = if (literal || speaker_symbol)
-        && !no_fts
-        && (preferred.is_some() || !scored.iter().any(|r| r.literal))
-    {
-        let positions = quote::verify(
-            &db,
-            &filters,
-            &tokenizer,
-            &raw_low,
-            preferred.unwrap_or(Role::Assistant),
-        )?;
-        for candidate in &mut scored {
-            if candidate.tier > 1 && positions.contains_key(&candidate.doc_id) {
-                candidate.literal = literal;
-                candidate.speaker_match = preferred.is_some();
-            }
-        }
-        positions
-    } else {
-        HashMap::new()
     };
-    scored.sort_unstable_by(|a, b| {
+
+    // Role selection requires individual turns. For ordinary queries the
+    // projection can skip assistant previews only on a proven literal miss.
+    let projected =
+        (preferred.is_none() && !phrase.is_empty()).then_some(if literal { phrase } else { "" });
+    let compare = |a: &Ranked, b: &Ranked| {
         b.literal
             .cmp(&a.literal)
             .then_with(|| b.speaker_match.cmp(&a.speaker_match))
@@ -924,7 +1185,121 @@ fn search(
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| b.end.total_cmp(&a.end))
             .then_with(|| a.canonical_id.cmp(&b.canonical_id))
-    });
+    };
+    // Only these queries have no role boost, no workspace boost and a
+    // coverage key determined entirely by postings. Longer questions
+    // require title and within-conclusion evidence for that key.
+    let plan = if preferred.is_none()
+        && keyword_search
+        && !mixed
+        && groups.len() <= 2
+        && keep <= 128
+        && cand_map.len() >= rank::bounds::MIN_CANDIDATES
+        && matches!(workspace, Workspace::All)
+        && read_lock.is_held()
+        && !need_fallback
+    {
+        rank::bounds::plan(
+            &db,
+            &doc_ids,
+            &cand_map,
+            (phrase, scoring_terms),
+            literal,
+            ref_ts,
+            keep,
+        )
+        .unwrap_or(None)
+    } else {
+        None
+    };
+    let mut scored = Vec::with_capacity(plan.as_ref().map_or(cand_map.len(), |p| p.first.len()));
+    let partial = plan.is_some();
+    let read = |ids: &[i64], out: &mut Vec<_>| {
+        rank::score_all(&db, kb_root, &read_lock, ids, projected, score, out)
+    };
+    let single_batch = if let Some(plan) = plan {
+        read(&plan.first, &mut scored)?;
+        if scored.len() >= keep {
+            let (_, kth, _) = scored.select_nth_unstable_by(keep - 1, compare);
+            let rest = plan.rest(
+                (kth.literal, kth.symbols, kth.coverage, kth.tier),
+                kth.score,
+            );
+            if !rest.is_empty() {
+                read(&rest, &mut scored)?;
+            }
+        } else {
+            scored.clear();
+            read(&doc_ids, &mut scored)?;
+        }
+        None
+    } else {
+        read(&doc_ids, &mut scored)?
+    };
+    // A complete quote in the indexed samples already gives the default
+    // search a reliable lead. With a speaker preference verify that role.
+    // A speaker question can contain just one technical name. The indexed
+    // assistant samples omit the middle of long replies; verify those names
+    // in the same bounded shortlist as multi-word quotations.
+    let speaker_symbol = speaker.is_some() && required_symbols > 0;
+    let verified = if (literal || speaker_symbol)
+        && !no_fts
+        && (preferred.is_some() || !scored.iter().any(|r| r.literal))
+    {
+        // Only the default assistant verification can use this proof.
+        // Speaker preferences and unguarded readers retain the full path.
+        let skip = preferred.is_none()
+            && partial
+            && read_lock.is_held()
+            && substring::blocks::no_answer_phrase(&db, &raw_low).unwrap_or(false);
+        let positions = if skip {
+            HashMap::new()
+        } else {
+            quote::verify(
+                &db,
+                &filters,
+                &tokenizer,
+                &raw_low,
+                preferred.unwrap_or(Role::Assistant),
+                if partial { doc_ids.len() } else { scored.len() },
+            )?
+        };
+        // A quote verified in a long source can promote a row even when
+        // the indexed samples ruled out a literal match. Restore any such
+        // row before assigning its quote position and final score.
+        if partial && !positions.is_empty() {
+            let missing: Vec<_> = positions
+                .keys()
+                .copied()
+                .filter(|id| cand_map.contains_key(id) && !scored.iter().any(|r| r.doc_id == *id))
+                .collect();
+            if !missing.is_empty() {
+                read(&missing, &mut scored)?;
+            }
+        }
+        for candidate in &mut scored {
+            if candidate.tier > 1 && positions.contains_key(&candidate.doc_id) {
+                candidate.literal = literal;
+                candidate.speaker_match = preferred.is_some();
+            }
+        }
+        positions
+    } else {
+        HashMap::new()
+    };
+    // With only FTS hits and no role filter, the choice and question
+    // rerankers only inspect the first six or eight hits. Select the whole
+    // requested prefix, including those hits and a pagination lookahead.
+    // All surviving candidates have been validated and scored. The unique
+    // canonical ID breaks ties, so selection cannot split an equal group.
+    if scored.len() > keep.saturating_mul(2)
+        && opts.role.is_none()
+        && scored.iter().all(|r| r.tier > 1)
+    {
+        scored.select_nth_unstable_by(keep, compare);
+        scored.truncate(keep);
+    }
+    scored.sort_unstable_by(compare);
 
     let terms = collect_search_terms(&raw_low, &primary_terms, &synonym_terms);
     if keyword_search
@@ -988,19 +1363,18 @@ fn search(
         }
         scored = accepted;
     }
-    let pool = match mode {
-        SearchMode::Context => 8,
-        SearchMode::Decisions(_) => 24,
-        SearchMode::Search | SearchMode::Preview => limit,
-    };
     let has_more = scored.len() > offset.saturating_add(pool);
     let mut page = scored
         .into_iter()
         .skip(offset)
         .take(pool)
         .collect::<Vec<_>>();
-    let ids = page.iter().map(|r| r.doc_id).collect::<Vec<_>>();
-    let mut sessions = db.load_sessions_by_doc_ids(&ids)?;
+    let mut sessions = if let Some(rows) = single_batch {
+        rows
+    } else {
+        let ids = page.iter().map(|r| r.doc_id).collect::<Vec<_>>();
+        db.load_sessions_by_doc_ids(&ids)?
+    };
     if matches!(mode, SearchMode::Context) {
         // Consider a correction just outside a small context limit, without
         // loading extra transcripts or changing the public search ordering.

@@ -455,196 +455,74 @@ fn handle_rpc_inner(
     }
 }
 
-fn tool_definitions() -> Value {
-    let kinds = recall::DecisionKind::ALL;
-    let measure = json!({"type":"boolean","description":"Estimates in _meta.engram"});
-    let known = json!({"type":"string","description":"Fingerprint of retained text"});
-    let project = json!({"type":"string","minLength":1,"description":"Absolute path or alias"});
-    let role = json!({"type":"string","enum":[Role::Prompt, Role::Assistant]});
-    let since = json!({"type":"string","description":"e.g. 30d or YYYY-MM-DD"});
-    let gate = json!({
-        "type":"boolean","default":false,"description":"Bypass dormancy only on explicit user request"
-    });
-    let cursor = json!({
-        "type":"string","minLength":1,"description":"Copy exactly. Only max_tokens may change."
-    });
-    json!([
-        {
-            "name": "engram_status",
-            "description": "Check gate, index health and sources.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
+fn tool_definitions() -> &'static Value {
+    use std::sync::LazyLock;
+
+    // Local references share repeated property definitions in the bundled
+    // template. MCP clients still receive complete, self-contained schemas.
+    fn expand(value: &mut Value, defs: &Value) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(reference) = fields.get("$ref") {
+                    assert_eq!(fields.len(), 1, "MCP schema references must stand alone");
+                    let name = reference
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("#/$defs/"))
+                        .expect("expected a local MCP schema reference");
+                    *value = defs
+                        .get(name)
+                        .expect("missing MCP schema definition")
+                        .clone();
+                } else {
+                    for field in fields.values_mut() {
+                        expand(field, defs);
+                    }
+                }
             }
-        },
-        {
-            "name": "engram_refresh",
-            "description": "Incrementally update local index and wiki.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "force": { "type": "boolean", "description": "Rebuild everything" }
-                },
-                "additionalProperties": false
+            Value::Array(items) => {
+                for item in items {
+                    expand(item, defs);
+                }
             }
-        },
-        {
-            "name":"engram_recall",
-            "description":"Start here for one project. Omit query to resume. Memory and resume fold rules linked to unchanged files. This does not verify test results. Role requires a query and auto or search intent.",
-            "annotations":{"readOnlyHint":true},
-            "inputSchema":{"type":"object","properties":{
-                "cwd":project,"measure":measure,"if_known":known,
-                "query":{"type":"string","maxLength":512},
-                "role":role,
-                "intent":{"type":"string","enum":["auto","resume","decisions","inbox","search","memory"],"default":"auto"},
-                "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"description":"Default 1200, decisions 2000"},
-                "force_gate":gate
-            },"required":["cwd"],"additionalProperties":false}
-        },
-        {
-            "name": "engram_search",
-            "description": "Search messages. Omit cwd for cross-project search. Reuse query and filters when paging.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "minLength": 1 },
-                    "role": role,
-                    "since": since,
-                    "agent": { "type": "string", "description": "Client name" },
-                    "cwd": { "type": "string", "description": "Workspace path, segment or alias" },
-                    "tag": { "type": "string", "description": "Exact topic or entity" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 500, "default": 0 },
-                    "use_synonyms": { "type": "boolean", "default": true },
-                    "force_gate": gate
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "engram_context",
-            "description": "Resume from recent or matching project sessions with sources.",
-            "inputSchema": {
-                "type":"object",
-                "properties": {
-                    "cwd":project,"measure":measure,"if_known":known,
-                    "query":{"type":"string"},
-                    "since":since,
-                    "agent":{"type":"string"},
-                    "brief":{"type":"boolean","default":false,"description":"Group evidence, omit matching enforced rules and check local Git and manifests"},
-                    "limit":{"type":"integer","minimum":1,"maximum":8,"default":3},
-                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000,"default":1200},
-                    "force_gate":gate
-                },
-                "required":["cwd"], "additionalProperties":false
-            }
-        },
-        {
-            "name": "engram_decisions",
-            "description": "Trace project history. Verify claims. Choose at most one of status, overview, kind or kinds.",
-            "annotations": {"readOnlyHint":true},
-            "inputSchema": {
-                "type":"object",
-                "properties": {
-                    "cwd":project,
-                    "query":{"type":"string","minLength":1},
-                    "since":since,
-                    "before":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"Before local midnight. Excludes status."},
-                    "agent":{"type":"string"},
-                    "deep":{"type":"boolean","default":false,"description":"Raises defaults from 6 sessions/2000 tokens to 12/6000"},
-                    "status":{"type":"boolean","default":false,"description":"Last reported status per item"},
-                    "overview":{"type":"boolean","default":false,"description":"Counts by kind. No cursor."},
-                    "by_day":{"type":"boolean","default":false,"description":"Group by local date. Requires overview."},
-                    "kind":{"type":"string","enum":kinds},
-                    "kinds":{"type":"array","minItems":1,"items":{"type":"string","enum":kinds},"description":"Match any selected kind"},
-                    "cursor":cursor,
-                    "limit":{"type":"integer","minimum":1,"maximum":12},
-                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000},
-                    "force_gate":gate
-                },
-                "required":["cwd","query"], "additionalProperties":false
-            }
-        },
-        {
-            "name": "engram_inbox",
-            "description": "Review project follow-ups and marks. Verify status. Choose at most one of compact, summary or item.",
-            "annotations": {"readOnlyHint":true},
-            "inputSchema": {
-                "type":"object",
-                "properties": {
-                    "cwd":project,
-                    "since":since,
-                    "agent":{"type":"string"},
-                    "state":{"type":"string","enum":["pending","changed","reported_done","uncertain","verified","decided"]},
-                    "query":{"type":"string","minLength":1,"maxLength":128,"description":"Single-line literal phrase, case insensitive. Term modes split on whitespace within one statement."},
-                    "all_terms":{"type":"boolean","default":false,"description":"All terms in any order. Requires query."},
-                    "any_term":{"type":"boolean","default":false,"description":"Only on explicit user request, never as fallback. Requires query, excludes all_terms."},
-                    "view":{"type":"string","enum":["active","marked","review","all","changes"],"description":"Default active, all with item or query. catch_up or reason imply changes and require a CLI checkpoint."},
-                    "item":{"type":"string","pattern":"^i1-[0-9a-f]{24}-[0-9a-f]{24}$","description":"Open history by ID. Keep scope, query and term mode. Drop list cursor."},
-                    "compact":{"type":"boolean","default":false,"description":"Page through previews with IDs"},
-                    "show_ids":{"type":"boolean","default":false},
-                    "summary":{"type":"boolean","default":false,"description":"Counts and priorities. No cursor."},
-                    "catch_up":{"type":"boolean","default":false,"description":"Include older changed sessions using checkpoint fingerprints"},
-                    "reason":{"type":"string","enum":["new_item","new_pending","user_update","updated","due"]},
-                    "deep":{"type":"boolean","default":false,"description":"Raises defaults from 24 sessions/2000 tokens to 64/6000"},
-                    "cursor":cursor,
-                    "limit":{"type":"integer","minimum":1,"maximum":64,"description":"Recent sessions or catch_up batch size"},
-                    "max_tokens":{"type":"integer","minimum":1,"maximum":6000},
-                    "force_gate":gate
-                },
-                "required":["cwd"], "additionalProperties":false
-            }
-        },
-        {
-            "name": "engram_show",
-            "description": "Inspect a redacted session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string", "description": "Session ID, canonical ID or unique prefix" },
-                    "mode": { "type": "string", "enum": ["summary", "conclusions", "full", "timeline"], "description": "Default summary, timeline with at" },
-                    "query": { "type": "string", "description": "Prioritize matches in full or timeline mode" },
-                    "at": { "type": "string", "minLength": 1, "description": "Copy reference verbatim. Timeline only, omit query." },
-                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 6000, "default": 1500 },
-                    "force_gate": gate
-                },
-                "required": ["session_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "engram_read_topic",
-            "description": "Read a wiki page by topic name or slug.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "topic": { "type": "string", "minLength": 1 },
-                    "filter_query": { "type": "string", "description": "Keywords for either/grep pages" },
-                    "force_full": { "type": "boolean", "description": "Full page only on explicit user request" },
-                    "max_tokens": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 3000 },
-                    "force_gate": gate
-                },
-                "required": ["topic"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "engram_related",
-            "description": "Find related topics, entities and shared sessions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entity": { "type": "string", "minLength": 1 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-                    "force_gate": gate
-                },
-                "required": ["entity"],
-                "additionalProperties": false
-            }
+            _ => {}
         }
-    ])
+    }
+
+    static TOOLS: LazyLock<Value> = LazyLock::new(|| {
+        let mut catalog: Value = serde_json::from_str(include_str!("mcp/tools.json"))
+            .expect("invalid bundled MCP tool catalog");
+        let defs = &mut catalog["$defs"];
+        defs["role"]["enum"] = json!([Role::Prompt, Role::Assistant]);
+        defs["kind"]["enum"] = json!(recall::DecisionKind::ALL);
+        let mut tools = catalog["tools"].take();
+        expand(&mut tools, &catalog["$defs"]);
+        tools
+    });
+    &TOOLS
+}
+
+#[test]
+fn tool_schemas_are_expanded_and_use_the_runtime_enums() {
+    let tools = tool_definitions();
+    let wire = tools.to_string();
+    assert!(!wire.contains("\"$ref\"") && !wire.contains("\"$defs\""));
+    let properties = |name: &str| {
+        &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["inputSchema"]["properties"]
+    };
+    for name in ["engram_recall", "engram_search"] {
+        assert_eq!(
+            properties(name)["role"]["enum"],
+            json!([Role::Prompt, Role::Assistant])
+        );
+    }
+    let decisions = properties("engram_decisions");
+    assert_eq!(decisions["kind"]["enum"], json!(recall::DecisionKind::ALL));
+    assert_eq!(decisions["kinds"]["items"], decisions["kind"]);
 }
 
 fn validate_allowed_keys(args: &Value, allowed: &[&str]) -> std::result::Result<(), RpcError> {
@@ -1119,7 +997,7 @@ fn dispatch_tool(
             let use_synonyms = opt_bool(args, "use_synonyms", true)?;
             let force_gate = opt_bool(args, "force_gate", false)?;
 
-            let _gate = match mcp_gate_guard(
+            let gate = match mcp_gate_guard(
                 cfg,
                 kb_root,
                 force_gate,
@@ -1150,9 +1028,10 @@ fn dispatch_tool(
                 );
             }
             let t0 = Instant::now();
-            match recall::search_page(cfg, kb_root, &opts) {
+            let (page, snapshot) = recall::search_page_with_snapshot(cfg, kb_root, &opts, &gate);
+            match page {
                 Ok(page) => {
-                    let snapshot = match recall::IndexSnapshot::read(cfg, kb_root) {
+                    let snapshot = match snapshot {
                         Ok(value) => value,
                         Err(e) => return Ok(text_err(format!("snapshot failed: {e}"))),
                     };

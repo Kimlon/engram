@@ -106,6 +106,48 @@ fn history(report: &Value, state: &str, expected: &[&str]) {
 }
 
 #[test]
+fn fresh_span_index_matches_database_backfill_for_duplicate_sources() {
+    let archive = Archive::build(1, |root| {
+        session(root, "same", CWD, START, CHECK, "旧版仍需验证。");
+        let original = root.join("codex/rollout-same.jsonl");
+        fs::rename(&original, root.join("codex/rollout-duplicate.jsonl")).unwrap();
+        session(
+            root,
+            "same",
+            CWD,
+            START,
+            CHECK,
+            &"最终决定切换到新版本。已更新启动流程，仍需验证。\n".repeat(4),
+        );
+    });
+    let kb = archive.dir.path().join("kb");
+    let read = || {
+        let db = engram::db::Database::open_readonly(&kb).unwrap();
+        assert_eq!(db.load_all_source_records().unwrap().len(), 2);
+        let sessions = db.load_all_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].source_path.ends_with("rollout-same.jsonl"));
+        db.conn
+            .query_row("SELECT checksum, spans FROM inbox_spans", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+    };
+    let inserted = read();
+    let ranges: Vec<Vec<Value>> = serde_json::from_str(&inserted.1).unwrap();
+    assert!(ranges.iter().flatten().count() >= 4);
+    engram::db::Database::open(&kb)
+        .unwrap()
+        .set_meta("inbox_spans_version", "old")
+        .unwrap();
+    let summary = run_build(&archive.cfg, &kb, &BuildOptions::default()).unwrap();
+    assert_eq!(summary.files_parsed, 0);
+    assert_eq!(read(), inserted);
+    archive.cli(&["build", "--force", "--json"]);
+    assert_eq!(read(), inserted);
+}
+
+#[test]
 fn default_inbox_hides_verified_work_but_keeps_reopened_and_corrected_items() {
     let a = Archive::build(1, |root| {
         session(

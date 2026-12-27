@@ -1,0 +1,49 @@
+$ cargo test --locked --lib --test staging --test inbox --test source_signatures --test quality
+mutate snapshots
+files src/builder.rs, src/tokenizer/dictionary.rs, src/recall/substring/blocks.rs, src/recall/decisions/inbox/spans.rs, src/redact.rs, src/recall.rs, src/adapters.rs, src/db.rs, src/tokenizer.rs
+planted 34 edits from the list you wrote.
+killed    34. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     34 of 34 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/builder.rs:418  edit: Publish a whole month even if the directory contains an unregistered file.. exit 101
+  killed    src/tokenizer/dictionary.rs:298  edit: Alter decoded frequencies without changing the compressed input.. exit 101
+  killed    src/recall/substring/blocks.rs:527  edit: Treat a damaged mask as proof of absence.. exit 101
+  killed    src/recall/decisions/inbox/spans.rs:50  edit: Rebase a repeated statement to an empty range.. exit 101
+  killed    src/redact.rs:160  edit: Leave the boundary-sensitive auth and URI patterns out of the negative filter.. exit 101
+  killed    src/recall.rs:1300  edit: Omit the last ranked hit on a page with a nonzero offset.. exit 101
+  killed    src/adapters.rs:3124  edit: Use byte ordering even when a nested path changes component order.. exit 101
+  killed    src/db.rs:2421  edit: Treat the first component of a double-slash Unix path as a URI authority.. exit 101
+  killed    src/db.rs:337  edit: Use an immutable reader while a live WAL contains newer committed metadata.. exit 101
+  killed    src/db.rs:1189  edit: Commit a live batch before checking that all snapshots were published.. exit 101
+  killed    src/builder.rs:875  edit: Omit raw diagnostic messages from the short-log secret pass.. exit 101
+  killed    src/db.rs:1053  edit: Keep a stale checkpoint when a second record replaces the same path.. exit 101
+  killed    src/recall/substring/blocks.rs:209  edit: Discard fields larger than the substring queue.. exit 101
+  killed    src/builder.rs:3638  edit: Count different spellings of one term as multiple documents.. exit 101
+  killed    src/builder.rs:1942  edit: Ignore a missing snapshot on the zero-change shortcut.. exit 101
+  killed    src/db.rs:186  edit: Miss the threshold for page-size selection on an empty archive.. exit 101
+  killed    src/db.rs:2181  edit: Shift the recorded end of middle fragments by one character.. exit 101
+  killed    src/recall/decisions/inbox/spans.rs:45  edit: Treat unrelated intervening statements as part of a cached classification.. exit 101
+  killed    src/recall/decisions/inbox/spans.rs:138  edit: Accept a prefix even if its text or role changed.. exit 101
+  killed    src/redact.rs:184  edit: Omit an entire Chinese spelling from cold redaction.. exit 101
+  killed    src/builder.rs:3488  edit: Use stale topic assignments in place of the retained sessions on a bulk update.. exit 101
+  killed    src/recall/decisions/inbox/spans.rs:57  edit: Use assistant classification for a prompt with identical text.. exit 101
+  killed    src/recall.rs:806  edit: Forget pending changes while concurrent query results are assembled.. exit 101
+  killed    src/builder.rs:194  edit: Allow an ordinary refresh to follow an existing month symlink.. exit 101
+  killed    src/builder.rs:356  edit: Check stage names without verifying entry types.. exit 101
+  killed    src/builder.rs:360  edit: Ignore missing files when validating a whole month.. exit 101
+  killed    src/builder.rs:479  edit: Reuse a corrupt snapshot with the expected byte length.. exit 101
+  killed    src/builder.rs:479  edit: Discard all unchanged raw files when a rebuild publishes.. exit 101
+  killed    src/builder.rs:514  edit: Trust only length during the final pre-publication check.. exit 101
+  killed    src/builder.rs:336  edit: Delete managed names through an obsolete month symlink.. exit 101
+  killed    src/builder.rs:554  edit: Accept an archive after a retained file changed during backup.. exit 101
+  killed    src/tokenizer.rs:940  edit: Truncate a valid 41-byte identifier.. exit 101
+  killed    src/tokenizer.rs:552  edit: Lose one copy of term positions in repeated lines.. exit 101
+  killed    src/builder.rs:321  edit: Allow an older generation to change a published snapshot through another hard link.. exit 101

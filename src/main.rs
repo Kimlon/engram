@@ -1023,7 +1023,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if max_tokens == 0 {
                 bail!("--max-tokens must be >= 1");
             }
-            let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &["hits"])? {
+            let gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json, &["hits"])? {
                 ControlFlow::Continue(lock) => lock,
                 ControlFlow::Break(code) => return Ok(code),
             };
@@ -1051,8 +1051,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let t0 = Instant::now();
-            let page = recall::search_page(&cfg, &kb_root, &opts)?;
-            let snapshot = recall::IndexSnapshot::read(&cfg, &kb_root)?;
+            let (page, snapshot) = recall::search_page_with_snapshot(&cfg, &kb_root, &opts, &gate);
+            let (page, snapshot) = (page?, snapshot?);
             let elapsed = t0.elapsed().as_millis();
             if json {
                 writeln_stdout(&serde_json::to_string_pretty(&serde_json::json!({
@@ -1755,6 +1755,8 @@ impl Drop for TempDirGuard {
 }
 
 fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
+    use std::time::Duration;
+
     const MIDDLE_NEEDLE: &str = "ENGRAM_BENCH_MIDDLE_ANCHOR_V120";
 
     if n_sessions == 0 {
@@ -1807,6 +1809,7 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         ),
     ];
 
+    let generation_started = Instant::now();
     let anchor = format!("定位标记 {MIDDLE_NEEDLE} 已写入校验段。");
     let long_session = n_sessions / 2;
     for i in 0..n_sessions {
@@ -1857,6 +1860,7 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         let body = format!("{line1}\n{line2}\n{line3}\n");
         fs::write(src_dir.join(format!("rollout-{sid}.jsonl")), body)?;
     }
+    let generation_time = generation_started.elapsed();
 
     let cfg = Config {
         kb_root: kb_dir.to_string_lossy().to_string(),
@@ -1868,6 +1872,8 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         ..Config::default()
     };
 
+    // Include setup and teardown outside the builder's internal clock.
+    let cold_started = Instant::now();
     let cold = builder::run_build(
         &cfg,
         &kb_dir,
@@ -1877,7 +1883,9 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
             allow_prune: true,
         },
     )?;
+    let cold_time = cold_started.elapsed();
 
+    let warm_started = Instant::now();
     let warm = builder::run_build(
         &cfg,
         &kb_dir,
@@ -1887,6 +1895,7 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
             allow_prune: false,
         },
     )?;
+    let warm_time = warm_started.elapsed();
 
     let queries = &topics[..n_sessions.min(topics.len())];
     let search = |query: &str, offset, limit| {
@@ -1903,11 +1912,16 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         )
         .map(|(hits, _, _)| hits)
     };
+    // Preserve the original batch average. Time each search separately so
+    // the new totals exclude workspace checks and later quality probes.
+    let mut hit_time = Duration::ZERO;
     let q0 = Instant::now();
     let mut total_hits = 0usize;
     let mut failures = Vec::new();
     for &(topic, _, _, _, query) in queries {
+        let start = Instant::now();
         let hits = search(query, 0, 5)?;
+        hit_time += start.elapsed();
         let expected_cwd = format!("/workspace/{topic}-service");
         if !hits.iter().any(|hit| hit.cwd == expected_cwd) {
             failures.push(format!("Top-5 未找到 {query} 的预期工作区 {expected_cwd}"));
@@ -1920,6 +1934,8 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
     // Query strings deliberately absent from the synthetic dataset. Include
     // scoring and the full substring fallback, outside the Top-5 timing.
     let mut miss_times = [0.0; 2];
+    let mut miss_time = Duration::ZERO;
+    let mut miss_count = 0;
     for (i, q) in [
         "zqmppwcvylruxnsf",
         "zqmppwcvylruxnsf pvqkbujfyxbkam tkmahfxnvgxyz dvvweopxqmnk rrowaplcojcxy itrrmtvoiuwq",
@@ -1931,7 +1947,10 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         for sample in &mut samples {
             let start = Instant::now();
             let hits = search(q, 0, 6)?;
-            *sample = start.elapsed().as_micros();
+            let elapsed = start.elapsed();
+            *sample = elapsed.as_micros();
+            miss_time += elapsed;
+            miss_count += 1;
             if !hits.is_empty() {
                 failures.push("无命中检索返回了无关会话".to_string());
                 break;
@@ -2008,6 +2027,20 @@ fn run_benchmark(n_sessions: usize) -> Result<ExitCode> {
         lint.leak_count,
         lint.files_checked,
         lint.db_rows_checked
+    ))?;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    writeln_stdout(&format!("测试数据生成 {:.3} ms", ms(generation_time)))?;
+    writeln_stdout(&format!(
+        "全量建库耗时 {:.3} ms ｜ 零变更刷新耗时 {:.3} ms",
+        ms(cold_time),
+        ms(warm_time)
+    ))?;
+    writeln_stdout(&format!(
+        "命中检索合计 {:.3} ms（{} 次） ｜ 未命中检索合计 {:.3} ms（{} 次）",
+        ms(hit_time),
+        queries.len(),
+        ms(miss_time),
+        miss_count
     ))?;
 
     for issue in &lint.issues {

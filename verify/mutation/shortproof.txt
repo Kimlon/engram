@@ -1,0 +1,23 @@
+$ cargo test --locked --lib recall::substring:: && cargo test --locked --test quality fresh_substring_blocks
+mutate shortproof
+files src/recall/substring/blocks.rs
+planted 8 edits from the list you wrote.
+killed    8. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     8 of 8 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/recall/substring/blocks.rs:278  edit: Replace the actual winning answers with truncated previews.. exit 101
+  killed    src/recall/substring/blocks.rs:96  edit: Drop the first byte of each ASCII pair.. exit 101
+  killed    src/recall/substring/blocks.rs:96  edit: Lose the final byte of a three-byte query.. exit 101
+  killed    src/recall/substring/blocks.rs:140  edit: Accept a damaged short-term mask after a writer update.. exit 101
+  killed    src/recall/substring/blocks.rs:176  edit: Allow context-sensitive final sigma to prune a decoded quote.. exit 101
+  killed    src/recall/substring/blocks.rs:359  edit: Leave a trusted companion after timeline corruption.. exit 101
+  killed    src/recall/substring/blocks.rs:111  edit: Replace winning answer evidence with a question.. exit 101
+  killed    src/recall/substring/blocks.rs:159  edit: Disable the archive-wide proof by confusing a block key with the union.. exit 101

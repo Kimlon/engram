@@ -1,6 +1,6 @@
 [package]
 name = "engram"
-version = "2.7.1"
+version = "2.7.2"
 edition = "2021"
 rust-version = "1.89"
 description = "Engram — Zero-LLM local conversation memory archive, SQLite FTS5 BM25 recall engine, and MCP server for 15+ AI coding clients"
@@ -22,9 +22,10 @@ clap = { version = "4.5", features = ["derive"] }
 digest-io = "0.1"
 dirs = "7.0"
 hex = "0.4"
-jieba-rs = "0.12"
+memchr = "2"
 rayon = "1.10"
-regex = "1.11"
+# Keep Unicode case folding, word boundaries, digit classes and Han matches.
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl", "unicode-script"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -33,11 +34,53 @@ sha2 = { version = "0.11", default-features = false }
 walkdir = "3.1"
 # ZipIterable bounds entry counts before allocating the ZIP index. Its API requires an exact version.
 zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-zstd = { version = "0.14", default-features = false }
+# Retain legacy frame decoding formerly enabled transitively by jieba-rs.
+zstd = "0.14"
 tempfile = "3.20"
 
+[dev-dependencies]
+# Reference implementation and the upstream model used by the offline packer.
+jieba-rs = "=0.12.1"
+jieba-macros = "=0.12.1"
+
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
+
+# Keep the hot paths optimized for throughput. On arm64, size-oriented C
+# builds of SQLite also changed the last bit of some multi-term BM25 scores.
+[profile.release.package.engram]
+opt-level = "s"
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.release.package.regex-automata]
+opt-level = 2
+
+[profile.release.package.aho-corasick]
+opt-level = 2
+
+[profile.release.package.memchr]
+opt-level = 2
+
+[profile.release.package.serde_json]
+opt-level = 2
+
+[profile.release.package.sha2]
+opt-level = 2
+
+[profile.release.package.rayon]
+opt-level = 2
+
+[profile.release.package.zlib-rs]
+opt-level = 2
+
+# Use the same codecs, models, SQLite settings and unwind behavior as release.
+[profile.compact]
+inherits = "release"
+
+[profile.compact.package.engram]
+opt-level = "z"

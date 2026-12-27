@@ -1,0 +1,24 @@
+$ cargo test --locked --lib --test staging --test source_signatures --test substring_search -- monthly_inventory mixed_incremental bulk_fts permuted_and_overlapping metadata_batches lossy_discovery_paths deferred_size_checks view_batches_keep
+mutate inventory
+files src/db.rs, src/builder.rs, src/adapters.rs
+planted 9 edits from the list you wrote.
+killed    9. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     9 of 9 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/db.rs:2148  edit: Guess a key after an AUTOINCREMENT gap.. exit 101
+  killed    src/db.rs:1177  edit: Ignore temporary triggers redirecting inserted rows.. exit 101
+  killed    src/builder.rs:2701  edit: Publish mixed incrementals in completion order.. exit 101
+  killed    src/builder.rs:667  edit: Treat an incomplete directory as proof for every file.. exit 101
+  killed    src/builder.rs:1536  edit: Visit an overlapping path twice and lose first-owner semantics.. exit 101
+  killed    src/adapters.rs:3090  edit: Stop discovery after the first metadata batch.. exit 101
+  killed    src/builder.rs:1560  edit: Treat every cached name as a fresh signature without checking changed bytes.. exit 101
+  killed    src/db.rs:2678  edit: Reverse the order of equal-timestamp sessions inside one view buffer.. exit 101
+  killed    src/db.rs:2672  edit: Swallow a malformed view field encountered in a worker.. exit 101

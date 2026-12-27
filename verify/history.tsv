@@ -191,3 +191,309 @@ ts	id	event	commit	hash	note	result
 2026-12-25T04:45:29Z	quotes	run	428336a	3f0dace549882d9b	exit 0, 18.8 s	holds
 2026-12-25T04:45:48Z	quotes	sync	428336a	3f0dace549882d9b	Guard conditional predicates and exact version suffixes, recognize completed reversals.	holds
 2026-12-25T04:46:34Z	quotes	mutate	428336a	3f0dace549882d9b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T04:09:48Z	compatibility	run	3e803f2	a7a3122853c41798	exit 0, 53.5 s	holds
+2026-12-26T04:10:41Z	packed	run	3e803f2	7790eaacdcd08adf	exit 0, 11.5 s	holds
+2026-12-26T04:10:53Z	transcripts	run	3e803f2	580ae9d7c8c0006d	exit 0, 2.7 s	holds
+2026-12-26T04:10:56Z	quotes	run	3e803f2	703209125cb398b2	exit 0, 3.7 s	holds
+2026-12-26T04:11:09Z	compatibility	sync	3e803f2	a7a3122853c41798	Reviewed lazy dictionary initialization, ASCII identifier boundaries, borrowed JSON columns, ordered batch indexing and substring fallback. Checked full and incremental synthetic archives with duplicate sources and middle chunks.	holds
+2026-12-26T04:11:09Z	packed	sync	3e803f2	7790eaacdcd08adf	Reviewed new archive winner ordering and exclusions. Existing archives still reconcile compressed replacements before publication.	holds
+2026-12-26T04:11:09Z	transcripts	sync	3e803f2	580ae9d7c8c0006d	Reviewed session resolution, prepared statements and the unchanged full source and chunk transaction order.	holds
+2026-12-26T04:11:09Z	quotes	sync	3e803f2	703209125cb398b2	Reviewed literal and speaker rules, stable ranking, and reuse of at most one batch. Compared 30 result pages against the baseline including 63, 64, 65, 255, 256 and 257 candidates.	holds
+2026-12-26T05:23:42Z	snapshots	add	3e803f2	fe580af7a4c679ce	Staging publishes only the checked files. The offline tokenizer, redaction and query indexes preserve the winning evidence, including on fallback.	unchecked
+2026-12-26T05:25:58Z	snapshots	run	3e803f2	4a2c9cc8cc12c3e3	exit 0, 9.3 s	holds
+2026-12-26T05:26:49Z	snapshots	mutate	3e803f2	4a2c9cc8cc12c3e3	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/snapshots.txt	killed 5 of 5
+2026-12-26T05:44:18Z	snapshots	amend	3e803f2	4562929036ce39c4	was {"property":"Staging publishes only the checked files. The offline tokenizer, redaction and query indexes preserve the winning evidence, including on fallback.","covers":"src/builder.rs,src/db.rs,src/redact.rs,src/tokenizer.rs,src/tokenizer/dictionary.rs,src/tokenizer/format.rs,src/tokenizer/lexicon.rs,src/tokenizer/hmm.rs,src/tokenizer/pos.rs,src/recall/rank.rs,src/recall/substring.rs,src/recall/substring/blocks.rs,src/recall/decisions/inbox/spans.rs","command":"cargo test --locked --lib --test staging --test inbox --test source_signatures --test quality","level":"sampled"} evidence: The new acceptance tests now exercise nested source ordering and the ranked page prefix. Include these paths and each compressed model that the decoder verifies in the same invariant.	unchecked
+2026-12-26T05:47:40Z	snapshots	run	3e803f2	78d3f38aa1625de1	exit 0, 8.8 s	holds
+2026-12-26T05:49:35Z	snapshots	mutate	3e803f2	78d3f38aa1625de1	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/snapshots.txt	killed 7 of 7
+2026-12-26T05:49:40Z	owners	run	3e803f2	10dadef2a725b622	exit 0, 1.1 s	holds
+2026-12-26T05:49:42Z	owners	sync	3e803f2	10dadef2a725b622	Reviewed batched metadata checks, original root precedence, nested path order and packed-source selection. Each signature is read again and companion handling is unchanged.	holds
+2026-12-26T05:49:42Z	quotes	run	3e803f2	6e0062f237ed3487	exit 0, 4.3 s	holds
+2026-12-26T05:49:46Z	quotes	sync	3e803f2	6e0062f237ed3487	Reviewed candidate scoring, streamed row validation, literal quote checks and role filtering before slicing. No change to quote coordinates or page limits.	holds
+2026-12-26T05:49:46Z	compatibility	run	3e803f2	af3a213f48213ea8	exit 0, 35.9 s	holds
+2026-12-26T05:50:22Z	compatibility	sync	3e803f2	af3a213f48213ea8	Reviewed new dictionary assets, retained model and corpus semantics, redaction matching, raw staging and index writes against the original archive format. Legacy reads require no upgrade.	holds
+2026-12-26T05:50:22Z	packed	run	3e803f2	1f325437c35ea695	exit 0, 12.6 s	holds
+2026-12-26T05:50:35Z	packed	sync	3e803f2	1f325437c35ea695	Reviewed ordinary versus compressed Codex ownership, size diagnostics and replacement guards. Parallel discovery still checks current paths and preserves excluded files.	holds
+2026-12-26T05:50:35Z	transcripts	run	3e803f2	a6d8c541388b414d	exit 0, 2.2 s	holds
+2026-12-26T05:50:38Z	transcripts	sync	3e803f2	a6d8c541388b414d	Reviewed adapters, path ordering, inventory, sanitization and winners. Unsupported logs, ZIP entries, companion dependencies and stale-list restats retain their checks.	holds
+2026-12-26T05:50:38Z	snapshots	run	3e803f2	78d3f38aa1625de1	exit 0, 6.8 s	holds
+2026-12-26T05:50:45Z	snapshots	sync	3e803f2	78d3f38aa1625de1	Reviewed raw month validation, trigger invalidation and fallback on damaged data, exact tokenizer reproduction, redaction, statement offsets and streamed scoring.	holds
+2026-12-26T06:04:00Z	snapshots	run	3e803f2	5d96871e04337315	exit 0, 16.6 s	holds
+2026-12-26T06:06:22Z	snapshots	mutate	3e803f2	5d96871e04337315	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/snapshots.txt	killed 9 of 9
+2026-12-26T06:07:10Z	compatibility	run	3e803f2	77e9e21350ec8dbb	exit 0, 20.4 s	holds
+2026-12-26T06:07:30Z	compatibility	sync	3e803f2	77e9e21350ec8dbb	Reviewed URI opening and lock conditions. Double-slash POSIX paths are local, schema and metadata use one checked connection, and live journals select the regular SQLite reader.	holds
+2026-12-26T06:07:31Z	packed	run	3e803f2	1b7caca85b95b09e	exit 0, 9.1 s	holds
+2026-12-26T06:07:40Z	packed	sync	3e803f2	1b7caca85b95b09e	Checked source signatures, journal visibility, and cached metadata reads against packed Codex and reopened-source regression cases.	holds
+2026-12-26T06:07:40Z	transcripts	run	3e803f2	5b826c5c51aaee5e	exit 0, 2.2 s	holds
+2026-12-26T06:07:42Z	transcripts	sync	3e803f2	5b826c5c51aaee5e	Checked revalidation after source discovery and the bounded lint worker pool. Source priority, limits and leak reporting are unchanged.	holds
+2026-12-26T06:07:42Z	snapshots	run	3e803f2	5d96871e04337315	exit 0, 4.7 s	holds
+2026-12-26T06:07:47Z	snapshots	sync	3e803f2	5d96871e04337315	Reviewed current-reader schema failures, live WAL checks, quiet reads and the double-slash path regression. Reran segmented dictionary, rank, staging and signatures tests.	holds
+2026-12-26T07:02:11Z	ranking	add	3e803f2	abeffa052a466bc5	A search summary can replace full scoring only for the same intact, unchanged document. Damaged, missing or ambiguous projections fall back to exact session reads.	unchecked
+2026-12-26T07:02:37Z	interfaces	add	3e803f2	e04c60cbee015518	The benchmark reports generation, build and lookup intervals separately. Public tool schemas remain self-contained and use the runtime enums, search defaults and opt-in gates.	unchecked
+2026-12-26T07:02:43Z	ranking	run	3e803f2	abeffa052a466bc5	exit 0, 3.9 s	holds
+2026-12-26T07:02:47Z	interfaces	run	3e803f2	e04c60cbee015518	exit 0, 3 s	holds
+2026-12-26T07:04:43Z	ranking	mutate	3e803f2	abeffa052a466bc5	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/ranking.txt	killed 4 of 4
+2026-12-26T07:05:25Z	interfaces	mutate	3e803f2	e04c60cbee015518	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/interfaces.txt	killed 4 of 4
+2026-12-26T07:08:29Z	models	add	3e803f2	60b1140eaca5505c	The pinned upstream sources regenerate each embedded lexicon, part-of-speech image and hidden Markov model byte for byte.	unchecked
+2026-12-26T07:09:30Z	models	run	3e803f2	60b1140eaca5505c	exit 0, 2 s	holds
+2026-12-26T07:10:09Z	models	mutate	3e803f2	60b1140eaca5505c	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/models.txt	killed 3 of 3
+2026-12-26T08:02:00Z	ranking	run	3e803f2	08b2e065bd733b15	exit 0, 1.9 s	holds
+2026-12-26T08:03:05Z	ranking	mutate	3e803f2	08b2e065bd733b15	killed 11, survived 0, invalid 0. 11 planted. Report in verify/mutation/ranking.txt	killed 11 of 11
+2026-12-26T08:03:05Z	ranking	sync	3e803f2	08b2e065bd733b15	Reviewed candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows and mixed-version invalidation.	holds
+2026-12-26T08:03:05Z	snapshots	run	3e803f2	c036cc001f95a777	exit 0, 7.1 s	holds
+2026-12-26T08:06:00Z	snapshots	mutate	3e803f2	c036cc001f95a777	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/snapshots.txt	killed 16 of 16
+2026-12-26T08:06:00Z	snapshots	sync	3e803f2	c036cc001f95a777	Reviewed the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback.	holds
+2026-12-26T08:06:00Z	answer	run	3e803f2	78d4645b0c2d4947	exit 0, 1 s	holds
+2026-12-26T08:06:47Z	answer	mutate	3e803f2	78d4645b0c2d4947	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/answer.txt	killed 1 of 1
+2026-12-26T08:06:47Z	answer	sync	3e803f2	78d4645b0c2d4947	Reviewed answer fingerprint matching and project suppression, unaffected by search projection and stage publication.	holds
+2026-12-26T08:06:48Z	owners	run	3e803f2	2278e9788dfe2595	exit 0, 3.7 s	holds
+2026-12-26T08:07:36Z	owners	mutate	3e803f2	2278e9788dfe2595	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/owners.txt	killed 1 of 1
+2026-12-26T08:07:36Z	owners	sync	3e803f2	2278e9788dfe2595	Reviewed first source precedence, re-statting and workspace hints during concurrent discovery and validation.	holds
+2026-12-26T08:07:36Z	net	run	3e803f2	0f6e609c95ecaa10	exit 0, 2.6 s	holds
+2026-12-26T08:08:26Z	net	mutate	3e803f2	0f6e609c95ecaa10	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/net.txt	killed 1 of 1
+2026-12-26T08:08:26Z	net	sync	3e803f2	0f6e609c95ecaa10	Reviewed whole-call accounting and duplicate evidence IDs across replay, retrieval still charges every input.	holds
+2026-12-26T08:08:26Z	quotes	run	3e803f2	82a1779fe41e8c29	exit 0, 1.6 s	holds
+2026-12-26T08:09:24Z	quotes	mutate	3e803f2	82a1779fe41e8c29	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T08:09:24Z	quotes	sync	3e803f2	82a1779fe41e8c29	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-26T08:09:24Z	bundle	run	3e803f2	1b56db0a10ef5ad5	exit 0, 1 s	holds
+2026-12-26T08:10:05Z	bundle	mutate	3e803f2	1b56db0a10ef5ad5	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bundle.txt	killed 1 of 1
+2026-12-26T08:10:05Z	bundle	sync	3e803f2	1b56db0a10ef5ad5	Reviewed the embedded instructions, updated bench help, MCP schemas and reference mismatch reporting.	holds
+2026-12-26T08:10:05Z	compatibility	run	3e803f2	0c94b5fb722f414b	exit 0, 19.4 s	holds
+2026-12-26T08:11:48Z	compatibility	mutate	3e803f2	0c94b5fb722f414b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/compatibility.txt	killed 1 of 1
+2026-12-26T08:11:48Z	compatibility	sync	3e803f2	0c94b5fb722f414b	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-26T08:11:48Z	packed	run	3e803f2	38031895036698d5	exit 0, 8.3 s	holds
+2026-12-26T08:13:05Z	packed	mutate	3e803f2	38031895036698d5	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/packed.txt	killed 2 of 2
+2026-12-26T08:13:05Z	packed	sync	3e803f2	38031895036698d5	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks.	holds
+2026-12-26T08:13:05Z	transcripts	run	3e803f2	1660123394333ffe	exit 0, 7.9 s	holds
+2026-12-26T08:14:05Z	transcripts	mutate	3e803f2	1660123394333ffe	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-26T08:14:05Z	transcripts	sync	3e803f2	1660123394333ffe	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-26T08:49:00Z	interfaces	run	3e803f2	8d6783a4b9a83136	exit 0, 6.2 s	holds
+2026-12-26T08:49:48Z	interfaces	mutate	3e803f2	8d6783a4b9a83136	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/interfaces.txt	killed 4 of 4
+2026-12-26T08:49:48Z	interfaces	sync	3e803f2	8d6783a4b9a83136	Reviewed generation, full and unchanged build boundaries, hit and miss counters, gate policy, all tool schemas and error labels.	holds
+2026-12-26T08:49:48Z	ranking	run	3e803f2	7e745243ed2c4ebb	exit 0, 1.9 s	holds
+2026-12-26T08:50:42Z	ranking	mutate	3e803f2	7e745243ed2c4ebb	killed 11, survived 0, invalid 0. 11 planted. Report in verify/mutation/ranking.txt	killed 11 of 11
+2026-12-26T08:50:42Z	ranking	sync	3e803f2	7e745243ed2c4ebb	Reviewed candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows and mixed-version invalidation.	holds
+2026-12-26T08:50:42Z	snapshots	run	3e803f2	3a22b1560e19c43a	exit 0, 6.5 s	holds
+2026-12-26T08:53:31Z	snapshots	mutate	3e803f2	3a22b1560e19c43a	killed 23, survived 0, invalid 0. 23 planted. Report in verify/mutation/snapshots.txt	killed 23 of 23
+2026-12-26T08:53:31Z	snapshots	sync	3e803f2	3a22b1560e19c43a	Reviewed the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-26T08:53:31Z	answer	run	3e803f2	3c1b8c5d74dc5a76	exit 0, 1.8 s	holds
+2026-12-26T08:54:04Z	answer	mutate	3e803f2	3c1b8c5d74dc5a76	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/answer.txt	killed 1 of 1
+2026-12-26T08:54:04Z	answer	sync	3e803f2	3c1b8c5d74dc5a76	Reviewed answer fingerprint matching and project suppression, unaffected by search projection and stage publication.	holds
+2026-12-26T08:54:04Z	net	run	3e803f2	0f48e0f9413eca89	exit 0, 1 s	holds
+2026-12-26T08:54:34Z	net	mutate	3e803f2	0f48e0f9413eca89	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/net.txt	killed 1 of 1
+2026-12-26T08:54:34Z	net	sync	3e803f2	0f48e0f9413eca89	Reviewed whole-call accounting and duplicate evidence IDs across replay, retrieval still charges every input.	holds
+2026-12-26T08:54:35Z	quotes	run	3e803f2	fb56739624e5a846	exit 0, 2.7 s	holds
+2026-12-26T08:55:17Z	quotes	mutate	3e803f2	fb56739624e5a846	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T08:55:17Z	quotes	sync	3e803f2	fb56739624e5a846	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-26T08:55:17Z	bundle	run	3e803f2	e897f420771ea48b	exit 0, 1.4 s	holds
+2026-12-26T08:55:49Z	bundle	mutate	3e803f2	e897f420771ea48b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bundle.txt	killed 1 of 1
+2026-12-26T08:55:49Z	bundle	sync	3e803f2	e897f420771ea48b	Reviewed the embedded instructions, updated bench help, MCP schemas and reference mismatch reporting.	holds
+2026-12-26T08:55:49Z	compatibility	run	3e803f2	13e4b67d6ffc3a29	exit 0, 24.2 s	holds
+2026-12-26T08:57:13Z	compatibility	mutate	3e803f2	13e4b67d6ffc3a29	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/compatibility.txt	killed 1 of 1
+2026-12-26T08:57:13Z	compatibility	sync	3e803f2	13e4b67d6ffc3a29	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-26T08:57:13Z	packed	run	3e803f2	26c7d91aa1e42622	exit 0, 9.5 s	holds
+2026-12-26T08:58:16Z	packed	mutate	3e803f2	26c7d91aa1e42622	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/packed.txt	killed 2 of 2
+2026-12-26T08:58:16Z	packed	sync	3e803f2	26c7d91aa1e42622	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks.	holds
+2026-12-26T08:58:17Z	transcripts	run	3e803f2	e27769bfe8b6d598	exit 0, 3.5 s	holds
+2026-12-26T08:59:01Z	transcripts	mutate	3e803f2	e27769bfe8b6d598	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-26T08:59:01Z	transcripts	sync	3e803f2	e27769bfe8b6d598	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-26T09:12:54Z	ranking	run	3e803f2	0c26953a48c02f72	exit 0, 1.6 s	holds
+2026-12-26T09:14:00Z	ranking	mutate	3e803f2	0c26953a48c02f72	killed 12, survived 0, invalid 0. 12 planted. Report in verify/mutation/ranking.txt	killed 12 of 12
+2026-12-26T09:14:00Z	ranking	sync	3e803f2	0c26953a48c02f72	Reviewed candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern.	holds
+2026-12-26T09:39:12Z	ranking	run	3e803f2	bf28a8bb29896e1e	exit 0, 3.7 s	holds
+2026-12-26T09:40:28Z	ranking	mutate	3e803f2	bf28a8bb29896e1e	killed 12, survived 1, invalid 0. 13 planted. Report in verify/mutation/ranking.txt	killed 12 of 13
+2026-12-26T09:40:48Z	ranking	amend	3e803f2	bf28a8bb29896e1e	was {"property":"A search summary can replace full scoring only for the same intact, unchanged document. Damaged, missing or ambiguous projections fall back to exact session reads.","covers":"src/recall/rank.rs,src/recall/rank/projection.rs,src/recall.rs,src/db.rs,src/builder.rs,tests/quality.rs","command":"cargo test --locked --lib recall::rank:: && cargo test --locked --test quality broad_search_matches_full_sessions","level":"sampled"} evidence: The 64-row growth and backfill test passed in the quality suite but the previous test-name filter missed it. Moving the threshold to 65 survived the old filter. Run all broad_search_ tests, including this new boundary, with the unchanged rank unit suite.	unchecked
+2026-12-26T09:40:48Z	ranking	run	3e803f2	bf28a8bb29896e1e	exit 0, 2.2 s	holds
+2026-12-26T09:42:07Z	ranking	mutate	3e803f2	bf28a8bb29896e1e	killed 13, survived 0, invalid 0. 13 planted. Report in verify/mutation/ranking.txt	killed 13 of 13
+2026-12-26T09:42:07Z	ranking	sync	3e803f2	bf28a8bb29896e1e	Reviewed candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-26T09:42:07Z	snapshots	run	3e803f2	52729cdf8f069a25	exit 0, 7.4 s	holds
+2026-12-26T09:45:18Z	snapshots	mutate	3e803f2	52729cdf8f069a25	killed 23, survived 0, invalid 0. 23 planted. Report in verify/mutation/snapshots.txt	killed 23 of 23
+2026-12-26T09:45:18Z	snapshots	sync	3e803f2	52729cdf8f069a25	Reviewed the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-26T09:45:18Z	quotes	run	3e803f2	9fa682a5ab0aacba	exit 0, 3 s	holds
+2026-12-26T09:46:05Z	quotes	mutate	3e803f2	9fa682a5ab0aacba	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T09:46:05Z	quotes	sync	3e803f2	9fa682a5ab0aacba	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-26T09:46:05Z	compatibility	run	3e803f2	75d025030bfe4809	exit 0, 24.4 s	holds
+2026-12-26T09:47:37Z	compatibility	mutate	3e803f2	75d025030bfe4809	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/compatibility.txt	killed 1 of 1
+2026-12-26T09:47:37Z	compatibility	sync	3e803f2	75d025030bfe4809	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-26T09:47:37Z	packed	run	3e803f2	0c24d8b260969e70	exit 0, 9.1 s	holds
+2026-12-26T09:48:48Z	packed	mutate	3e803f2	0c24d8b260969e70	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/packed.txt	killed 2 of 2
+2026-12-26T09:48:48Z	packed	sync	3e803f2	0c24d8b260969e70	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks.	holds
+2026-12-26T09:48:48Z	transcripts	run	3e803f2	8c515c7bfa496de0	exit 0, 1.8 s	holds
+2026-12-26T09:49:34Z	transcripts	mutate	3e803f2	8c515c7bfa496de0	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-26T09:49:34Z	transcripts	sync	3e803f2	8c515c7bfa496de0	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-26T10:30:02Z	ranking	run	3e803f2	c03ef4f99fc40871	exit 0, 7.4 s	holds
+2026-12-26T10:31:25Z	ranking	mutate	3e803f2	c03ef4f99fc40871	killed 13, survived 0, invalid 0. 13 planted. Report in verify/mutation/ranking.txt	killed 13 of 13
+2026-12-26T10:31:25Z	ranking	sync	3e803f2	c03ef4f99fc40871	Reviewed quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-26T10:31:25Z	snapshots	run	3e803f2	6d76f32394042508	exit 0, 7.4 s	holds
+2026-12-26T10:35:03Z	snapshots	mutate	3e803f2	6d76f32394042508	killed 23, survived 0, invalid 0. 23 planted. Report in verify/mutation/snapshots.txt	killed 23 of 23
+2026-12-26T10:35:04Z	snapshots	sync	3e803f2	6d76f32394042508	Reviewed the deferred mapping on quiet readers, the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-26T10:35:04Z	quotes	run	3e803f2	25f6e334bcbcfc1a	exit 0, 1.5 s	holds
+2026-12-26T10:35:50Z	quotes	mutate	3e803f2	25f6e334bcbcfc1a	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T10:35:50Z	quotes	sync	3e803f2	25f6e334bcbcfc1a	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-26T10:35:50Z	compatibility	run	3e803f2	ffe2d1ca90cfe385	exit 0, 14.9 s	holds
+2026-12-26T10:37:18Z	compatibility	mutate	3e803f2	ffe2d1ca90cfe385	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/compatibility.txt	killed 3 of 3
+2026-12-26T10:37:18Z	compatibility	sync	3e803f2	ffe2d1ca90cfe385	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-26T10:37:18Z	transcripts	run	3e803f2	ba56758e20cb4453	exit 0, 1.8 s	holds
+2026-12-26T10:38:06Z	transcripts	mutate	3e803f2	ba56758e20cb4453	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-26T10:38:06Z	transcripts	sync	3e803f2	ba56758e20cb4453	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-26T12:14:34Z	ranking	run	3e803f2	cb392138b8c683dc	exit 0, 1.6 s	holds
+2026-12-26T12:15:54Z	ranking	mutate	3e803f2	cb392138b8c683dc	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/ranking.txt	killed 16 of 16
+2026-12-26T12:15:54Z	ranking	sync	3e803f2	cb392138b8c683dc	Reviewed dense ID bounds, fallback joins, synonym scoring, fresh projection validation, quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-26T12:15:54Z	snapshots	run	3e803f2	7cb1f60ff28575a7	exit 0, 5.3 s	holds
+2026-12-26T12:19:46Z	snapshots	mutate	3e803f2	7cb1f60ff28575a7	killed 33, survived 0, invalid 0. 33 planted. Report in verify/mutation/snapshots.txt	killed 33 of 33
+2026-12-26T12:19:46Z	snapshots	sync	3e803f2	7cb1f60ff28575a7	Reviewed byte-identical retention, rollback before publishing, linked paths, exact monthly inventories, repeated tokens and identifier boundaries. Also reviewed the deferred mapping on quiet readers, the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-26T12:19:46Z	quotes	run	3e803f2	b882bc9fc99e8013	exit 0, 1.4 s	holds
+2026-12-26T12:20:20Z	ranking	run	3e803f2	5693a24302cd7a46	exit 0, 2.9 s	holds
+2026-12-26T12:20:32Z	quotes	mutate	3e803f2	b882bc9fc99e8013	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-26T12:20:32Z	quotes	sync	3e803f2	b882bc9fc99e8013	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-26T12:20:32Z	compatibility	run	3e803f2	9e0d5962d75fab9f	exit 0, 24.7 s	holds
+2026-12-26T12:21:58Z	ranking	mutate	3e803f2	5693a24302cd7a46	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/ranking.txt	killed 16 of 16
+2026-12-26T12:21:58Z	ranking	sync	3e803f2	5693a24302cd7a46	Reviewed dense ID bounds, fallback joins, synonym scoring, fresh projection validation, quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-26T12:21:58Z	snapshots	run	3e803f2	2e070353797d154c	exit 0, 5.7 s	holds
+2026-12-26T12:22:16Z	compatibility	mutate	3e803f2	9e0d5962d75fab9f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/compatibility.txt	killed 3 of 3
+2026-12-26T12:22:17Z	compatibility	sync	3e803f2	9e0d5962d75fab9f	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-26T12:22:17Z	packed	run	3e803f2	c6ae4fdaa3b4b100	exit 0, 8.9 s	holds
+2026-12-26T12:23:50Z	packed	mutate	3e803f2	c6ae4fdaa3b4b100	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/packed.txt	killed 2 of 2
+2026-12-26T12:23:50Z	packed	sync	3e803f2	c6ae4fdaa3b4b100	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks.	holds
+2026-12-26T12:23:50Z	transcripts	run	3e803f2	c93dd809f397f37c	exit 0, 2.3 s	holds
+2026-12-26T12:24:48Z	transcripts	mutate	3e803f2	c93dd809f397f37c	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-26T12:24:48Z	transcripts	sync	3e803f2	c93dd809f397f37c	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-26T12:24:48Z	models	run	3e803f2	9120c773450fce5b	exit 0, 9.5 s	holds
+2026-12-26T12:26:10Z	models	mutate	3e803f2	9120c773450fce5b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/models.txt	killed 3 of 3
+2026-12-26T12:26:10Z	models	sync	3e803f2	9120c773450fce5b	Reviewed EJ06 encoder, decoder tables, model headers, all three reproducible images and original source hashes.	holds
+2026-12-26T12:26:48Z	snapshots	mutate	3e803f2	2e070353797d154c	killed 34, survived 0, invalid 0. 34 planted. Report in verify/mutation/snapshots.txt	killed 34 of 34
+2026-12-26T12:26:48Z	snapshots	sync	3e803f2	2e070353797d154c	Reviewed byte-identical retention, hard-link isolation across generations, rollback before publishing, linked paths, exact monthly inventories, repeated tokens and identifier boundaries. Also reviewed the deferred mapping on quiet readers, the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds
+2026-12-27T02:22:39Z	bounds	add	3e803f2	04438934219634e4	Ordinary keyword search can omit only rows whose verified maximum is below the entire required prefix. Keep score ties, source-only quotes and page order across partial updates, old writers and missing or damaged buckets.	unchecked
+2026-12-27T02:25:19Z	inventory	add	3e803f2	9baa5957fecff995	An incremental build preserves first ownership and canonical publication order, detects missing snapshots and associates every FTS chunk with the real SQLite id even after redirects.	unchecked
+2026-12-27T02:25:41Z	inventory	run	3e803f2	9baa5957fecff995	exit 0, 2.8 s	holds
+2026-12-27T02:25:44Z	bounds	run	3e803f2	24ee53a6530e59eb	exit 0, 2.1 s	holds
+2026-12-27T02:34:17Z	bounds	run	3e803f2	24ee53a6530e59eb	exit 0, 2.1 s	holds
+2026-12-27T02:35:23Z	bounds	mutate	3e803f2	24ee53a6530e59eb	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/bounds.txt	killed 8 of 8
+2026-12-27T02:35:23Z	bounds	sync	3e803f2	24ee53a6530e59eb	Checked ordering equalities, per-block masks and tombstones, reloaded source-only quotations, score cutoffs, aliases at deep offsets, trigger loss and damaged data under the shared archive lock.	holds
+2026-12-27T02:35:23Z	inventory	run	3e803f2	9baa5957fecff995	exit 0, 0.7 s	holds
+2026-12-27T02:36:22Z	inventory	mutate	3e803f2	9baa5957fecff995	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/inventory.txt	killed 6 of 6
+2026-12-27T02:36:22Z	inventory	sync	3e803f2	9baa5957fecff995	Checked first-source precedence, aliases of lossy paths, partial directory scans, real rowid ownership, ordered mixed updates and restoration of missing files.	holds
+2026-12-27T02:52:26Z	models	amend	3e803f2	c7e39dd68e6b87a6	was {"property":"The pinned upstream sources regenerate each embedded lexicon, part-of-speech image and hidden Markov model byte for byte.","covers":"examples/pack_lexicon.rs,examples/pack_pos.rs,examples/pack_hmm.rs,src/tokenizer/format.rs,verify/repack.py","command":"python3 verify/repack.py","level":"sampled"} evidence: The same pinned models now share integer probability tables with explicit bit residuals. Verify the publisher and the runtime against complete upstream images.	unchecked
+2026-12-27T03:12:41Z	frequencies	add	3e803f2	8edf179e9de09191	Positive common-token groups reuse only identical FTS5 weighted scores. Native votes, negative chunks, fallback, trigger invalidation and rollback remain exact.	unchecked
+2026-12-27T03:12:41Z	extraction	add	3e803f2	6452708d35eed3fd	Text cleaning, Unicode and sentence positions, artifact order and limits, change cues, conclusion origins and token counts agree with the original turn semantics.	unchecked
+2026-12-27T03:14:39Z	frequencies	run	3e803f2	6013ce3bbcd85fc3	exit 0, 2.9 s	holds
+2026-12-27T03:15:34Z	frequencies	mutate	3e803f2	6013ce3bbcd85fc3	killed 10, survived 2, invalid 0. 12 planted. Report in verify/mutation/frequencies.txt	killed 10 of 12
+2026-12-27T03:15:51Z	frequencies	run	3e803f2	ddefabe1364786b2	exit 0, 2.6 s	holds
+2026-12-27T03:16:43Z	frequencies	mutate	3e803f2	ddefabe1364786b2	killed 12, survived 0, invalid 0. 12 planted. Report in verify/mutation/frequencies.txt	killed 12 of 12
+2026-12-27T03:16:43Z	frequencies	sync	3e803f2	ddefabe1364786b2	Verified native equality by score bits including masks, opaque rows and chunks, positive vote columns, absent terms, delayed changes, rollback and corrupted rows.	holds
+2026-12-27T03:16:43Z	extraction	run	3e803f2	0c6b07a77f26cb77	exit 0, 0.1 s	holds
+2026-12-27T03:17:20Z	extraction	mutate	3e803f2	0c6b07a77f26cb77	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/extraction.txt	killed 8 of 8
+2026-12-27T03:17:20Z	extraction	sync	3e803f2	0c6b07a77f26cb77	Verified user change boundaries, token counts, cleaned whitespace, repeated evidence offsets, fence handling, multiline versions and per-kind caps against prior behavior.	holds
+2026-12-27T03:21:46Z	frequencies	amend	3e803f2	be7bc1985390b269	was {"property":"Positive common-token groups reuse only identical FTS5 weighted scores. Native votes, negative chunks, fallback, trigger invalidation and rollback remain exact.","covers":"src/recall/frequencies.rs,src/recall.rs,src/db.rs,src/recall/rank.rs","command":"cargo test --locked --lib -- recall::frequencies:: recall::rank::tests::broad_postings","level":"sampled"} evidence: src/recall/candidates.rs grouped_and_streamed_hits_keep_the_same_ids_tiers_and_maxima compares both representations, late outliers, exclusions and re-ranking. Adds coverage without changing the ranking contract.	unchecked
+2026-12-27T03:58:11Z	packed	amend	3e803f2	5038501e80efc091	was {"property":"Codex compression and reopening retain session identity and turns. A broken replacement cannot retire the prior archive.","covers":"src/adapters.rs,src/builder.rs","command":"cargo test --locked --test codex_zstd","level":"sampled"} evidence: A clean flag from a raw replay missed Unicode escapes across files. Cover the shared plain and compressed scanner and its cache revision.	unchecked
+2026-12-27T03:58:11Z	inventory	amend	3e803f2	82c5015e03a0ed36	was {"property":"An incremental build preserves first ownership and canonical publication order, detects missing snapshots and associates every FTS chunk with the real SQLite id even after redirects.","covers":"src/builder.rs,src/db.rs,src/adapters.rs,tests/source_signatures.rs,tests/staging.rs,tests/substring_search.rs","command":"cargo test --locked --lib --test staging --test source_signatures --test substring_search -- monthly_inventory mixed_incremental bulk_fts permuted_and_overlapping metadata_batches lossy_discovery_paths","level":"sampled"} evidence: Check the combined metadata read against complete discovery including growth, oversized and overlapping paths. Also exercise errors across view buffers.	unchecked
+2026-12-27T03:58:11Z	frequencies	amend	3e803f2	dbaa202c60088159	was {"property":"Positive common-token groups reuse only identical FTS5 weighted scores. Native votes, negative chunks, fallback, trigger invalidation and rollback remain exact.","covers":"src/recall/frequencies.rs,src/recall.rs,src/db.rs,src/recall/rank.rs,src/recall/candidates.rs","command":"cargo test --locked --lib -- recall::frequencies:: recall::rank::tests::broad_postings recall::candidates::","level":"sampled"} evidence: Small edits now refill invalidated columns from FTS. Require final-key coverage and compare edited queries with the entire optional index removed.	unchecked
+2026-12-27T03:58:11Z	extraction	amend	3e803f2	945aeb55684f9897	was {"property":"Text cleaning, Unicode and sentence positions, artifact order and limits, change cues, conclusion origins and token counts agree with the original turn semantics.","covers":"src/extract.rs,src/builder.rs","command":"cargo test --locked --lib -- extract::tests::","level":"sampled"} evidence: The inbox also reuses the previous sentence boundaries. Exercise the consumer as well as the classifier.	unchecked
+2026-12-27T03:58:11Z	models	amend	3e803f2	e9357de2297b3c8e	was {"property":"The pinned upstream sources regenerate each embedded lexicon, part-of-speech image and hidden Markov model byte for byte.","covers":"examples/pack_lexicon.rs,examples/pack_pos.rs,examples/pack_hmm.rs,src/tokenizer/format.rs,verify/repack.py,examples/model/pack.rs,src/tokenizer/probability.rs,src/tokenizer/hmm.rs,src/tokenizer/pos.rs","command":"python3 verify/repack.py && cargo test --locked --lib -- tokenizer::hmm:: tokenizer::pos::","level":"sampled"} evidence: Check second-character ranks and UTF-8 suffix matching in the regenerated lexicon as well as model bytes.	unchecked
+2026-12-27T04:05:13Z	frequencies	run	3e803f2	d2f49d909d24c5b3	exit 0, 12.8 s	holds
+2026-12-27T04:06:47Z	frequencies	mutate	3e803f2	d2f49d909d24c5b3	killed 20, survived 0, invalid 0. 20 planted. Report in verify/mutation/frequencies.txt	killed 20 of 20
+2026-12-27T04:06:48Z	frequencies	sync	3e803f2	d2f49d909d24c5b3	Verified native equality by score bits including masks, opaque rows and chunks, positive vote columns, absent terms, delayed changes, bounded repairs after tag updates, rollback and corrupted rows.	holds
+2026-12-27T04:06:48Z	extraction	run	3e803f2	945aeb55684f9897	exit 0, 0.1 s	holds
+2026-12-27T04:07:24Z	extraction	mutate	3e803f2	945aeb55684f9897	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/extraction.txt	killed 9 of 9
+2026-12-27T04:07:25Z	extraction	sync	3e803f2	945aeb55684f9897	Verified user change boundaries, token counts, cleaned whitespace, replayed lines and their message-relative offsets, fence handling, multiline versions and per-kind caps against prior behavior.	holds
+2026-12-27T04:07:25Z	bounds	run	3e803f2	e535222568669d80	exit 0, 2.1 s	holds
+2026-12-27T04:08:31Z	bounds	mutate	3e803f2	e535222568669d80	killed 11, survived 0, invalid 0. 11 planted. Report in verify/mutation/bounds.txt	killed 11 of 11
+2026-12-27T04:08:31Z	bounds	sync	3e803f2	e535222568669d80	Checked ordering equalities, retained previews, invalid JSON and rollback, per-block masks and tombstones, reloaded source-only quotations, score cutoffs, aliases at deep offsets, trigger loss and damaged data under the shared archive lock.	holds
+2026-12-27T04:08:31Z	inventory	run	3e803f2	82c5015e03a0ed36	exit 0, 2.9 s	holds
+2026-12-27T04:09:40Z	inventory	mutate	3e803f2	82c5015e03a0ed36	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/inventory.txt	killed 9 of 9
+2026-12-27T04:09:40Z	inventory	sync	3e803f2	82c5015e03a0ed36	Checked first-source precedence, aliases of lossy paths, deferred size checks, partial directory scans, ordered view decoding including malformed rows, real rowid ownership, ordered mixed updates and restoration of missing files.	holds
+2026-12-27T04:09:40Z	packed	run	3e803f2	5038501e80efc091	exit 0, 10.9 s	holds
+2026-12-27T04:10:59Z	packed	mutate	3e803f2	5038501e80efc091	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/packed.txt	killed 3 of 3
+2026-12-27T04:10:59Z	packed	sync	3e803f2	5038501e80efc091	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks and escaped cross-file privacy context after two cache refreshes.	holds
+2026-12-27T04:10:59Z	models	run	3e803f2	e9357de2297b3c8e	exit 0, 9.8 s	holds
+2026-12-27T04:13:02Z	models	mutate	3e803f2	e9357de2297b3c8e	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/models.txt	killed 7 of 7
+2026-12-27T04:13:02Z	models	sync	3e803f2	e9357de2297b3c8e	Reviewed EJ07 encoder, second-character ranks, UTF-8 prefix lookup, decoder tables, model headers, all three reproducible images and original source hashes.	holds
+2026-12-27T04:21:06Z	shortproof	add	3e803f2	955fa5ef5375dd7a	Short-term negative filters and decoded space checks must never discard a matching raw fragment or assistant quotation. Parallel first builds and checked SQLite backfills must produce identical masks.	unchecked
+2026-12-27T04:21:36Z	shortproof	run	3e803f2	955fa5ef5375dd7a	exit 0, 5.3 s	holds
+2026-12-27T04:22:33Z	shortproof	mutate	3e803f2	955fa5ef5375dd7a	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/shortproof.txt	killed 8 of 8
+2026-12-27T04:22:33Z	shortproof	sync	3e803f2	955fa5ef5375dd7a	Reviewed both row sources, masks at word and UTF-8 boundaries, escaped quotations, projection damage, winning messages, trigger invalidation, mixed writers, rollback and dense ID gates.	holds
+2026-12-27T04:22:34Z	frequencies	run	3e803f2	9c226b03200de0fc	exit 0, 3.3 s	holds
+2026-12-27T04:24:15Z	frequencies	mutate	3e803f2	9c226b03200de0fc	killed 22, survived 0, invalid 0. 22 planted. Report in verify/mutation/frequencies.txt	killed 22 of 22
+2026-12-27T04:24:15Z	frequencies	sync	3e803f2	9c226b03200de0fc	Verified native equality by score bits including masks, opaque rows and chunks, positive vote columns, absent terms, delayed changes, sparse identifier exceptions, bounded repairs after tag updates, rollback and corrupted rows.	holds
+2026-12-27T04:24:33Z	shortproof	run	3e803f2	ec7bae75f63c694f	exit 0, 19.9 s	holds
+2026-12-27T04:26:00Z	shortproof	mutate	3e803f2	ec7bae75f63c694f	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/shortproof.txt	killed 8 of 8
+2026-12-27T04:26:00Z	shortproof	sync	3e803f2	ec7bae75f63c694f	Reviewed both row sources, masks at word and UTF-8 boundaries, escaped quotations, projection damage, winning messages, trigger invalidation, mixed writers, rollback and dense ID gates.	holds
+2026-12-27T04:26:00Z	frequencies	run	3e803f2	043e6bdd45c9150d	exit 0, 2.3 s	holds
+2026-12-27T04:27:51Z	frequencies	mutate	3e803f2	043e6bdd45c9150d	killed 22, survived 0, invalid 0. 22 planted. Report in verify/mutation/frequencies.txt	killed 22 of 22
+2026-12-27T04:27:51Z	frequencies	sync	3e803f2	043e6bdd45c9150d	Verified native equality by score bits including masks, opaque rows and chunks, positive vote columns, absent terms, delayed changes, sparse identifier exceptions, bounded repairs after tag updates, rollback and corrupted rows.	holds
+2026-12-27T04:27:51Z	extraction	run	3e803f2	90bfc83635026e24	exit 0, 0.2 s	holds
+2026-12-27T04:28:33Z	extraction	mutate	3e803f2	90bfc83635026e24	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/extraction.txt	killed 9 of 9
+2026-12-27T04:28:33Z	extraction	sync	3e803f2	90bfc83635026e24	Verified user change boundaries, token counts, cleaned whitespace, replayed lines and their message-relative offsets, fence handling, multiline versions and per-kind caps against prior behavior.	holds
+2026-12-27T04:28:33Z	bounds	run	3e803f2	617c094b3c0b149f	exit 0, 2.1 s	holds
+2026-12-27T04:29:48Z	bounds	mutate	3e803f2	617c094b3c0b149f	killed 13, survived 0, invalid 0. 13 planted. Report in verify/mutation/bounds.txt	killed 13 of 13
+2026-12-27T04:29:48Z	bounds	sync	3e803f2	617c094b3c0b149f	Checked ordering equalities, retained previews, invalid JSON and rollback, per-block masks and tombstones, reloaded source-only quotations, score cutoffs, aliases at deep offsets, trigger loss and damaged data under the shared archive lock.	holds
+2026-12-27T04:29:48Z	inventory	run	3e803f2	26c6d141c19d1967	exit 0, 0.8 s	holds
+2026-12-27T04:31:00Z	inventory	mutate	3e803f2	26c6d141c19d1967	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/inventory.txt	killed 9 of 9
+2026-12-27T04:31:00Z	inventory	sync	3e803f2	26c6d141c19d1967	Checked first-source precedence, aliases of lossy paths, deferred size checks, partial directory scans, ordered view decoding including malformed rows, real rowid ownership, ordered mixed updates and restoration of missing files.	holds
+2026-12-27T04:31:00Z	interfaces	run	3e803f2	8d6783a4b9a83136	exit 0, 2 s	holds
+2026-12-27T04:31:46Z	interfaces	mutate	3e803f2	8d6783a4b9a83136	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/interfaces.txt	killed 4 of 4
+2026-12-27T04:31:46Z	interfaces	sync	3e803f2	8d6783a4b9a83136	Reviewed generation, full and unchanged build boundaries, hit and miss counters, gate policy, all tool schemas and error labels.	holds
+2026-12-27T04:31:46Z	ranking	run	3e803f2	78b8b8af95043c20	exit 0, 10.4 s	holds
+2026-12-27T04:33:28Z	ranking	mutate	3e803f2	78b8b8af95043c20	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/ranking.txt	killed 16 of 16
+2026-12-27T04:33:28Z	ranking	sync	3e803f2	78b8b8af95043c20	Reviewed dense ID bounds, fallback joins, synonym scoring, fresh projection validation, quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-27T04:33:28Z	snapshots	run	3e803f2	3877f1cee891fa3b	exit 0, 10.9 s	holds
+2026-12-27T04:34:34Z	packed	amend	3e803f2	462677f4eeb50046	was {"property":"Codex compression and reopening retain session identity and turns. A broken replacement cannot retire the prior archive. Unicode-escaped context must survive an old raw-scan flag and repeated incremental refreshes for both short and long files.","covers":"src/adapters.rs,src/builder.rs,src/builder/scan.rs,src/redact.rs,tests/integration.rs","command":"cargo test --locked --test codex_zstd && cargo test --locked --test integration escaped_json_context_survives_cross_file_refresh_and_replay","level":"sampled"} evidence: Reproduced references surviving unresolved raw-only flags and truncated multi-block sources. Check ignored tool results, active rows, sanitized checkpoints and raw bytes.	unchecked
+2026-12-27T04:38:30Z	snapshots	mutate	3e803f2	29d1447c01256ea4	killed 34, survived 0, invalid 0. 34 planted. Report in verify/mutation/snapshots.txt	killed 34 of 34
+2026-12-27T04:38:52Z	packed	run	3e803f2	462677f4eeb50046	exit 0, 10.8 s	holds
+2026-12-27T04:41:27Z	packed	mutate	3e803f2	462677f4eeb50046	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/packed.txt	killed 8 of 8
+2026-12-27T04:41:27Z	packed	sync	3e803f2	462677f4eeb50046	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks and escaped cross-file privacy context after two cache refreshes. Covered CRLF, escaped keys, split message blocks, old flags, sanitized checkpoints and truncation.	holds
+2026-12-27T04:41:27Z	shortproof	run	3e803f2	fd4b2427b2a72535	exit 0, 1 s	holds
+2026-12-27T04:42:24Z	shortproof	mutate	3e803f2	fd4b2427b2a72535	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/shortproof.txt	killed 8 of 8
+2026-12-27T04:42:24Z	shortproof	sync	3e803f2	fd4b2427b2a72535	Reviewed both row sources, masks at word and UTF-8 boundaries, escaped quotations, projection damage, winning messages, trigger invalidation, mixed writers, rollback and dense ID gates.	holds
+2026-12-27T04:42:25Z	extraction	run	3e803f2	f554903b16158a91	exit 0, 0.2 s	holds
+2026-12-27T04:43:06Z	extraction	mutate	3e803f2	f554903b16158a91	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/extraction.txt	killed 9 of 9
+2026-12-27T04:43:06Z	extraction	sync	3e803f2	f554903b16158a91	Verified user change boundaries, token counts, cleaned whitespace, replayed lines and their message-relative offsets, fence handling, multiline versions and per-kind caps against prior behavior.	holds
+2026-12-27T04:43:06Z	inventory	run	3e803f2	1fe45b7feccc5d0d	exit 0, 0.9 s	holds
+2026-12-27T04:44:20Z	inventory	mutate	3e803f2	1fe45b7feccc5d0d	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/inventory.txt	killed 9 of 9
+2026-12-27T04:44:20Z	inventory	sync	3e803f2	1fe45b7feccc5d0d	Checked first-source precedence, aliases of lossy paths, deferred size checks, partial directory scans, ordered view decoding including malformed rows, real rowid ownership, ordered mixed updates and restoration of missing files.	holds
+2026-12-27T04:44:20Z	ranking	run	3e803f2	5fdb7a3ab09a32c3	exit 0, 2.6 s	holds
+2026-12-27T04:45:52Z	ranking	mutate	3e803f2	5fdb7a3ab09a32c3	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/ranking.txt	killed 16 of 16
+2026-12-27T04:45:52Z	ranking	sync	3e803f2	5fdb7a3ab09a32c3	Reviewed dense ID bounds, fallback joins, synonym scoring, fresh projection validation, quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-27T04:45:52Z	snapshots	run	3e803f2	29d1447c01256ea4	exit 0, 7.4 s	holds
+2026-12-27T04:48:06Z	packed	run	3e803f2	0fe14b66a75fdb70	exit 0, 15.5 s	holds
+2026-12-27T04:51:19Z	snapshots	mutate	3e803f2	7d5c1fa82f06c007	killed 34, survived 0, invalid 0. 34 planted. Report in verify/mutation/snapshots.txt	killed 34 of 34
+2026-12-27T04:51:21Z	packed	mutate	3e803f2	0fe14b66a75fdb70	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/packed.txt	killed 9 of 9
+2026-12-27T04:51:21Z	packed	sync	3e803f2	0fe14b66a75fdb70	Reviewed Codex compressed replacement, original path ownership, cutoff diagnostics, session history and damaged companion checks and escaped cross-file privacy context after two cache refreshes. Covered CRLF, escaped keys, split message blocks, old flags, sanitized checkpoints and truncation.	holds
+2026-12-27T04:51:21Z	shortproof	run	3e803f2	223ba55b293d8098	exit 0, 1 s	holds
+2026-12-27T04:52:12Z	shortproof	mutate	3e803f2	223ba55b293d8098	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/shortproof.txt	killed 8 of 8
+2026-12-27T04:52:12Z	shortproof	sync	3e803f2	223ba55b293d8098	Reviewed both row sources, masks at word and UTF-8 boundaries, escaped quotations, projection damage, winning messages, trigger invalidation, mixed writers, rollback and dense ID gates.	holds
+2026-12-27T04:52:12Z	extraction	run	3e803f2	57d1fc36ac77e05f	exit 0, 0.1 s	holds
+2026-12-27T04:52:48Z	extraction	mutate	3e803f2	57d1fc36ac77e05f	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/extraction.txt	killed 9 of 9
+2026-12-27T04:52:48Z	extraction	sync	3e803f2	57d1fc36ac77e05f	Verified user change boundaries, token counts, cleaned whitespace, replayed lines and their message-relative offsets, fence handling, multiline versions and per-kind caps against prior behavior.	holds
+2026-12-27T04:52:48Z	inventory	run	3e803f2	725fe0c771319b29	exit 0, 0.8 s	holds
+2026-12-27T04:53:55Z	inventory	mutate	3e803f2	725fe0c771319b29	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/inventory.txt	killed 9 of 9
+2026-12-27T04:53:55Z	inventory	sync	3e803f2	725fe0c771319b29	Checked first-source precedence, aliases of lossy paths, deferred size checks, partial directory scans, ordered view decoding including malformed rows, real rowid ownership, ordered mixed updates and restoration of missing files.	holds
+2026-12-27T04:53:55Z	ranking	run	3e803f2	533ce668deed5481	exit 0, 2.3 s	holds
+2026-12-27T04:55:21Z	ranking	mutate	3e803f2	533ce668deed5481	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/ranking.txt	killed 16 of 16
+2026-12-27T04:55:21Z	ranking	sync	3e803f2	533ce668deed5481	Reviewed dense ID bounds, fallback joins, synonym scoring, fresh projection validation, quote limits, fallback on orphaned FTS rows, candidate coverage, tied scores, partial pages, long chunks, role filtering, projected fields, malformed rows, mixed-version invalidation and fallback when a derived summary creates a leak pattern, plus growth and backfill from 64 rows.	holds
+2026-12-27T04:55:22Z	answer	run	3e803f2	3c1b8c5d74dc5a76	exit 0, 1.1 s	holds
+2026-12-27T04:55:52Z	answer	mutate	3e803f2	3c1b8c5d74dc5a76	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/answer.txt	killed 1 of 1
+2026-12-27T04:55:52Z	answer	sync	3e803f2	3c1b8c5d74dc5a76	Reviewed answer fingerprint matching and project suppression, unaffected by search projection and stage publication.	holds
+2026-12-27T04:55:52Z	owners	run	3e803f2	f93ad57d27563b5e	exit 0, 1.1 s	holds
+2026-12-27T04:56:24Z	owners	mutate	3e803f2	f93ad57d27563b5e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/owners.txt	killed 1 of 1
+2026-12-27T04:56:24Z	owners	sync	3e803f2	f93ad57d27563b5e	Reviewed first source precedence, re-statting and workspace hints during concurrent discovery and validation.	holds
+2026-12-27T04:56:24Z	net	run	3e803f2	0f48e0f9413eca89	exit 0, 0.9 s	holds
+2026-12-27T04:56:56Z	net	mutate	3e803f2	0f48e0f9413eca89	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/net.txt	killed 1 of 1
+2026-12-27T04:56:56Z	net	sync	3e803f2	0f48e0f9413eca89	Reviewed whole-call accounting and duplicate evidence IDs across replay, retrieval still charges every input.	holds
+2026-12-27T04:56:56Z	quotes	run	3e803f2	facb873d6e7be774	exit 0, 1.6 s	holds
+2026-12-27T04:57:37Z	quotes	mutate	3e803f2	facb873d6e7be774	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/quotes.txt	killed 3 of 3
+2026-12-27T04:57:37Z	quotes	sync	3e803f2	facb873d6e7be774	Reviewed scoring all candidates, checking exact quotations and role evidence, hit coordinates, ranking and pagination with and without the derived index.	holds
+2026-12-27T04:57:37Z	bundle	run	3e803f2	e897f420771ea48b	exit 0, 0.7 s	holds
+2026-12-27T04:58:06Z	bundle	mutate	3e803f2	e897f420771ea48b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bundle.txt	killed 1 of 1
+2026-12-27T04:58:06Z	bundle	sync	3e803f2	e897f420771ea48b	Reviewed the embedded instructions, updated bench help, MCP schemas and reference mismatch reporting.	holds
+2026-12-27T04:58:06Z	compatibility	run	3e803f2	d4be49df2af680d7	exit 0, 16.5 s	holds
+2026-12-27T04:59:31Z	compatibility	mutate	3e803f2	d4be49df2af680d7	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/compatibility.txt	killed 3 of 3
+2026-12-27T04:59:31Z	compatibility	sync	3e803f2	d4be49df2af680d7	Reviewed the new search projection, triggers and fallback, frozen assets, sanitization, transactional writes, source snapshots and backward archive reads.	holds
+2026-12-27T04:59:31Z	transcripts	run	3e803f2	f747235bee961431	exit 0, 2.1 s	holds
+2026-12-27T05:00:14Z	transcripts	mutate	3e803f2	f747235bee961431	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/transcripts.txt	killed 3 of 3
+2026-12-27T05:00:14Z	transcripts	sync	3e803f2	f747235bee961431	Reviewed discovery, streamed line boundaries, exclusions, replacement ownership and interrupted publishes, including input changes and unsupported records.	holds
+2026-12-27T05:00:14Z	models	run	3e803f2	e9357de2297b3c8e	exit 0, 8.8 s	holds
+2026-12-27T05:02:14Z	models	mutate	3e803f2	e9357de2297b3c8e	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/models.txt	killed 7 of 7
+2026-12-27T05:02:14Z	models	sync	3e803f2	e9357de2297b3c8e	Reviewed EJ07 encoder, second-character ranks, UTF-8 prefix lookup, decoder tables, model headers, all three reproducible images and original source hashes.	holds
+2026-12-27T05:02:14Z	snapshots	run	3e803f2	7d5c1fa82f06c007	exit 0, 7.6 s	holds
+2026-12-27T05:06:50Z	snapshots	mutate	3e803f2	7d5c1fa82f06c007	killed 34, survived 0, invalid 0. 34 planted. Report in verify/mutation/snapshots.txt	killed 34 of 34
+2026-12-27T05:06:50Z	snapshots	sync	3e803f2	7d5c1fa82f06c007	Reviewed byte-identical retention, hard-link isolation across generations, rollback before publishing, linked paths, exact monthly inventories, repeated tokens and identifier boundaries. Also reviewed the deferred mapping on quiet readers, the writer lock, stale and missing snapshots, raw directory ownership, scan boundary, deferred commit and repeated updates, active WAL checks and per-record search fallback. Also reviewed bounded middle slices, prefix reuse, cold redaction witnesses, bulk updates and checked queries.	holds

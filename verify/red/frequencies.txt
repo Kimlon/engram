@@ -1,0 +1,62 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib -- recall::frequencies:: recall::rank::tests::broad_postings recall::candidates:: && cargo test --locked --test quality incremental_common_words_rebuild_after_final_tags_and_keep_native_scores
+# defect: src/recall/frequencies.rs:24 edit: Group weighted BM25 by unweighted counts.
+# exit: 101
+# digest: 4f3961d962258575
+FAIL  frequencies. a planted defect made the check fail at src/recall/frequencies.rs:24: edit: Group weighted BM25 by unweighted counts. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.32s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 9 tests
+test recall::candidates::tests::grouped_and_streamed_hits_keep_the_same_ids_tiers_and_maxima ... ok
+test recall::frequencies::tests::one_pass_counts_reject_unsupported_input_without_partial_results ... ok
+test recall::frequencies::tests::complete_columns_keep_positive_votes_and_native_unknown_terms ... ok
+test recall::frequencies::tests::corrupt_sparse_or_dense_columns_never_supply_postings ... FAILED
+test recall::frequencies::tests::changed_fts_rows_and_damaged_columns_never_reuse_scores ... FAILED
+test recall::frequencies::tests::exact_native_bm25_per_phrase_column_chunk_and_mask ... FAILED
+test recall::frequencies::tests::rebuilding_partial_and_edited_blocks_uses_canonical_tokens ... FAILED
+test recall::frequencies::tests::rare_identifiers_keep_native_scores_without_polluting_common_aliases ... ok
+test recall::rank::tests::broad_postings_preserve_scores_and_count_each_concept_once ... ok
+
+failures:
+
+---- recall::frequencies::tests::corrupt_sparse_or_dense_columns_never_supply_postings stdout ----
+
+thread 'recall::frequencies::tests::corrupt_sparse_or_dense_columns_never_supply_postings' (15581342) panicked at src/recall/frequencies.rs:703:13:
+assertion `left == right` failed: "auth" OR "sqlite"
+  left: (2, 4526325551377819146)
+ right: (2, 4526492803219973800)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- recall::frequencies::tests::changed_fts_rows_and_damaged_columns_never_reuse_scores stdout ----
+
+thread 'recall::frequencies::tests::changed_fts_rows_and_damaged_columns_never_reuse_scores' (15581340) panicked at src/recall/frequencies.rs:703:13:
+assertion `left == right` failed: "auth" OR "sqlite"
+  left: (2, 4526325443649005284)
+ right: (2, 4526492729294484487)
+
+---- recall::frequencies::tests::exact_native_bm25_per_phrase_column_chunk_and_mask stdout ----
+
+thread 'recall::frequencies::tests::exact_native_bm25_per_phrase_column_chunk_and_mask' (15581343) panicked at src/recall/frequencies.rs:703:13:
+assertion `left == right` failed: "sqlite"
+  left: (2, 4521625908906956280)
+ right: (2, 4522062539941956455)
+
+---- recall::frequencies::tests::rebuilding_partial_and_edited_blocks_uses_canonical_tokens stdout ----
+
+thread 'recall::frequencies::tests::rebuilding_partial_and_edited_blocks_uses_canonical_tokens' (15581346) panicked at src/recall/frequencies.rs:703:13:
+assertion `left == right` failed: "auth" OR "sqlite"
+  left: (2, 4526325557667424726)
+ right: (2, 4526492807535967347)
+
+
+failures:
+    recall::frequencies::tests::changed_fts_rows_and_damaged_columns_never_reuse_scores
+    recall::frequencies::tests::corrupt_sparse_or_dense_columns_never_supply_postings
+    recall::frequencies::tests::exact_native_bm25_per_phrase_column_chunk_and_mask
+    recall::frequencies::tests::rebuilding_partial_and_edited_blocks_uses_canonical_tokens
+
+test result: FAILED. 5 passed; 4 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.64s
+
+error: test failed, to rerun pass `--lib`

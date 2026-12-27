@@ -31,6 +31,75 @@ fn session(id: &str, title: &str) -> CleanSession {
     }
 }
 
+#[test]
+fn bulk_fts_uses_real_rowids_even_after_replacement_or_trigger_redirects() -> anyhow::Result<()> {
+    let tokenizer = Tokenizer::new(&[], &[]);
+    for redirect in ["", "TEMP", "MAIN"] {
+        let root = TempDir::new()?;
+        let mut db = Database::open(root.path())?;
+        // Empty FTS and sessions tables do not imply that the next rowid is 1.
+        db.conn
+            .execute_batch("INSERT INTO sqlite_sequence(name,seq) VALUES('sessions',888);")?;
+        if !redirect.is_empty() {
+            let prefix = if redirect == "TEMP" { "TEMP" } else { "" };
+            db.conn.execute_batch(&format!(
+                "CREATE {prefix} TRIGGER redirect AFTER INSERT ON sessions BEGIN
+                     UPDATE sessions SET doc_id=NEW.doc_id+2 WHERE doc_id=NEW.doc_id;
+                 END;"
+            ))?;
+        }
+        let mut rows: Vec<_> = (0..67)
+            .map(|i| {
+                let mut s = session(&format!("k{i:03}"), &format!("lookup{i}"));
+                if i == 32 {
+                    s.asst = vec![format!(
+                        "{} MiddleNeedle {}",
+                        " ".repeat(12_050),
+                        " ".repeat(12_050)
+                    )];
+                    s.raw_chars += s.asst[0].len();
+                }
+                (s, String::new(), vec![])
+            })
+            .collect();
+        for turn in 0..2 {
+            if turn == 1 {
+                // An old archive can have sessions but no remaining FTS rows.
+                db.conn
+                    .execute_batch("DELETE FROM session_chunks; DELETE FROM sessions_fts;")?;
+                for (s, _, _) in &mut rows {
+                    s.title.push_str(" repair");
+                }
+            }
+            db.commit_incremental_atomically(&[], &[], &[], &rows, &tokenizer)?;
+            let mut postings = db.conn.prepare(
+                "SELECT s.doc_id,s.canonical_id,f.title_tok FROM sessions s
+                 JOIN sessions_fts f ON f.rowid=s.doc_id ORDER BY s.canonical_id",
+            )?;
+            let mut actual = postings.query([])?;
+            for (s, _, _) in &rows {
+                let row = actual.next()?.expect("missing full text row");
+                assert!(row.get::<_, i64>(0)? > 888);
+                assert_eq!(row.get::<_, String>(1)?, s.canonical_id);
+                assert_eq!(
+                    row.get::<_, String>(2)?,
+                    tokenizer.tokenize_for_fts(&s.title)
+                );
+            }
+            assert!(actual.next()?.is_none());
+            let owner: String = db.conn.query_row(
+                "SELECT s.canonical_id FROM sessions_fts f
+                 JOIN session_chunks c ON f.rowid=-c.chunk_id JOIN sessions s USING(doc_id)
+                 WHERE sessions_fts MATCH 'middleneedle'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(owner, rows[32].0.canonical_id);
+        }
+    }
+    Ok(())
+}
+
 // Keep the indexed window and the complete transcript independently controllable.
 fn archive(sessions: impl IntoIterator<Item = CleanSession>) -> TempDir {
     let root = TempDir::new().unwrap();

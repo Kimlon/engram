@@ -1,11 +1,11 @@
-$ cargo test --locked --test codex_zstd
+$ cargo test --locked --test codex_zstd && cargo test --locked --test integration escaped_json_context_survives_cross_file_refresh_and_replay
 mutate packed
-files src/builder.rs
-planted 2 edits from the list you wrote.
-killed    2. The check failed on a planted defect.
+files src/builder.rs, src/redact.rs
+planted 9 edits from the list you wrote.
+killed    9. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     2 of 2 caught of the defects that ran, 100%.
+score     9 of 9 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,5 +13,12 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    src/builder.rs:1652  edit: A compressed file with another session ID must not retire the old session.. exit 101
-  killed    src/builder.rs:591  edit: Unicode escapes in ignored tool results must not hide context from the cross-file redactor.. exit 101
+  killed    src/builder.rs:2515  edit: A compressed file with another session ID must not retire the old session.. exit 101
+  killed    src/builder.rs:790  edit: Unicode escapes in ignored tool results must not hide context from the cross-file redactor.. exit 101
+  killed    src/builder.rs:1089  edit: Trust a pre-upgrade false negative for a Unicode-escaped owner.. exit 101
+  killed    src/builder.rs:792  edit: Skip decoding CRLF in ignored tool text.. exit 101
+  killed    src/redact.rs:449  edit: Discard accessKey contexts without a separator before collection.. exit 101
+  killed    src/builder.rs:1047  edit: Forget a multi-block owner after recovering an old clean flag.. exit 101
+  killed    src/builder.rs:1205  edit: Resume a sanitized owner that requires decoding the original prefix.. exit 101
+  killed    src/builder.rs:2309  edit: Continue after a decoded owner was truncated.. exit 101
+  killed    src/builder.rs:2221  edit: Lose a verified append checkpoint following an older writer.. exit 101

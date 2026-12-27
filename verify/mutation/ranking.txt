@@ -1,0 +1,31 @@
+$ cargo test --locked --lib recall::rank:: && cargo test --locked --test quality broad_search_
+mutate ranking
+files src/recall/rank/projection.rs, src/recall.rs, src/db.rs
+planted 16 edits from the list you wrote.
+killed    16. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     16 of 16 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/recall/rank/projection.rs:114  edit: Accept damaged or swapped document data.. exit 101
+  killed    src/recall/rank/projection.rs:205  edit: Reuse the stale entry for a reassigned row id.. exit 101
+  killed    src/recall/rank/projection.rs:65  edit: Lose literal tag boundaries.. exit 101
+  killed    src/recall/rank/projection.rs:85  edit: Reject folded matches in the assistant preview.. exit 101
+  killed    src/recall.rs:523  edit: Duplicate the boundary posting when partitioning matches.. exit 101
+  killed    src/recall.rs:654  edit: Give a document multiple votes for one concept found in different chunks.. exit 101
+  killed    src/db.rs:1945  edit: Ignore a residual copy of text during the archive audit.. exit 101
+  killed    src/recall/rank/projection.rs:222  edit: Generate views in ascending time from a newly projected archive.. exit 101
+  killed    src/recall.rs:418  edit: Drop the remapped positive posting when an anomalous negative chunk ID exists.. exit 101
+  killed    src/recall.rs:417  edit: Mistake an interior hole for a dense document range.. exit 101
+  killed    src/recall/rank/projection.rs:242  edit: Do not backfill the projection for an unchanged legacy archive.. exit 101
+  killed    src/recall/rank/projection.rs:416  edit: Persist transformed summaries even if the exact projection would fail the leak audit.. exit 101
+  killed    src/recall.rs:42  edit: Delay ranking projections past the shared population boundary.. exit 101
+  killed    src/recall/rank/projection.rs:406  edit: Shift the row id used by a fresh projection.. exit 101
+  killed    src/recall/rank/projection.rs:379  edit: Do not check that typed source and SQLite orders agree.. exit 101
+  killed    src/recall/rank/projection.rs:348  edit: Reuse original values even if an insert trigger could have altered them.. exit 101

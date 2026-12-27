@@ -2,6 +2,12 @@ MIT License
 
 Copyright (c) 2026 Kimlon
 
+The embedded dictionary, models and segmentation algorithms are derived from
+jieba and jieba-rs, also distributed under the MIT License.
+Copyright (c) 2013 Sun Junyi
+Copyright (c) 2018 - 2019 messense
+Copyright (c) 2019 Paul Meng
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

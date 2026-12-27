@@ -5,6 +5,8 @@ use crate::model::{
 use crate::redact::Redactor;
 use crate::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +21,9 @@ const DELETE_CHUNK_TOKENS: &str =
     "DELETE FROM sessions_fts WHERE rowid IN (SELECT -chunk_id FROM session_chunks WHERE doc_id = ?1)";
 
 pub type SessionTagUpdate = (i64, Vec<String>, Vec<String>, Vec<String>, bool);
+pub(crate) type SessionUpsertEntry = (CleanSession, String, Vec<String>);
 pub type DbLeakEntry = (String, Vec<String>);
+pub(crate) type FileSignatures = Vec<(String, String, String, u32)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaState {
@@ -84,6 +88,7 @@ pub struct SourceRecordRow {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct StoredSession {
     pub doc_id: i64,
     pub canonical_id: String,
@@ -109,10 +114,65 @@ pub struct StoredSession {
     pub content_hash: String,
 }
 
+impl StoredSession {
+    /// Mirror the fields inserted by upsert_sessions_in_tx. The full messages
+    /// have already gone to the source archive, FTS and Markdown by this point.
+    pub(crate) fn from_new_row(
+        doc_id: i64,
+        (s, raw_md_path, wiki_pages): SessionUpsertEntry,
+    ) -> Self {
+        let (prompts, asst_tail) = session_samples(&s);
+        Self {
+            doc_id,
+            canonical_id: s.canonical_id,
+            id: s.id,
+            agent: s.agent,
+            title: s.title,
+            title_src: s.title_src,
+            cwd: s.cwd,
+            start: s.start,
+            end: s.end,
+            msgs: s.msgs,
+            raw_chars: s.raw_chars,
+            tokens: s.tokens,
+            source_path: s.source_path,
+            raw_md_path,
+            prompts,
+            asst_tail,
+            conclusions: s.conclusions,
+            artifacts: s.artifacts,
+            tags: s.tags,
+            entities: s.entities,
+            wiki_pages,
+            content_hash: s.content_hash,
+        }
+    }
+}
+
+// Match the complete column order and tokenizer options before grouping
+// FTS scores. A legacy or custom virtual table keeps the native query.
+macro_rules! fts_definition {
+    () => {
+        "USING fts5(
+                title_tok,
+                tags_tok,
+                prompts_tok,
+                conclusions_tok,
+                artifacts_tok,
+                body_tok,
+                tokenize = 'unicode61 remove_diacritics 2'
+            )"
+    };
+}
+
 impl Database {
     /// Read-write open at an arbitrary DB path (used both for live DB and staging DB on `--force`/migration).
     /// Refuses to silently stamp `schema_version` onto an unmigrated older DB!
     pub fn open_at_path(db_path: &Path) -> Result<Self> {
+        Self::open_for_build(db_path, 0)
+    }
+
+    pub(crate) fn open_for_build(db_path: &Path, input_files: usize) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -120,6 +180,12 @@ impl Database {
             db_path.exists() && fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        // Set this only before the first write. Larger pages reduce overflow
+        // for archived conversations, but waste space on small databases.
+        // Never VACUUM or rewrite an existing archive to change its layout.
+        if !existed && input_files >= 1024 {
+            conn.execute_batch("PRAGMA page_size = 16384;")?;
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -166,13 +232,27 @@ impl Database {
 
     /// Distinguish fresh DB, current schema, version mismatch, and unreadable/corrupt DB.
     pub fn schema_state(kb_root: &Path) -> SchemaState {
-        let db_path = kb_root.join("_system").join("engram.db");
-        if !db_path.exists() {
-            return SchemaState::Fresh;
+        match Self::current_reader(kb_root, None) {
+            Ok(_) => SchemaState::Current,
+            Err(state) => state,
         }
-        let con = match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(c) => c,
-            Err(e) => return SchemaState::Corrupt(e.to_string()),
+    }
+
+    /// Keep the exact connection that passed the schema check. An index
+    /// snapshot can then read metadata and signatures without reopening the
+    /// archive or creating empty WAL sidecars for an otherwise quiet DB.
+    pub(crate) fn current_reader(
+        kb_root: &Path,
+        lock: Option<&crate::builder::KbReadLock>,
+    ) -> Result<Self, SchemaState> {
+        let path = kb_root.join("_system/engram.db");
+        if !path.exists() {
+            return Err(SchemaState::Fresh);
+        }
+        let con = match lock.and_then(|l| Self::quiet_reader(&path, l).ok().flatten()) {
+            Some(con) => con,
+            None => Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| SchemaState::Corrupt(e.to_string()))?,
         };
         let _ = con.execute_batch("PRAGMA busy_timeout = 3000;");
         match con
@@ -183,10 +263,10 @@ impl Database {
             )
             .optional()
         {
-            Ok(Some(v)) if v == SCHEMA_VERSION => SchemaState::Current,
-            Ok(Some(v)) => SchemaState::Outdated(v),
-            Ok(None) => SchemaState::Outdated("missing".into()),
-            Err(e) => SchemaState::Corrupt(e.to_string()),
+            Ok(Some(v)) if v == SCHEMA_VERSION => Ok(Self { conn: con, path }),
+            Ok(Some(v)) => Err(SchemaState::Outdated(v)),
+            Ok(None) => Err(SchemaState::Outdated("missing".into())),
+            Err(e) => Err(SchemaState::Corrupt(e.to_string())),
         }
     }
 
@@ -236,7 +316,21 @@ impl Database {
     /// Only the shared archive lock and a quiet database allow an immutable
     /// read. A live journal may contain newer committed data.
     pub(crate) fn open_snapshot(kb_root: &Path, lock: &crate::builder::KbReadLock) -> Result<Self> {
-        let path = kb_root.join("_system/engram.db");
+        Self::locked_reader(kb_root, lock).map(|(db, _)| db)
+    }
+
+    pub(crate) fn open_for_search(
+        kb_root: &Path,
+        lock: &crate::builder::KbReadLock,
+    ) -> Result<Self> {
+        let (db, quiet) = Self::locked_reader(kb_root, lock)?;
+        if quiet {
+            db.map_search_pages();
+        }
+        Ok(db)
+    }
+
+    fn quiet_reader(path: &Path, lock: &crate::builder::KbReadLock) -> Result<Option<Connection>> {
         if lock.is_held()
             && path.to_str().is_some()
             && path.symlink_metadata().is_ok_and(|m| m.is_file())
@@ -244,12 +338,31 @@ impl Database {
             && !path.with_extension("db-shm").try_exists()?
             && !path.with_extension("db-journal").try_exists()?
         {
-            return Ok(Self {
-                conn: open_immutable_uri(&path)?,
-                path,
-            });
+            return open_immutable_uri(path).map(Some);
         }
-        Self::open_readonly_at_path(&path)
+        Ok(None)
+    }
+
+    /// Only map pages on a quiet reader protected by the shared archive lock.
+    pub(crate) fn locked_reader(
+        kb_root: &Path,
+        lock: &crate::builder::KbReadLock,
+    ) -> Result<(Self, bool)> {
+        let path = kb_root.join("_system/engram.db");
+        if let Some(conn) = Self::quiet_reader(&path, lock)? {
+            return Ok((Self { conn, path }, true));
+        }
+        Self::open_readonly_at_path(&path).map(|db| (db, false))
+    }
+
+    pub(crate) fn map_search_pages(&self) {
+        // Parallel rankers can share clean file-backed pages. Keep the
+        // smaller window on 32-bit targets. SQLite may decline the hint.
+        let _ = self.conn.execute_batch(if usize::BITS >= 64 {
+            "PRAGMA mmap_size=1073741824;"
+        } else {
+            "PRAGMA mmap_size=134217728;"
+        });
     }
 
     pub fn open_readonly_at_path(db_path: &Path) -> Result<Self> {
@@ -282,7 +395,7 @@ impl Database {
     }
 
     fn init_schema_non_destructive(&self) -> Result<()> {
-        self.conn.execute_batch(
+        self.conn.execute_batch(concat!(
             "CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -363,15 +476,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent);
             CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-                title_tok,
-                tags_tok,
-                prompts_tok,
-                conclusions_tok,
-                artifacts_tok,
-                body_tok,
-                tokenize = 'unicode61 remove_diacritics 2'
-            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts ",
+            fts_definition!(),
+            ";
 
             CREATE TABLE IF NOT EXISTS session_chunks (
                 chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -382,6 +489,10 @@ impl Database {
                 char_end INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chunks_doc ON session_chunks(doc_id);
+
+            CREATE TABLE IF NOT EXISTS substring_blocks_v1 (
+                block INTEGER PRIMARY KEY, bits BLOB NOT NULL, checksum BLOB NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS entity_edges (
                 source TEXT NOT NULL,
@@ -406,7 +517,7 @@ impl Database {
                 read_hint TEXT NOT NULL,
                 is_archive INTEGER NOT NULL
             );",
-        )?;
+        ))?;
         self.set_meta("schema_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -422,9 +533,8 @@ impl Database {
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         self.conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row([key], |r| r.get(0))
             .optional()
             .map_err(Into::into)
     }
@@ -444,12 +554,12 @@ impl Database {
 
     /// Read-side freshness checks never need the (sometimes very large)
     /// session ID and exclusion lists used to reconcile a build.
-    pub(crate) fn file_signatures(&self) -> Result<HashMap<String, (String, String, u32)>> {
+    pub(crate) fn file_signatures(&self) -> Result<FileSignatures> {
         let mut stmt = self
             .conn
             .prepare("SELECT path, agent, dep_sig, parser_ver FROM file_cache")?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -466,11 +576,9 @@ impl Database {
                 let path: String = r.get(0)?;
                 let agent: String = r.get(1)?;
                 let dep_sig: String = r.get(2)?;
-                let sids_json: String = r.get(3)?;
                 let parser_ver: i64 = r.get(4)?;
-                let ex_json: String = r.get(5)?;
-                let session_ids: Vec<String> = parse_json_col(&sids_json, 3)?;
-                let excluded_ids: Vec<String> = parse_json_col(&ex_json, 5)?;
+                let session_ids: Vec<String> = parse_json_col(r, 3)?;
+                let excluded_ids: Vec<String> = parse_json_col(r, 5)?;
                 Ok((
                     path,
                     CachedFileMeta {
@@ -494,8 +602,7 @@ impl Database {
                 let path: String = r.get(0)?;
                 let agent: String = r.get(1)?;
                 let dep_sig: String = r.get(2)?;
-                let sids_json: String = r.get(3)?;
-                let session_ids: Vec<String> = parse_json_col(&sids_json, 3)?;
+                let session_ids: Vec<String> = parse_json_col(r, 3)?;
                 Ok((
                     path,
                     CachedFileMeta {
@@ -557,7 +664,7 @@ impl Database {
         &self,
         canonical_id: &str,
     ) -> Result<Vec<SourceRecordRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
                     title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
                     timeline_json, truncated_messages, unsupported_messages
@@ -577,7 +684,7 @@ impl Database {
         &self,
         canonical_id: &str,
     ) -> Result<Option<SourceRecordRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT source_path, canonical_id, native_id, agent, source_priority, msgs, raw_chars,
                     title, title_src, cwd, start_ts, end_ts, prompts_json, asst_json,
                     timeline_json, truncated_messages, unsupported_messages
@@ -853,8 +960,20 @@ impl Database {
         to_upsert: &[(CleanSession, String, Vec<String>)],
         tokenizer: &Tokenizer,
     ) -> Result<(Vec<String>, usize)> {
+        self.stage_sources(removed_paths, dirty_updates)?
+            .commit_after_snapshots(to_delete, to_upsert, tokenizer, &mut || Ok(()))
+            .map(|(paths, count, _)| (paths, count))
+    }
+
+    // The writer connection stays on its original thread. Source changes
+    // are not visible until the same transaction publishes the FTS rows.
+    pub(crate) fn stage_sources(
+        &mut self,
+        removed_paths: &[String],
+        dirty_updates: &[DirtyFileUpdate],
+    ) -> Result<PendingChanges<'_>> {
+        let fresh_files;
         let mut source_changes = 0;
-        let mut removed_raw_paths = Vec::new();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -918,18 +1037,38 @@ impl Database {
                 del_fsc.execute(params![p])?;
                 source_changes += del_sr.execute(params![p])?;
             }
+            // On an empty archive neither row can be stale. Check in this
+            // transaction and require distinct, self-contained updates:
+            // callers may also submit repeated paths or a partial repair.
+            fresh_files = dirty_updates.len() >= 32
+                && tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM source_records)
+                        AND NOT EXISTS(SELECT 1 FROM jsonl_cursors)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+                && {
+                    let mut seen = std::collections::HashSet::with_capacity(dirty_updates.len());
+                    dirty_updates.iter().all(|u| {
+                        seen.insert(&u.path) && u.rows.iter().all(|r| r.source_path == u.path)
+                    })
+                };
             for u in dirty_updates {
-                del_cursor.execute([&u.path])?;
+                if !fresh_files {
+                    del_cursor.execute([&u.path])?;
+                }
                 if let Some(cursor) = &u.cursor {
                     ins_cursor.execute(params![u.path, cursor.offset, cursor.prefix_sha256])?;
                 }
-                let mut cids: Vec<String> = u.rows.iter().map(|r| r.canonical_id.clone()).collect();
-                cids.sort();
+                let mut cids: Vec<_> = u.rows.iter().map(|r| &r.canonical_id).collect();
+                cids.sort_unstable();
                 cids.dedup();
                 // A history file can contain hundreds of sessions. Keep unchanged
                 // records in place and remove just the IDs missing in this snapshot.
                 let ids = serde_json::to_string(&cids)?;
-                source_changes += del_missing.execute(params![u.path, ids])?;
+                if !fresh_files {
+                    source_changes += del_missing.execute(params![u.path, ids])?;
+                }
                 ins_fc.execute(params![
                     u.path,
                     u.agent,
@@ -960,7 +1099,37 @@ impl Database {
                     ])?;
                 }
             }
+        }
+        Ok(PendingChanges {
+            tx,
+            source_changes,
+            fresh_files,
+        })
+    }
+}
 
+pub(crate) struct PendingChanges<'a> {
+    tx: rusqlite::Transaction<'a>,
+    source_changes: usize,
+    fresh_files: bool,
+}
+
+impl PendingChanges<'_> {
+    pub(crate) fn commit_after_snapshots(
+        self,
+        to_delete: &[String],
+        to_upsert: &[SessionUpsertEntry],
+        tokenizer: &Tokenizer,
+        before_commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(Vec<String>, usize, bool)> {
+        let Self {
+            tx,
+            source_changes,
+            fresh_files,
+        } = self;
+        let dense;
+        let mut removed_raw_paths = Vec::new();
+        {
             let mut get_del =
                 tx.prepare("SELECT doc_id, raw_md_path FROM sessions WHERE canonical_id = ?1")?;
             let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
@@ -991,12 +1160,39 @@ impl Database {
             drop(del_sess);
             drop(del_terms);
 
-            upsert_sessions_in_tx(&tx, to_upsert, tokenizer)?;
+            // Skip redundant per-row FTS deletes only when the transaction
+            // itself sees neither existing entries nor orphaned chunks.
+            let empty = to_upsert.len() >= 32
+                && to_upsert.windows(2).all(|w|w[0].0.canonical_id<w[1].0.canonical_id)
+                && tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sessions_fts) AND NOT EXISTS(SELECT 1 FROM session_chunks)",
+                [], |r| r.get::<_, bool>(0))?;
+            // A strictly ordered batch on a new table contains only inserts.
+            // A trigger could move a previously inserted row even later in
+            // this transaction. Keep looking up the final keys in that case.
+            let inserting = empty
+                && tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM sessions)
+                    AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger')
+                    AND NOT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            let ids = upsert_sessions_in_tx(&tx, to_upsert, inserting)?;
+            // A gap or a nonzero AUTOINCREMENT watermark invalidates
+            // every alignment inferred by the parallel substring builder.
+            dense = fresh_files && inserting && ids.iter().copied().eq(1..=to_upsert.len() as i64);
+            write_fts(&tx, to_upsert, tokenizer, empty, ids)?;
         }
+        // Never make live rows visible before their snapshots are ready.
+        // A failed file write rolls the entire transaction back.
+        before_commit()?;
         tx.commit()?;
-        Ok((removed_raw_paths, source_changes))
+        Ok((removed_raw_paths, source_changes, dense))
     }
+}
 
+impl Database {
     /// Delete orphaned sessions and their FTS rows using O(log N) integer `rowid`!
     pub fn delete_sessions_by_canonical(
         &mut self,
@@ -1051,7 +1247,8 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        upsert_sessions_in_tx(&tx, sessions, tokenizer)?;
+        let ids = upsert_sessions_in_tx(&tx, sessions, false)?;
+        write_fts(&tx, sessions, tokenizer, false, ids)?;
         tx.commit()?;
         Ok(())
     }
@@ -1078,10 +1275,8 @@ impl Database {
             let cid: String = r.get(0)?;
             let content_hash: String = r.get(1)?;
             let tok_fp: String = r.get(2)?;
-            let title_json: String = r.get(3)?;
-            let prompt_json: String = r.get(4)?;
-            let title_terms: HashMap<String, usize> = parse_json_col(&title_json, 3)?;
-            let prompt_terms: HashMap<String, usize> = parse_json_col(&prompt_json, 4)?;
+            let title_terms: HashMap<String, usize> = parse_json_col(r, 3)?;
+            let prompt_terms: HashMap<String, usize> = parse_json_col(r, 4)?;
             Ok((
                 cid,
                 CachedClusterTerms {
@@ -1157,16 +1352,12 @@ impl Database {
             let mut upd = tx.prepare(
                 "UPDATE sessions SET tags_json = ?2, entities_json = ?3, wiki_pages_json = ?4 WHERE doc_id = ?1",
             )?;
-            let mut get_fts = tx.prepare(
-                "SELECT title_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
-                 FROM sessions_fts WHERE rowid = ?1",
-            )?;
-            let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
-            let mut ins_fts = tx.prepare(
-                "INSERT INTO sessions_fts (
-                    rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
+            let indexed: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions_fts)", [], |r| {
+                    r.get(0)
+                })?;
+            let mut update_fts =
+                tx.prepare("UPDATE sessions_fts SET tags_tok=?2 WHERE rowid=?1")?;
 
             for (doc_id, tags, entities, wiki_pages, tags_changed) in updates {
                 upd.execute(params![
@@ -1176,35 +1367,12 @@ impl Database {
                     serde_json::to_string(wiki_pages)?,
                 ])?;
 
-                if *tags_changed {
-                    let existing: Option<(String, String, String, String, String)> = get_fts
-                        .query_row(params![doc_id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                        })
-                        .optional()?;
-                    if let Some((
-                        title_tok,
-                        prompts_tok,
-                        conclusions_tok,
-                        artifacts_tok,
-                        body_tok,
-                    )) = existing
-                    {
-                        let tags_tok = safe_fts_tokens(
-                            tokenizer,
-                            &format!("{} {}", tags.join(" "), entities.join(" ")),
-                        );
-                        del_fts.execute(params![doc_id])?;
-                        ins_fts.execute(params![
-                            doc_id,
-                            title_tok,
-                            tags_tok,
-                            prompts_tok,
-                            conclusions_tok,
-                            artifacts_tok,
-                            body_tok,
-                        ])?;
-                    }
+                if indexed && *tags_changed {
+                    let tags_tok = safe_fts_tokens(
+                        tokenizer,
+                        &format!("{} {}", tags.join(" "), entities.join(" ")),
+                    );
+                    update_fts.execute(params![doc_id, tags_tok])?;
                 }
             }
         }
@@ -1271,45 +1439,69 @@ impl Database {
     }
 
     pub fn load_all_sessions(&self) -> Result<Vec<StoredSession>> {
+        let mut out = Vec::new();
+        self.visit_all_sessions(&mut |s| out.push(s))?;
+        Ok(out)
+    }
+
+    /// Validate every column, even for consumers that only retain a few fields.
+    pub(crate) fn visit_all_sessions(&self, visit: &mut dyn FnMut(StoredSession)) -> Result<()> {
+        self.visit_sessions(true, visit)
+    }
+
+    // Wiki and graph generation never retain the assistant preview.
+    pub(crate) fn view_sessions(&self) -> Result<Vec<StoredSession>> {
+        let mut out = Vec::new();
+        self.visit_sessions(false, &mut |s| out.push(s))?;
+        Ok(out)
+    }
+
+    fn visit_sessions(&self, keep_tail: bool, visit: &mut dyn FnMut(StoredSession)) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT doc_id, canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs,
                     raw_chars, tokens, source_path, raw_md_path, prompts_json, asst_tail_json,
                     conclusions_json, artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
              FROM sessions ORDER BY end_ts DESC, canonical_id ASC",
         )?;
-        let rows = stmt.query_map([], row_to_stored_session)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        if !keep_tail && rayon::current_thread_index().is_none() {
+            return Ok(visit_view_batches(stmt.query([])?, visit)?);
         }
-        Ok(out)
+        for row in stmt.query_map([], |r| decode_session(r, keep_tail))? {
+            visit(row?);
+        }
+        Ok(())
     }
 
-    /// Load ONLY matched candidate sessions by integer `doc_id`, chunked to <= 500 params per query.
+    /// Load ONLY matched candidate sessions by integer `doc_id`, in batches of up to 500 IDs.
     pub fn load_sessions_by_doc_ids(&self, doc_ids: &[i64]) -> Result<HashMap<i64, StoredSession>> {
-        let mut map = HashMap::new();
+        let mut map = HashMap::with_capacity(doc_ids.len());
+        self.visit_sessions_by_doc_ids(doc_ids, |s| {
+            map.insert(s.doc_id, s);
+        })?;
+        Ok(map)
+    }
+
+    pub(crate) fn visit_sessions_by_doc_ids(
+        &self,
+        doc_ids: &[i64],
+        mut visit: impl FnMut(StoredSession),
+    ) -> Result<()> {
         if doc_ids.is_empty() {
-            return Ok(map);
+            return Ok(());
         }
-        for chunk in doc_ids.chunks(500) {
-            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
-            let sql = format!(
+        let mut stmt = self.conn.prepare_cached(
                 "SELECT doc_id, canonical_id, id, agent, title, title_src, cwd, start_ts, end_ts, msgs,
                         raw_chars, tokens, source_path, raw_md_path, prompts_json, asst_tail_json,
                         conclusions_json, artifacts_json, tags_json, entities_json, wiki_pages_json, content_hash
-                 FROM sessions WHERE doc_id IN ({})",
-                placeholders.join(",")
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-            let rows = stmt.query_map(params_refs.as_slice(), row_to_stored_session)?;
+                 FROM sessions WHERE doc_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        for chunk in doc_ids.chunks(500) {
+            let rows = stmt.query_map([serde_json::to_string(chunk)?], row_to_stored_session)?;
             for r in rows {
-                let s = r?;
-                map.insert(s.doc_id, s);
+                visit(r?);
             }
         }
-        Ok(map)
+        Ok(())
     }
 
     pub fn get_session_by_id_or_prefix(&self, id_or_prefix: &str) -> Result<Option<StoredSession>> {
@@ -1384,14 +1576,12 @@ impl Database {
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
-            let sessions_s: String = r.get(3)?;
-            let related_s: String = r.get(4)?;
             Ok(TopicPageMeta {
                 slug: r.get(0)?,
                 title: r.get(1)?,
                 file_path: r.get(2)?,
-                sessions: parse_json_col(&sessions_s, 3)?,
-                related_topics: parse_json_col(&related_s, 4)?,
+                sessions: parse_json_col(r, 3)?,
+                related_topics: parse_json_col(r, 4)?,
                 payload_chars: r.get::<_, i64>(5)? as usize,
                 payload_tokens: r.get::<_, i64>(6)? as usize,
                 covered_chars: r.get::<_, i64>(7)? as usize,
@@ -1437,12 +1627,11 @@ impl Database {
              ORDER BY weight DESC, source ASC, target ASC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![q, like, limit as i64], |r| {
-            let s_json: String = r.get(3)?;
             Ok(GraphEdge {
                 source: r.get(0)?,
                 target: r.get(1)?,
                 weight: r.get::<_, i64>(2)? as usize,
-                sessions: parse_json_col(&s_json, 3)?,
+                sessions: parse_json_col(r, 3)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1489,8 +1678,7 @@ impl Database {
             let rows = stmt.query_map([], |r| {
                 let path: String = r.get(0)?;
                 let dep_sig: String = r.get(1)?;
-                let sec_json: String = r.get(2)?;
-                let secrets: Vec<String> = parse_json_col(&sec_json, 2)?;
+                let secrets: Vec<String> = parse_json_col(r, 2)?;
                 Ok((path, dep_sig, !secrets.is_empty()))
             })?;
             for r in rows {
@@ -1585,7 +1773,7 @@ impl Database {
     }
 
     /// Audit ALL persisted tables (`sessions`, `source_records`, `entity_edges`, `topic_pages`,
-    /// `sessions_fts`, and any legacy `file_secret_cache.secrets_json`) for credential leaks.
+    /// `sessions_fts`, search projections, and legacy `file_secret_cache.secrets_json`) for leaks.
     /// Optionally also checks against a collected `Redactor` secret set.
     pub fn scan_db_for_leaks(&self) -> Result<(usize, Vec<DbLeakEntry>)> {
         self.scan_db_for_leaks_with_redactor(None)
@@ -1610,6 +1798,41 @@ impl Database {
                 Ok(messages) => messages.iter().flat_map(|text| scan_blob(text)).collect(),
                 Err(_) => scan_blob(encoded),
             }
+        };
+
+        // Keep SQLite on the reader thread. Bound both the number of rows
+        // and the encoded payload. Oversized rows run in a batch of one.
+        struct AuditRow {
+            table: &'static str,
+            cid: String,
+            metadata: String,
+            prompts: String,
+            replies: String,
+        }
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut flush = |rows: &mut Vec<AuditRow>| {
+            let findings: Vec<_> = rows
+                .par_drain(..)
+                .map(|row| {
+                    let mut hits = scan_blob(&row.metadata);
+                    hits.extend(scan_messages(&row.prompts));
+                    hits.extend(scan_messages(&row.replies));
+                    (!hits.is_empty()).then(|| (format!("db:{}/{}", row.table, row.cid), hits))
+                })
+                .collect();
+            // An indexed parallel iterator preserves the original SQL order.
+            leaks.extend(findings.into_iter().flatten());
+        };
+        let mut enqueue = |row: AuditRow| {
+            let size = row.cid.len() + row.metadata.len() + row.prompts.len() + row.replies.len();
+            if !batch.is_empty() && (batch.len() == 64 || bytes + size > 2 * 1024 * 1024) {
+                flush(&mut batch);
+                bytes = 0;
+            }
+            batch.push(row);
+            bytes += size;
+            checked += 1;
         };
 
         let mut stmt = self.conn.prepare(
@@ -1637,15 +1860,15 @@ impl Database {
         })?;
         for row in rows {
             let (cid, id, title, cwd, sp, rmp, p, a, c, art, tags, ents, pages) = row?;
-            checked += 1;
-            let blob =
-                format!("{id}\n{title}\n{cwd}\n{sp}\n{rmp}\n{c}\n{art}\n{tags}\n{ents}\n{pages}");
-            let mut hits = scan_blob(&blob);
-            hits.extend(scan_messages(&p));
-            hits.extend(scan_messages(&a));
-            if !hits.is_empty() {
-                leaks.push((format!("db:sessions/{cid}"), hits));
-            }
+            enqueue(AuditRow {
+                table: "sessions",
+                cid,
+                metadata: format!(
+                    "{id}\n{title}\n{cwd}\n{sp}\n{rmp}\n{c}\n{art}\n{tags}\n{ents}\n{pages}"
+                ),
+                prompts: p,
+                replies: a,
+            });
         }
 
         let mut sr_stmt = self.conn.prepare(
@@ -1665,14 +1888,15 @@ impl Database {
         })?;
         for row in sr_rows {
             let (sp, cid, nid, title, cwd, p, a) = row?;
-            checked += 1;
-            let mut hits = scan_blob(&format!("{sp}\n{nid}\n{title}\n{cwd}"));
-            hits.extend(scan_messages(&p));
-            hits.extend(scan_messages(&a));
-            if !hits.is_empty() {
-                leaks.push((format!("db:source_records/{cid}"), hits));
-            }
+            enqueue(AuditRow {
+                table: "source_records",
+                cid,
+                metadata: format!("{sp}\n{nid}\n{title}\n{cwd}"),
+                prompts: p,
+                replies: a,
+            });
         }
+        flush(&mut batch);
 
         let mut edge_stmt = self
             .conn
@@ -1716,7 +1940,23 @@ impl Database {
             }
         }
 
-        // Redundant defense-in-depth scan of tokenized FTS5 shadow content (does not double-count `checked`).
+        // Search indexes hold derived copies. Check their content independently
+        // without counting the original sessions twice.
+        if table_has_column(&self.conn, "search_projection_v1", "data")? {
+            let mut stmt = self.conn.prepare(
+                "SELECT doc_id,CAST(data AS BLOB) FROM search_projection_v1 WHERE length(data)>0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                let data = row.get_ref(1)?.as_blob()?;
+                let hits = scan_blob(&crate::recall::projection_audit_text(id, data));
+                if !hits.is_empty() {
+                    leaks.push((format!("db:search_projection_v1/{id}"), hits));
+                }
+            }
+        }
+
         let mut fstmt = self.conn.prepare(
             "SELECT s.canonical_id, f.title_tok, f.tags_tok, f.prompts_tok, f.conclusions_tok, f.artifacts_tok, f.body_tok
              FROM sessions_fts f JOIN sessions s ON s.doc_id = f.rowid",
@@ -1798,13 +2038,53 @@ impl Database {
     }
 }
 
+const WINDOW: usize = 12_000;
+const OVERLAP: usize = 200;
+
+fn fts_fields(s: &CleanSession, labels: String) -> (usize, [String; 6]) {
+    let conclusions: Vec<_> = s.conclusions.iter().map(|c| c.text.as_str()).collect();
+    let artifacts: Vec<_> = s.artifacts.iter().map(|a| a.value.as_str()).collect();
+    let assistant = s.asst.join("\n");
+    let total = assistant.chars().count();
+    let body = if total > 2 * WINDOW {
+        let head: String = assistant.chars().take(WINDOW).collect();
+        let tail: String = assistant.chars().skip(total - WINDOW).collect();
+        format!("{head}\n...\n{tail}")
+    } else {
+        assistant
+    };
+    (
+        total,
+        [
+            s.title.clone(),
+            labels,
+            s.prompts.join("\n"),
+            conclusions.join("\n"),
+            artifacts.join(" "),
+            body,
+        ],
+    )
+}
+
+pub(crate) fn session_samples(s: &CleanSession) -> (Vec<String>, Vec<String>) {
+    let tail = &s.asst[s.asst.len().saturating_sub(4)..];
+    (
+        sample_prompts(&s.prompts, 16),
+        tail.iter().map(|a| clip_str(a, 1200)).collect(),
+    )
+}
+
 fn upsert_sessions_in_tx(
     tx: &rusqlite::Transaction<'_>,
     sessions: &[(CleanSession, String, Vec<String>)],
-    tokenizer: &Tokenizer,
-) -> Result<()> {
+    inserting: bool,
+) -> Result<Vec<i64>> {
+    let mut ids = Vec::new();
     if sessions.is_empty() {
-        return Ok(());
+        return Ok(ids);
+    }
+    if inserting {
+        ids.reserve_exact(sessions.len());
     }
     let mut upsert_sess = tx.prepare(
         "INSERT INTO sessions (
@@ -1837,32 +2117,8 @@ fn upsert_sessions_in_tx(
             wiki_pages_json = excluded.wiki_pages_json,
             content_hash = excluded.content_hash",
     )?;
-    let mut get_doc_id = tx.prepare("SELECT doc_id FROM sessions WHERE canonical_id = ?1")?;
-    let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
-    let mut ins_fts = tx.prepare(
-        "INSERT INTO sessions_fts (
-            rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?;
-    let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
-    let mut del_chunks = tx.prepare("DELETE FROM session_chunks WHERE doc_id = ?1")?;
-    let mut ins_chunk = tx.prepare(
-        "INSERT INTO session_chunks (doc_id, role, msg_idx, char_start, char_end)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut ins_chunk_fts =
-        tx.prepare("INSERT INTO sessions_fts (rowid, body_tok) VALUES (-?1, ?2)")?;
-
     for (s, raw_md_path, wiki_pages) in sessions {
-        let prompts_sample = sample_prompts(&s.prompts, 16);
-        let asst_tail: Vec<String> = s
-            .asst
-            .iter()
-            .rev()
-            .take(4)
-            .rev()
-            .map(|a| clip_str(a, 1200))
-            .collect();
+        let (prompts_sample, asst_tail) = session_samples(s);
 
         upsert_sess.execute(params![
             s.canonical_id,
@@ -1887,75 +2143,258 @@ fn upsert_sessions_in_tx(
             serde_json::to_string(wiki_pages)?,
             s.content_hash,
         ])?;
-
-        let doc_id: i64 = get_doc_id.query_row(params![s.canonical_id], |r| r.get(0))?;
-
-        let title_tok = safe_fts_tokens(tokenizer, &s.title);
-        let tags_tok = safe_fts_tokens(
-            tokenizer,
-            &format!("{} {}", s.tags.join(" "), s.entities.join(" ")),
-        );
-        let prompts_tok = safe_fts_tokens(tokenizer, &s.prompts.join("\n"));
-        let conclusions_text: Vec<&str> = s.conclusions.iter().map(|c| c.text.as_str()).collect();
-        let conclusions_tok = safe_fts_tokens(tokenizer, &conclusions_text.join("\n"));
-        let artifacts_text: Vec<&str> = s.artifacts.iter().map(|a| a.value.as_str()).collect();
-        let artifacts_tok = safe_fts_tokens(tokenizer, &artifacts_text.join(" "));
-        const WINDOW: usize = 12_000;
-        const OVERLAP: usize = 200;
-        let assistant = s.asst.join("\n");
-        let total = assistant.chars().count();
-        let body_tok = if total > 2 * WINDOW {
-            let head: String = assistant.chars().take(WINDOW).collect();
-            let tail: String = assistant.chars().skip(total - WINDOW).collect();
-            safe_fts_tokens(tokenizer, &format!("{head}\n...\n{tail}"))
-        } else {
-            safe_fts_tokens(tokenizer, &assistant)
-        };
-
-        del_fts.execute(params![doc_id])?;
-        ins_fts.execute(params![
-            doc_id,
-            title_tok,
-            tags_tok,
-            prompts_tok,
-            conclusions_tok,
-            artifacts_tok,
-            body_tok,
-        ])?;
-
-        del_chunk_fts.execute(params![doc_id])?;
-        del_chunks.execute(params![doc_id])?;
-        // The weighted index already covers prompts and both assistant windows.
-        // Index only the missing middle, overlapping the seams for split identifiers.
-        if total <= 2 * WINDOW {
-            continue;
+        if inserting {
+            // AUTOINCREMENT survives deletion of the last row.
+            ids.push(tx.last_insert_rowid());
         }
-        let mut base = 0usize;
-        for (msg_idx, text) in s.asst.iter().enumerate() {
-            let len = text.chars().count();
-            let from = (WINDOW - OVERLAP).saturating_sub(base);
-            let to = (total - WINDOW + OVERLAP).saturating_sub(base).min(len);
-            base += len + 1; // newline in the joined text
-            if from >= to {
-                continue;
+    }
+    Ok(ids)
+}
+
+// The weighted index already covers both assistant windows. Borrow the
+// missing middle, overlapping the seams for split identifiers. Offsets are
+// character positions within a single message, even for multi-byte text.
+fn middle_chunks(
+    s: &CleanSession,
+    total: usize,
+) -> impl Iterator<Item = (usize, usize, usize, &str)> {
+    let mut base = 0usize;
+    s.asst.iter().enumerate().flat_map(move |(msg_idx, text)| {
+        let len = text.chars().count();
+        let from = (WINDOW - OVERLAP).saturating_sub(base);
+        let to = (total - WINDOW + OVERLAP).saturating_sub(base).min(len);
+        base += len + 1; // newline between joined messages
+        let byte = |n: usize| {
+            if n == len {
+                text.len()
+            } else {
+                text.char_indices().nth(n).unwrap().0
             }
-            let mid: String = text.chars().skip(from).take(to - from).collect();
-            for (start, end, slice) in chunk_text_slices(&mid, 4_000, OVERLAP) {
-                let (char_start, char_end) = (from + start, from + end);
-                let c_tok = safe_fts_tokens(tokenizer, slice);
-                if !c_tok.is_empty() {
+        };
+        let middle = if from < to {
+            &text[byte(from)..byte(to)]
+        } else {
+            ""
+        };
+        chunk_text_slices(middle, 4_000, OVERLAP)
+            .into_iter()
+            .map(move |(start, end, slice)| (msg_idx, from + start, from + end, slice))
+    })
+}
+
+pub(crate) fn fts_compatible(tx: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND
+            (name='sessions_fts_docsize' OR (name='sessions_fts' AND sql=?1))",
+        [concat!(
+            "CREATE VIRTUAL TABLE sessions_fts ",
+            fts_definition!()
+        )],
+        |r| r.get::<_, bool>(0),
+    )
+}
+
+fn write_fts(
+    tx: &rusqlite::Transaction<'_>,
+    sessions: &[(CleanSession, String, Vec<String>)],
+    tokenizer: &Tokenizer,
+    empty: bool,
+    ids: Vec<i64>,
+) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    debug_assert!(ids.is_empty() || (empty && ids.len() == sessions.len()));
+    use crate::recall::frequencies as freq;
+    // Only a brand new, ordered archive with the expected tokenizer and
+    // document-size table qualifies. An existing archive is never rewritten.
+    let collect = (freq::MIN_SIZE..=freq::MAX_SIZE).contains(&ids.len())
+        && ids.iter().copied().eq(1_i64..=ids.len() as i64)
+        && fts_compatible(tx)?;
+    let lexicon = std::sync::OnceLock::new();
+    let mut weights = Vec::with_capacity(if collect { ids.len() } else { 0 });
+    let mut inserted = ids.into_iter();
+    let mut get_doc_id = tx.prepare("SELECT doc_id FROM sessions WHERE canonical_id = ?1")?;
+    let mut del_fts = tx.prepare("DELETE FROM sessions_fts WHERE rowid = ?1")?;
+    let mut ins_fts = tx.prepare(
+        "INSERT INTO sessions_fts (
+            rowid, title_tok, tags_tok, prompts_tok, conclusions_tok, artifacts_tok, body_tok
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut del_chunk_fts = tx.prepare(DELETE_CHUNK_TOKENS)?;
+    let mut del_chunks = tx.prepare("DELETE FROM session_chunks WHERE doc_id = ?1")?;
+    let mut ins_chunk = tx.prepare(
+        "INSERT INTO session_chunks (doc_id, role, msg_idx, char_start, char_end)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut ins_chunk_fts =
+        tx.prepare("INSERT INTO sessions_fts (rowid, body_tok) VALUES (-?1, ?2)")?;
+
+    const SINGLE_LIMIT: usize = 128 * 1024;
+
+    enum Middle {
+        None,
+        Prepared(Vec<(usize, usize, usize, usize)>),
+        Stream(usize),
+    }
+    struct Tokens {
+        rows: Vec<([usize; 6], Middle)>,
+        weights: Vec<freq::Row>,
+        values: Vec<String>,
+    }
+
+    let prepare = |batch: &[(CleanSession, String, Vec<String>)]| {
+        let fields: Vec<_> = batch
+            .iter()
+            .map(|(s, _, _)| {
+                let labels = format!("{} {}", s.tags.join(" "), s.entities.join(" "));
+                fts_fields(s, labels)
+            })
+            .collect();
+        let mut slots = HashMap::new();
+        let mut texts = Vec::new();
+        let mut intern = |text| {
+            *slots.entry(text).or_insert_with(|| {
+                texts.push(text);
+                texts.len() - 1
+            })
+        };
+        let rows: Vec<_> = fields
+            .iter()
+            .zip(batch)
+            .map(|((total, columns), (session, _, _))| {
+                let columns = columns.each_ref().map(|field| intern(field.as_str()));
+                // Share this batch's tokenization queue with bounded middle
+                // fragments. Large transcripts still stream one slice at a time.
+                let middle = if *total <= 2 * WINDOW {
+                    Middle::None
+                } else if *total > SINGLE_LIMIT {
+                    Middle::Stream(*total)
+                } else {
+                    Middle::Prepared(
+                        middle_chunks(session, *total)
+                            .map(|(msg, start, end, text)| (msg, start, end, intern(text)))
+                            .collect(),
+                    )
+                };
+                (columns, middle)
+            })
+            .collect();
+        let tokenize = |field: &&str| safe_fts_tokens(tokenizer, field);
+        let tokens: Vec<_> = if batch.len() == 1 && texts.len() <= 6 {
+            texts.iter().map(tokenize).collect()
+        } else {
+            texts.par_iter().map(tokenize).collect()
+        };
+        let weights = if collect {
+            let lex = lexicon.get_or_init(|| {
+                freq::Lexicon::select(
+                    rows.iter()
+                        .flat_map(|(idx, _)| idx.iter().map(|&i| tokens[i].as_str())),
+                )
+            });
+            lex.rows(&tokens, rows.iter().map(|(idx, _)| *idx))
+        } else {
+            vec![]
+        };
+        Tokens {
+            weights,
+            rows,
+            values: tokens,
+        }
+    };
+    let mut write = |batch: &[(CleanSession, String, Vec<String>)], tokens: Tokens| -> Result<()> {
+        weights.extend(tokens.weights);
+        for ((s, _, _), (positions, middle)) in batch.iter().zip(tokens.rows) {
+            let doc_id = match inserted.next() {
+                Some(id) => id,
+                None => {
+                    get_doc_id.query_row(params![s.canonical_id], |row| row.get::<_, i64>(0))?
+                }
+            };
+            if !empty {
+                del_fts.execute(params![doc_id])?;
+                del_chunk_fts.execute(params![doc_id])?;
+                del_chunks.execute(params![doc_id])?;
+            }
+            let [title, labels, prompts, conclusions, artifacts, body] =
+                positions.map(|i| tokens.values[i].as_str());
+            ins_fts.execute(params![
+                doc_id,
+                title,
+                labels,
+                prompts,
+                conclusions,
+                artifacts,
+                body
+            ])?;
+
+            let mut add = |msg: usize, start: usize, end: usize, text: &str| -> Result<()> {
+                if !text.is_empty() {
                     ins_chunk.execute(params![
                         doc_id,
                         "assistant",
-                        msg_idx as i64,
-                        char_start as i64,
-                        char_end as i64,
+                        msg as i64,
+                        start as i64,
+                        end as i64,
                     ])?;
-                    let chunk_id = tx.last_insert_rowid();
-                    ins_chunk_fts.execute(params![chunk_id, c_tok])?;
+                    ins_chunk_fts.execute(params![tx.last_insert_rowid(), text])?;
+                }
+                Ok(())
+            };
+            match middle {
+                Middle::None => {}
+                Middle::Prepared(chunks) => {
+                    for (msg, start, end, pos) in chunks {
+                        add(msg, start, end, &tokens.values[pos])?;
+                    }
+                }
+                Middle::Stream(total) => {
+                    for (msg, start, end, slice) in middle_chunks(s, total) {
+                        add(msg, start, end, &safe_fts_tokens(tokenizer, slice))?;
+                    }
                 }
             }
         }
+        Ok(())
+    };
+
+    // Pipeline adjacent batches without sending the SQLite connection to
+    // another thread. The scope joins on errors, with only two batches in
+    // flight. Keep the previous 32 x 32 Ki-character bound but let a
+    // longer conversation borrow room from shorter ones. Very large
+    // records stay isolated so two of them are never materialized at once.
+    let batch_len = |rows: &[(CleanSession, String, Vec<String>)]| {
+        let mut chars = 0usize;
+        rows.iter()
+            .take(32)
+            .take_while(|(s, _, _)| {
+                chars = chars.saturating_add(s.raw_chars);
+                chars <= 1024 * 1024
+            })
+            .count()
+            .max(1)
+    };
+    for group in
+        sessions.chunk_by(|a, b| a.0.raw_chars <= SINGLE_LIMIT && b.0.raw_chars <= SINGLE_LIMIT)
+    {
+        let (mut current, mut rest) = group.split_at(batch_len(group));
+        let mut ready = prepare(current);
+        while !rest.is_empty() {
+            let (batch, tail) = rest.split_at(batch_len(rest));
+            let mut next = None;
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| next = Some(prepare(batch)));
+                write(current, ready)
+            })?;
+            ready = next.expect("scoped tokenization finished");
+            current = batch;
+            rest = tail;
+        }
+        write(current, ready)?;
+    }
+    if let Some(lex) = lexicon.get() {
+        lex.save(tx, &weights)?;
     }
     Ok(())
 }
@@ -1974,16 +2413,23 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
 
 fn open_immutable_uri(db_path: &Path) -> Result<Connection> {
     let raw = db_path.to_string_lossy();
-    let encoded: String = raw
-        .chars()
-        .map(|c| match c {
-            '?' => "%3F".to_string(),
-            '#' => "%23".to_string(),
-            '%' => "%25".to_string(),
-            _ => c.to_string(),
-        })
-        .collect();
-    let uri = format!("file:{encoded}?mode=ro&immutable=1");
+    let mut uri = String::with_capacity(raw.len() + 32);
+    uri.push_str("file:");
+    // A POSIX path may start with // even when the first component is a
+    // local directory. Give SQLite an explicit empty URI authority.
+    #[cfg(unix)]
+    if raw.starts_with("//") {
+        uri.push_str("//");
+    }
+    for c in raw.chars() {
+        match c {
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            '%' => uri.push_str("%25"),
+            _ => uri.push(c),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
     let conn = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -2014,15 +2460,28 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-fn parse_json_col<T: DeserializeOwned>(s: &str, col_idx: usize) -> rusqlite::Result<T> {
+fn parse_json_col<T: DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    col_idx: usize,
+) -> rusqlite::Result<T> {
+    // Borrow the column for the duration of deserialization. Only the
+    // decoded fields need to outlive SQLite's current row.
+    parse_json_value(row.get_ref(col_idx)?, col_idx)
+}
+
+fn parse_json_value<T: DeserializeOwned>(
+    value: ValueRef<'_>,
+    col_idx: usize,
+) -> rusqlite::Result<T> {
+    let s = value.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col_idx, value.data_type(), Box::new(e))
+    })?;
     serde_json::from_str(s).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, Box::new(e))
     })
 }
 
-fn row_to_source_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecordRow> {
-    let p_s: String = r.get(12)?;
-    let a_s: String = r.get(13)?;
+pub(crate) fn row_to_source_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecordRow> {
     Ok(SourceRecordRow {
         source_path: r.get(0)?,
         canonical_id: r.get(1)?,
@@ -2036,22 +2495,48 @@ fn row_to_source_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecordR
         cwd: r.get(9)?,
         start: r.get(10)?,
         end: r.get(11)?,
-        prompts: parse_json_col(&p_s, 12)?,
-        asst: parse_json_col(&a_s, 13)?,
-        timeline: parse_json_col(&r.get::<_, String>(14)?, 14)?,
+        prompts: parse_json_col(r, 12)?,
+        asst: parse_json_col(r, 13)?,
+        timeline: parse_json_col(r, 14)?,
         truncated_messages: r.get(15)?,
         unsupported_messages: r.get(16)?,
     })
 }
 
+// Deserialize as a string, not arbitrary JSON, to preserve malformed-row
+// errors. A Vec of this zero-sized type retains no preview bytes.
+struct CheckedText;
+
+impl<'de> serde::de::Visitor<'de> for CheckedText {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(Self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CheckedText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_string(Self)
+    }
+}
+
 fn row_to_stored_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
-    let prompts_s: String = r.get(14)?;
-    let asst_s: String = r.get(15)?;
-    let concl_s: String = r.get(16)?;
-    let art_s: String = r.get(17)?;
-    let tags_s: String = r.get(18)?;
-    let ent_s: String = r.get(19)?;
-    let pages_s: String = r.get(20)?;
+    decode_session(r, true)
+}
+
+fn decode_session(r: &rusqlite::Row<'_>, keep_tail: bool) -> rusqlite::Result<StoredSession> {
+    let mut session = session_header(r)?;
+    session_fields(&mut session, keep_tail, session_columns(r)?)?;
+    session.content_hash = r.get(21)?;
+    Ok(session)
+}
+
+fn session_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
     Ok(StoredSession {
         doc_id: r.get(0)?,
         canonical_id: r.get(1)?,
@@ -2067,18 +2552,141 @@ fn row_to_stored_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSessio
         tokens: r.get::<_, i64>(11)? as usize,
         source_path: r.get(12)?,
         raw_md_path: r.get(13)?,
-        prompts: parse_json_col(&prompts_s, 14)?,
-        asst_tail: parse_json_col(&asst_s, 15)?,
-        conclusions: parse_json_col(&concl_s, 16)?,
-        artifacts: parse_json_col(&art_s, 17)?,
-        tags: parse_json_col(&tags_s, 18)?,
-        entities: parse_json_col(&ent_s, 19)?,
-        wiki_pages: parse_json_col(&pages_s, 20)?,
-        content_hash: r.get(21)?,
+        prompts: Vec::new(),
+        asst_tail: Vec::new(),
+        conclusions: Vec::new(),
+        artifacts: Vec::new(),
+        tags: Vec::new(),
+        entities: Vec::new(),
+        wiki_pages: Vec::new(),
+        content_hash: String::new(),
     })
 }
 
-fn sample_prompts(prompts: &[String], max_n: usize) -> Vec<String> {
+fn session_columns<'a>(r: &'a rusqlite::Row<'_>) -> rusqlite::Result<[ValueRef<'a>; 7]> {
+    let mut columns = [ValueRef::Null; 7];
+    for (i, value) in columns.iter_mut().enumerate() {
+        *value = r.get_ref(14 + i)?;
+    }
+    Ok(columns)
+}
+
+fn session_fields(
+    session: &mut StoredSession,
+    keep_tail: bool,
+    columns: [ValueRef<'_>; 7],
+) -> rusqlite::Result<()> {
+    session.prompts = parse_json_value(columns[0], 14)?;
+    if keep_tail {
+        session.asst_tail = parse_json_value(columns[1], 15)?;
+    } else {
+        parse_json_value::<Vec<CheckedText>>(columns[1], 15)?;
+    }
+    session.conclusions = parse_json_value(columns[2], 16)?;
+    session.artifacts = parse_json_value(columns[3], 17)?;
+    session.tags = parse_json_value(columns[4], 18)?;
+    session.entities = parse_json_value(columns[5], 19)?;
+    session.wiki_pages = parse_json_value(columns[6], 20)?;
+    Ok(())
+}
+
+// Only the JSON columns leave the reader as encoded bytes. Bound each
+// buffer by both rows and bytes, and leave oversized records on the reader.
+#[derive(Default)]
+struct ViewBatch {
+    bytes: Vec<u8>,
+    rows: Vec<(StoredSession, Option<[usize; 8]>)>,
+}
+
+impl ViewBatch {
+    fn buffer(&mut self, fields: [ValueRef<'_>; 7]) -> Option<[usize; 8]> {
+        let mut ends = [self.bytes.len(); 8];
+        for (i, value) in fields.into_iter().enumerate() {
+            let ValueRef::Text(text) = value else {
+                return None;
+            };
+            if self.bytes.len() + text.len() > 512 * 1024 {
+                return None;
+            }
+            self.bytes.extend_from_slice(text);
+            ends[i + 1] = self.bytes.len();
+        }
+        Some(ends)
+    }
+
+    fn read(&mut self, rows: &mut rusqlite::Rows<'_>) -> rusqlite::Result<bool> {
+        self.bytes.clear();
+        while self.rows.len() < 256 {
+            let Some(row) = rows.next()? else {
+                return Ok(true);
+            };
+            let mut session = session_header(row)?;
+            let fields = session_columns(row)?;
+            let hash = row.get(21);
+            let ends = if hash.is_ok() {
+                self.buffer(fields)
+            } else {
+                None
+            };
+            if ends.is_none() {
+                // Keep field validation in SQL order even on a bad hash.
+                session_fields(&mut session, false, fields)?;
+            }
+            session.content_hash = hash?;
+            self.rows.push((session, ends));
+            if ends.is_none() {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    fn decode(&mut self) -> rusqlite::Result<()> {
+        for (session, ends) in &mut self.rows {
+            if let Some(pos) = ends {
+                let fields =
+                    std::array::from_fn(|i| ValueRef::Text(&self.bytes[pos[i]..pos[i + 1]]));
+                session_fields(session, false, fields)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn visit_view_batches(
+    mut rows: rusqlite::Rows<'_>,
+    visit: &mut dyn FnMut(StoredSession),
+) -> rusqlite::Result<()> {
+    let mut current = ViewBatch::default();
+    let mut next = ViewBatch::default();
+    let mut state = current.read(&mut rows);
+    loop {
+        // Step SQLite on the caller's thread. Surface each read error only
+        // after all earlier rows have passed validation in the same order.
+        let upcoming = if matches!(state, Ok(false)) {
+            let mut decoded = Ok(());
+            let following = rayon::in_place_scope(|scope| {
+                scope.spawn(|_| decoded = current.decode());
+                next.read(&mut rows)
+            });
+            decoded?;
+            following
+        } else {
+            current.decode()?;
+            Ok(true)
+        };
+        for (session, _) in current.rows.drain(..) {
+            visit(session);
+        }
+        if state? {
+            return Ok(());
+        }
+        state = upcoming;
+        std::mem::swap(&mut current, &mut next);
+    }
+}
+
+pub(crate) fn sample_prompts(prompts: &[String], max_n: usize) -> Vec<String> {
     if prompts.len() <= max_n {
         return prompts.iter().map(|p| clip_str(p, 800)).collect();
     }
@@ -2089,22 +2697,19 @@ fn sample_prompts(prompts: &[String], max_n: usize) -> Vec<String> {
 }
 
 pub fn clip_str(s: &str, max_chars: usize) -> String {
-    let mut it = s.chars();
-    let head: String = it.by_ref().take(max_chars).collect();
-    if it.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
+    if s.len() > max_chars {
+        if let Some((end, _)) = s.char_indices().nth(max_chars) {
+            let mut head = String::with_capacity(end + 3);
+            head.push_str(&s[..end]);
+            head.push_str("...");
+            return head;
+        }
     }
+    s.to_owned()
 }
 
 fn safe_fts_tokens(tokenizer: &Tokenizer, raw: &str) -> String {
-    let tok = tokenizer.tokenize_for_fts(raw);
-    if tok.is_empty() {
-        tok
-    } else {
-        Redactor::redact_inplace(&tok)
-    }
+    Redactor::redact_owned(tokenizer.tokenize_for_fts(raw))
 }
 
 pub fn chunk_text_slices(
@@ -2139,4 +2744,50 @@ pub fn chunk_text_slices(
         start += step;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_batches_keep_sql_order_and_report_the_first_bad_field() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path())?;
+        db.conn.execute_batch(
+            r#"WITH RECURSIVE seq(n) AS (
+                   VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<640
+               )
+               INSERT INTO sessions
+               SELECT 641-n, printf('case-%04d', n), 'id', 'a', 'title', 'user', '/work',
+                      0, 1.25, 3, 4, 1, 'file', 'raw.md', json_array('问'||n),
+                      '["one\nline","\ud83d\ude00"]', '[]', '[]', '[]', '[]', '[]', 'key'
+               FROM seq;"#,
+        )?;
+        db.conn.execute(
+            "UPDATE sessions SET asst_tail_json=?1 WHERE canonical_id='case-0300'",
+            [serde_json::to_string(&["文".repeat(180_000)])?],
+        )?;
+        let mut full = db.load_all_sessions()?;
+        assert_eq!(full.len(), 640);
+        assert_eq!(full[256].canonical_id, "case-0257");
+        for row in &mut full {
+            row.asst_tail.clear();
+        }
+        assert_eq!(db.view_sessions()?, full);
+        // A conversion error in the next batch or later in the same row
+        // must not mask an earlier JSON error.
+        db.conn.execute_batch(
+            "UPDATE sessions SET prompts_json='[false]' WHERE canonical_id='case-0256';
+             UPDATE sessions SET agent=x'ff' WHERE canonical_id='case-0257';",
+        )?;
+        let expected = db.load_all_sessions().unwrap_err().to_string();
+        assert_eq!(db.view_sessions().unwrap_err().to_string(), expected);
+        db.conn.execute(
+            "UPDATE sessions SET content_hash=x'ff' WHERE canonical_id='case-0256'",
+            [],
+        )?;
+        assert_eq!(db.view_sessions().unwrap_err().to_string(), expected);
+        Ok(())
+    }
 }

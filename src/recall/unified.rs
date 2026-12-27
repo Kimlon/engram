@@ -2,7 +2,7 @@
 //! the project or relaxes a phrase after an empty result.
 use super::{
     context::brief_with_memories, decision_page, enforce_token_budget, filtered_inbox_page,
-    inbox_defaults, search, InboxFilter, InboxQuery, IndexSnapshot, SearchMode, SearchOptions,
+    inbox_defaults, search_and_check, InboxFilter, InboxQuery, SearchMode, SearchOptions,
 };
 use crate::builder::{format_ymd, KbReadLock};
 use crate::config::Config;
@@ -266,7 +266,7 @@ impl Request {
     }
 
     pub fn run(self, cfg: &Config, root: &Path) -> Result<Answer> {
-        let _lock = KbReadLock::acquire(root)?;
+        let lock = KbReadLock::acquire(root)?;
         let (header, limit) = match self.intent {
             Intent::Resume => ("项目接续 · context --brief\n", 4),
             Intent::Decisions => ("历史决策 · decisions\n", 6),
@@ -330,7 +330,7 @@ impl Request {
                     };
                     filtered_inbox_page(cfg, root, &opts, budget, filter, None)?.render(budget)
                 }
-                Intent::Search => preview(cfg, root, &opts, budget, &mut sources)?,
+                Intent::Search => preview(cfg, root, &opts, budget, &mut sources, &lock)?,
             }
         };
         Ok(Answer {
@@ -349,7 +349,8 @@ pub fn search_preview(
     opts: &SearchOptions,
     budget: usize,
 ) -> Result<String> {
-    preview(cfg, root, opts, budget, &mut Vec::new())
+    let lock = KbReadLock::acquire(root)?;
+    preview(cfg, root, opts, budget, &mut Vec::new(), &lock)
 }
 
 fn preview(
@@ -358,10 +359,12 @@ fn preview(
     opts: &SearchOptions,
     budget: usize,
     sources: &mut Vec<String>,
+    lock: &KbReadLock,
 ) -> Result<String> {
     let mut text = String::from("历史检索 · search\n");
-    text.push_str(&IndexSnapshot::read(cfg, root)?.notice());
-    let page = search(cfg, root, opts, SearchMode::Preview)?;
+    let (page, snapshot) = search_and_check(cfg, root, opts, lock, SearchMode::Preview);
+    text.push_str(&snapshot?.notice());
+    let page = page?;
     let Some(hit) = page.hits.first() else {
         text.push_str(if opts.offset > 0 {
             "本页未命中。\n"

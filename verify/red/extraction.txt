@@ -1,0 +1,42 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib -- extract::tests:: boolean_classifiers_preserve repeated_lines_retain repeated_statements_keep alternating_statements_keep
+# defect: src/extract.rs:270 edit: Lose a blank line in a user request.
+# exit: 101
+# digest: cc2453471f91d40c
+FAIL  extraction. a planted defect made the check fail at src/extract.rs:270: edit: Lose a blank line in a user request. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.15s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 13 tests
+test extract::tests::message_stats_match_joined_token_rounding ... ok
+test extract::tests::cleaning_preserves_whitespace_lines_and_user_request_boundaries ... FAILED
+test extract::tests::change_cues_keep_unicode_word_boundaries_and_match_offsets ... ok
+test extract::tests::repeated_lines_and_fences_keep_first_evidence_and_exact_offsets ... ok
+test extract::tests::conclusion_priority_negation_and_repeated_evidence ... ok
+test recall::decisions::inbox::spans::tests::repeated_statements_keep_each_original_byte_offset ... ok
+test recall::decisions::tests::boolean_classifiers_preserve_unicode_boundaries_and_exact_quotes ... ok
+test extract::tests::duplicate_paths_consume_one_slot_and_preserve_other_kinds ... ok
+test extract::tests::command_ranges_and_shared_version_separators ... ok
+test extract::tests::repeated_paths_and_multiline_versions_keep_order_and_caps ... ok
+test extract::tests::versions_can_continue_after_spaces_or_unicode_across_lines ... ok
+test recall::decisions::tests::repeated_lines_retain_the_current_slice_and_clause_offsets ... ok
+test recall::decisions::inbox::spans::tests::alternating_statements_keep_byte_offsets_and_skip_quotes ... ok
+
+failures:
+
+---- extract::tests::cleaning_preserves_whitespace_lines_and_user_request_boundaries stdout ----
+
+thread 'extract::tests::cleaning_preserves_whitespace_lines_and_user_request_boundaries' (16042525) panicked at src/extract.rs:978:9:
+assertion `left == right` failed
+  left: "开头\n正文\n \n尾部"
+ right: "开头\n\n正文\n \n尾部"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    extract::tests::cleaning_preserves_whitespace_lines_and_user_request_boundaries
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `--lib`

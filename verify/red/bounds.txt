@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib recall::rank::bounds:: && cargo test --locked --test quality broad_search_bounds_ && cargo test --locked --test quality synonym_scores_and_later_pages
+# defect: src/recall/rank/bounds.rs:150 edit: Drop a tied score at the cutoff.
+# exit: 101
+# digest: bcfa46bd0ea42002
+FAIL  bounds. a planted defect made the check fail at src/recall/rank/bounds.rs:150: edit: Drop a tied score at the cutoff. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.08s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 7 tests
+test recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows ... FAILED
+test recall::rank::bounds::tests::repair_keeps_unverified_slots_out_of_pruning ... ok
+test recall::rank::bounds::tests::grouped_title_tag_and_legacy_bounds_never_hide_a_winner ... ok
+test recall::rank::bounds::tests::repair_rejects_unexpected_previews_on_changed_and_retained_rows ... ok
+test recall::rank::bounds::tests::corrupt_previews_and_failed_writes_roll_back_all_repaired_groups ... ok
+test recall::rank::bounds::tests::repairing_one_row_preserves_every_unchanged_preview_window ... ok
+test recall::rank::bounds::tests::edits_moves_deletes_and_damaged_blocks_cannot_hide_a_candidate ... ok
+
+failures:
+
+---- recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows stdout ----
+
+thread 'recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows' (15612035) panicked at src/recall/rank/bounds.rs:337:9:
+assertion `left == right` failed
+  left: []
+ right: [1502]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows
+
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 96 filtered out; finished in 0.12s
+
+error: test failed, to rerun pass `--lib`

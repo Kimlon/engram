@@ -1,0 +1,37 @@
+$ cargo test --locked --lib -- recall::frequencies:: recall::rank::tests::broad_postings recall::candidates:: && cargo test --locked --test quality incremental_common_words_rebuild_after_final_tags_and_keep_native_scores
+mutate frequencies
+files src/recall/frequencies.rs, src/recall/candidates.rs, src/recall/rank/projection.rs
+planted 22 edits from the list you wrote.
+killed    22. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     22 of 22 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    src/recall/frequencies.rs:24  edit: Group weighted BM25 by unweighted counts.. exit 101
+  killed    src/recall/frequencies.rs:50  edit: Accept a hyphenated multi-token phrase.. exit 101
+  killed    src/recall/frequencies.rs:271  edit: Accept a mismatched frequency payload.. exit 101
+  killed    src/recall/frequencies.rs:173  edit: Do not invalidate a replaced FTS posting.. exit 101
+  killed    src/recall/frequencies.rs:176  edit: Do not invalidate a deleted posting.. exit 101
+  killed    src/recall/frequencies.rs:323  edit: Invert presence for concept voting.. exit 101
+  killed    src/recall/frequencies.rs:318  edit: Vote on a partial concept.. exit 101
+  killed    src/recall/frequencies.rs:537  edit: Use zeros for missing terms even when they have postings.. exit 101
+  killed    src/recall/frequencies.rs:512  edit: Ignore the positive row mask.. exit 101
+  killed    src/recall/frequencies.rs:583  edit: Drop long middle chunks.. exit 101
+  killed    src/recall/frequencies.rs:517  edit: Group saturated rows.. exit 101
+  killed    src/recall/frequencies.rs:334  edit: Trust blocks with a missing trigger.. exit 101
+  killed    src/recall/candidates.rs:72  edit: Discard a stronger posting or its tier when a late synonym arrives.. exit 101
+  killed    src/recall/candidates.rs:100  edit: Keep an excluded hit after removal.. exit 101
+  killed    src/recall/candidates.rs:47  edit: Replace an earlier stronger score by a weaker one.. exit 101
+  killed    src/recall/candidates.rs:45  edit: Lose the maximum score across scattered alias chunks.. exit 101
+  killed    src/recall/candidates.rs:122  edit: Ignore sparse and negative candidates in pagination.. exit 101
+  killed    src/recall/candidates.rs:53  edit: Allocate dense columns even for single, sparse hits.. exit 101
+  killed    src/recall/rank/projection.rs:393  edit: Skip the repair after final label updates and lose both affected blocks.. exit 101
+  killed    src/recall/frequencies.rs:363  edit: Repair the wrong range when updates touch a column boundary.. exit 101
+  killed    src/recall/frequencies.rs:555  edit: Use a rare hit to represent ordinary rows.. exit 101
+  killed    src/recall/frequencies.rs:569  edit: Treat a sparse native column as an empty occurrence list.. exit 101

@@ -2,20 +2,21 @@
 # command: cargo test --locked --test unified savings_counts
 # defect: src/efficiency.rs:97 edit: Replay charges every call and counts each source once, retaining negative values.
 # exit: 101
-# digest: e1ba35b5d6b714fc
+# digest: 1ab64239e2c17678
 FAIL  net. a planted defect made the check fail at src/efficiency.rs:97: edit: Replay charges every call and counts each source once, retaining negative values. (exit 101)
-Compiling engram v2.6.0-dev (<project>)
-    Finished `test` profile [unoptimized] target(s) in 1.73s
-     Running tests/unified.rs (<project>/target/engram-verification-1798111694/debug/build/engram/af144c55b00d74d4/out/unified-af144c55b00d74d4)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
+     Running tests/unified.rs (target/debug/build/engram/0467a003ad52f614/out/unified-0467a003ad52f614)
 
-running 1 test
+running 2 tests
 test savings_counts_distinct_sources_and_every_lookup_without_recording_queries ... FAILED
+test masked_session_savings_counts_the_source_once_across_queries ... ok
 
 failures:
 
 ---- savings_counts_distinct_sources_and_every_lookup_without_recording_queries stdout ----
 
-thread 'savings_counts_distinct_sources_and_every_lookup_without_recording_queries' (3939044) panicked at tests/unified.rs:343:5:
+thread 'savings_counts_distinct_sources_and_every_lookup_without_recording_queries' (16138846) panicked at tests/unified.rs:343:5:
 assertion `left == right` failed
   left: 2411
  right: -2989
@@ -25,6 +26,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     savings_counts_distinct_sources_and_every_lookup_without_recording_queries
 
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.85s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.06s
 
 error: test failed, to rerun pass `--test unified`

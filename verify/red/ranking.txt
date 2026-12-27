@@ -1,0 +1,42 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib recall::rank:: && cargo test --locked --test quality broad_search_
+# defect: src/recall/rank/projection.rs:114 edit: Accept damaged or swapped document data.
+# exit: 101
+# digest: 4967ac947a06a552
+FAIL  ranking. a planted defect made the check fail at src/recall/rank/projection.rs:114: edit: Accept damaged or swapped document data. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.14s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 15 tests
+test recall::rank::projection::tests::projection_exact_fields_boundaries_and_tail_substrings ... ok
+test recall::rank::projection::tests::damaged_truncated_and_wrong_document_are_never_reused ... FAILED
+test recall::rank::projection::tests::legacy_writes_and_trigger_loss_invalidate_every_affected_record ... ok
+test recall::rank::projection::tests::projecting_during_view_load_matches_rereading_the_final_rows ... ok
+test recall::rank::bounds::tests::repair_keeps_unverified_slots_out_of_pruning ... ok
+test recall::rank::bounds::tests::upper_scores_cover_every_field_keep_ties_and_prune_only_weaker_rows ... ok
+test recall::rank::bounds::tests::repair_rejects_unexpected_previews_on_changed_and_retained_rows ... ok
+test recall::rank::tests::streaming_and_small_batches_read_every_candidate_including_invalid_fields ... ok
+test recall::rank::bounds::tests::grouped_title_tag_and_legacy_bounds_never_hide_a_winner ... ok
+test recall::rank::projection::tests::fresh_winners_match_sqlite_samples_and_fall_back_on_mismatch ... ok
+test recall::rank::projection::tests::lint_covers_projection_text_even_after_checksum_or_trigger_damage ... ok
+test recall::rank::bounds::tests::corrupt_previews_and_failed_writes_roll_back_all_repaired_groups ... ok
+test recall::rank::bounds::tests::edits_moves_deletes_and_damaged_blocks_cannot_hide_a_candidate ... ok
+test recall::rank::bounds::tests::repairing_one_row_preserves_every_unchanged_preview_window ... ok
+test recall::rank::tests::broad_postings_preserve_scores_and_count_each_concept_once ... ok
+
+failures:
+
+---- recall::rank::projection::tests::damaged_truncated_and_wrong_document_are_never_reused stdout ----
+
+thread 'recall::rank::projection::tests::damaged_truncated_and_wrong_document_are_never_reused' (16077588) panicked at src/recall/rank/projection.rs:703:9:
+assertion failed: decode(4, &data, "").is_none()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    recall::rank::projection::tests::damaged_truncated_and_wrong_document_are_never_reused
+
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.51s
+
+error: test failed, to rerun pass `--lib`

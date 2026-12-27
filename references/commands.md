@@ -4,7 +4,7 @@
 
 用 `engram probe --json` 查看实际解析的 `coverage`。它与 `engram report --json`、MCP `engram_status` 都提供未支持压缩日志的 `unsupported_logs` 汇总，详见[日志覆盖](./clients.md#日志覆盖)。
 
-本页适用于 Engram 2.7.1。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
+本页适用于 Engram 2.7.2。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
 
 全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认[原始来源](./clients.md)可用，执行备份和升级预检。核对结果后，沿用原配置运行 `engram build` 和 `engram lint`。数据库升级到 schema 5 时先在临时目录建库，成功后备份旧库并切换。遇到来源离线、解析失败或删除保护时，先排查原因再重试。
 
@@ -34,7 +34,7 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 - 从 2.1.0 升到 2.3.0 可以沿用已有索引和记忆，SQLite 结构版本仍为 5。脚本读取 `memory suggest` 时请留意新增字段和排序变化。使用 2.2.0 开发版的用户也可直接升级。
 - 读取旧记忆不会改写文件。只要当前或历史记录中有非 `unknown` 的衰减类型或已绑定的约束，`_system/memory.json` 就使用格式 2，旧版会拒读。启用前先备份，更新共用此库的 CLI 和各客户端的 `SKILL.md` 和 `references/`，并重启 MCP 服务。
 - `init`、`install` 和 `report` 也支持 `--json`。用 `engram <子命令> --help` 查看完整参数。
-- `bench` 另用固定合成样本核对首条结果的原话、改述、发言人和修正问题的旧值误召回，并检查能否凭引用在 240 Token 内恢复关键证据。
+- `bench` 单列合成数据生成、全量建库、零变更刷新、命中检索和未命中检索的耗时。检索合计只计入各次查询，输出标明次数。另用固定合成样本核对首条结果的原话、改述、发言人和修正问题的旧值误召回，并检查能否凭引用在 240 Token 内恢复关键证据。
 
 `build --json` 的 `files_appended` 统计通过追加校验的未压缩 Codex 和 Claude Code 日志，计入 `files_parsed`。`jsonl_bytes_reused` 统计跳过重复解码的原始字节数。为了校验文件和脱敏，这部分字节仍需读取。`.jsonl.zst` 变化时整份重读，不计入追加复用。
 

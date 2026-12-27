@@ -1,0 +1,47 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib --test bench_quality --test tooldefs_compact -- tool_schemas_are_expanded fixed_quality_cases compact_catalog_preserves
+# defect: src/main.rs:2032 edit: Omit the reported test source generation interval.
+# exit: 101
+# digest: 1b3766f24fbee8d0
+FAIL  interfaces. a planted defect made the check fail at src/main.rs:2032: edit: Omit the reported test source generation interval. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 1 test
+test mcp::tool_schemas_are_expanded_and_use_the_runtime_enums ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out; finished in 0.00s
+
+     Running tests/bench_quality.rs (target/debug/build/engram/cadb21e2bda1081f/out/bench_quality-cadb21e2bda1081f)
+
+running 1 test
+test fixed_quality_cases_are_independent_of_benchmark_size_and_user_config ... FAILED
+
+failures:
+
+---- fixed_quality_cases_are_independent_of_benchmark_size_and_user_config stdout ----
+
+thread 'fixed_quality_cases_are_independent_of_benchmark_size_and_user_config' (15647516) panicked at tests/bench_quality.rs:31:36:
+missing 测试数据生成  in === Engram Benchmark (2 sessions) ===
+冷启动全量构建：291 ms（22500 原始 tok → 550 页 tok，压缩比 40.9:1，有效 40.9:1）
+增量零变更刷新：2 ms（跳过缓存文件 2/2）
+FTS5 BM25 + 同义词召回平均延迟：3.59 ms（2 组查询共命中 3 条）
+无命中检索中位数 ｜ 单词 0.73 ms ｜ 六词 2.42 ms
+检索质量评测：Top-5 命中率 2/2 ｜ 长正文分块定位=true ｜ full原文恢复=true ｜ 分页一致=true
+多标签主题页：1 ｜ 实体图谱边：0 ｜ 拦截密钥：1 ｜ Lint 泄漏：0（校验 6 文件 + 6 DB 行）
+准备 2.155 ms
+全量建库耗时 296.711 ms ｜ 零变更刷新耗时 2.945 ms
+命中检索合计 7.168 ms（2 次） ｜ 未命中检索合计 9.400 ms（6 次）
+会话级检索评测：Hit@1 7/7 ｜ MRR@5 1.000 ｜ 时间线证据 7/7 ｜ 接续证据 7/7 ｜ 工作区隔离=true ｜ 无答案 2/2
+首条证据评测：原话 2/2 ｜ 改述 2/2 ｜ 引用恢复 5/5 ｜ 修正问题旧值误召回 0/2
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    fixed_quality_cases_are_independent_of_benchmark_size_and_user_config
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
+
+error: test failed, to rerun pass `--test bench_quality`

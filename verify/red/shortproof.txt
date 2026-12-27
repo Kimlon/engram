@@ -1,0 +1,44 @@
+# made by 100x verify mutate
+# command: cargo test --locked --lib recall::substring:: && cargo test --locked --test quality fresh_substring_blocks
+# defect: src/recall/substring/blocks.rs:278 edit: Replace the actual winning answers with truncated previews.
+# exit: 101
+# digest: 248cf46d9b1f7eeb
+FAIL  shortproof. a planted defect made the check fail at src/recall/substring/blocks.rs:278: edit: Replace the actual winning answers with truncated previews. (exit 101)
+Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.10s
+     Running unittests src/lib.rs (target/debug/build/engram/f524cfb88e53e36d/out/engram-f524cfb88e53e36d)
+
+running 8 tests
+test recall::substring::blocks::tests::rolling_positions_preserve_the_four_byte_encoding ... ok
+test recall::substring::blocks::tests::short_filters_must_cover_all_serialized_windows ... ok
+test recall::substring::tests::fallback_matches_across_buffer_sizes_without_crossing_rows ... ok
+test recall::substring::blocks::tests::old_writers_and_winner_changes_invalidate_only_affected_blocks ... ok
+test recall::substring::blocks::tests::short_filters_keep_escaped_sources_clipped_quotes_and_legacy_writes ... ok
+test recall::substring::blocks::tests::archive_mask_is_checked_and_invalidated_with_each_writer ... ok
+test recall::substring::blocks::tests::matches_unindexed_scan_including_json_and_winner_boundaries ... ok
+test recall::substring::blocks::tests::queued_and_streamed_columns_produce_identical_masks ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.08s
+
+   Compiling engram v2.7.1 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.89s
+     Running tests/quality.rs (target/debug/build/engram/3cde20b97a8f693d/out/quality-3cde20b97a8f693d)
+
+running 1 test
+test fresh_substring_blocks_match_a_full_database_scan_and_legacy_search ... FAILED
+
+failures:
+
+---- fresh_substring_blocks_match_a_full_database_scan_and_legacy_search stdout ----
+
+thread 'fresh_substring_blocks_match_a_full_database_scan_and_legacy_search' (16032263) panicked at tests/quality.rs:1721:5:
+assertion failed: masks()? == prepared
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    fresh_substring_blocks_match_a_full_database_scan_and_legacy_search
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 0.76s
+
+error: test failed, to rerun pass `--test quality`
