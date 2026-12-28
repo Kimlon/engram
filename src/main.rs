@@ -68,6 +68,9 @@ struct EvidenceArgs {
     /// Workspace root or configured alias (default: current directory)
     #[arg(long, default_value = ".")]
     cwd: String,
+    /// Limit history to this checkout (requires a directory, not an alias)
+    #[arg(long)]
+    worktree_only: bool,
     /// Time range filter e.g. 30d, 2w, 6m, 2026-01-01
     #[arg(long)]
     since: Option<String>,
@@ -236,6 +239,9 @@ enum Commands {
         /// Filter by workspace directory path segment
         #[arg(long)]
         cwd: Option<String>,
+        /// Limit history to this checkout (requires a directory, not an alias)
+        #[arg(long)]
+        worktree_only: bool,
         /// Filter by exact topic or entity tag
         #[arg(long)]
         tag: Option<String>,
@@ -317,6 +323,9 @@ enum Commands {
         query: String,
         #[arg(long, default_value = ".")]
         cwd: String,
+        /// Limit history to this checkout (requires a directory, not an alias)
+        #[arg(long)]
+        worktree_only: bool,
         #[arg(long, value_enum, default_value = "auto")]
         intent: recall::Intent,
         /// Search only this speaker's messages (requires a query and auto or search)
@@ -343,6 +352,9 @@ enum Commands {
         /// Workspace root or configured alias (default: current directory)
         #[arg(long, default_value = ".")]
         cwd: String,
+        /// Limit history to this checkout (requires a directory, not an alias)
+        #[arg(long)]
+        worktree_only: bool,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -561,7 +573,14 @@ fn writeln_stdout(s: &str) -> Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    // A server must start a fresh snapshot for every tool call. An offline
+    // evaluation, including its nested MCP probes, is one command.
+    let result = if matches!(cli.command, Commands::Mcp) {
+        run(cli)
+    } else {
+        recall::with_worktree_snapshot(|| run(cli))
+    };
+    match result {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(io::stderr(), "[error] {err:#}");
@@ -1002,6 +1021,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             since,
             agent,
             cwd,
+            worktree_only,
             tag,
             limit,
             offset,
@@ -1010,6 +1030,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            if worktree_only {
+                cfg.restrict_to_worktree(cwd.as_deref().unwrap_or_default())?;
+            }
             if role.is_some() && query.trim().is_empty() {
                 bail!("--role requires a non-empty search query");
             }
@@ -1120,12 +1143,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             measurement,
             query,
             cwd,
+            worktree_only,
             intent,
             role,
             max_tokens,
             force_gate,
             json,
         } => {
+            if worktree_only {
+                cfg.restrict_to_worktree(&cwd)?;
+            }
             let measure = measurement.requested()?;
             let request = recall::Request::new_with_role(
                 &cfg,
@@ -1168,6 +1195,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             brief,
             query,
             cwd,
+            worktree_only,
             since,
             agent,
             limit,
@@ -1175,6 +1203,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force_gate,
             json,
         } => {
+            if worktree_only {
+                cfg.restrict_to_worktree(&cwd)?;
+            }
             let measure = measurement.requested()?;
             let key = if brief { "items" } else { "sessions" };
             let _gate = match cli_gate_guard(&cfg, &kb_root, force_gate, json || measure, &[key])? {
@@ -2129,6 +2160,14 @@ impl EvidenceArgs {
         deep: bool,
         limit: Option<u8>,
     ) -> Result<ExitCode> {
+        let mut restricted;
+        let cfg = if self.worktree_only {
+            restricted = cfg.clone();
+            restricted.restrict_to_worktree(&self.cwd)?;
+            &restricted
+        } else {
+            cfg
+        };
         let (defaults, empty_lists, before): (_, &[&str], _) = match &view {
             EvidenceView::Decisions { query, before, .. } => {
                 if query.trim().is_empty() {

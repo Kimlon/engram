@@ -4,7 +4,7 @@
 
 用 `engram probe --json` 查看实际解析的 `coverage`。它与 `engram report --json`、MCP `engram_status` 都提供未支持压缩日志的 `unsupported_logs` 汇总，详见[日志覆盖](./clients.md#日志覆盖)。
 
-本页适用于 Engram 2.7.3。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
+本页适用于 Engram 2.8.0。用 `engram --version` 核对当前 CLI，用 [`engram clients`](./clients.md#核对客户端版本) 比较 Skill 副本与运行中的 MCP。
 
 全局参数为 `--config <配置文件>` 和 `--kb <知识库目录>`。从旧版本升级时先确认[原始来源](./clients.md)可用，执行备份和升级预检。核对结果后，沿用原配置运行 `engram build` 和 `engram lint`。数据库升级到 schema 5 时先在临时目录建库，成功后备份旧库并切换。遇到来源离线、解析失败或删除保护时，先排查原因再重试。
 
@@ -32,6 +32,7 @@ engram eval ~/engram-decisions.json --decisions --json  # 回放独立的决策�
 - `install workbuddy` 和 `install codebuddy` 修改已有 `mcp.json` 前先写 `mcp.json.bak`。保留既有备份，后续按 `.bak.1`、`.bak.2` 递增。配置未变化时不重复备份，备份失败时不覆盖原配置。
 - `init` 和 `install` 支持 `--no-build` 跳过初次建库。`install` 还可用 `--no-skill` 或 `--no-mcp` 跳过对应的客户端配置。
 - `build --quiet` 减少输出，`build --force` 强制全量重建。`--allow-prune` 允许清理受保护的历史会话。遇到离线来源或批量删除警告时先核对来源，避免把该选项当作日常刷新参数。
+- 从 2.7.3 升级到 2.8.0 无需重建索引。更新 CLI 和各客户端 Skill 与参考文档后，重启 MCP 并核对版本。在 Git 工作树根目录查询时，默认包含同仓库其他有效工作树的会话，详见[工作树范围](#git-工作树范围)。
 - 从 2.7.2 升级到 2.7.3 沿用 SQLite 结构版本 5。确认原始日志完整且在线，用旧版备份，用新版恢复到测试库。`upgrade-check` 在临时副本上运行，不更新指定的库。核对 `ready`、会话差异和警告后，再对测试库执行 `build` 和 `lint --json`。首次构建会按新规则重新扫描相邻凭据和手机号。旧备份不会随构建更新，离线来源和无标签引用中的明文也可能保留。验证通过后再更新正式库，同步各客户端 Skill 和 references，重启 MCP。
 - 从 2.0.x 升到 2.1.0 沿用 SQLite 结构版本 5。运行普通的 `engram build` 即可补解析旧版收录的 Antigravity 记录。首次标记[通用对话](#手工指定会话所属项目)前，请保留升级前的备份。
 - 从 2.3.0 升到 2.6.0 仍沿用 SQLite 结构版本 5。更新分词器后，首次 `build` 会刷新全文索引和聚类缓存。先用旧版备份，再用新版预检，确认 `ready` 为真且会话差异符合预期后再切换。
@@ -192,6 +193,23 @@ engram recall "SQLite WAL" --role assistant --cwd .
 
 2.1.0 起，`--role prompt` 只查用户消息，`--role assistant` 只查助手消息。必须给出非空查询，`auto` 会选择 `search`。也可显式指定 `--intent search`，其他意图不能与 `--role` 同用。MCP 的 `role` 遵循同样规则。后续翻页用[关键词检索](#跨客户端检索与展开)，保留发言人和项目范围。
 
+#### Git 工作树范围
+
+`recall`、`context`、`decisions`、`inbox` 和带 `--cwd` 的 `search` 按会话的有效归属目录检索。普通目录匹配自身及子目录。选中本机 Git 主工作树或关联工作树的根目录时，查询还会包含同一仓库的其他有效工作树及其子目录。
+
+```bash
+engram context --cwd /work/reader                # 包含关联工作树
+engram context --cwd /work/reader --worktree-only
+engram search "SQLite" --cwd . --worktree-only
+```
+
+- Engram 在查询时核对主工作树的 `.git` 公共目录、工作树登记信息和各工作树的反向指向，无需重建索引。自动识别需要本机 Git 读取配置，裸仓库、指定了 `core.worktree` 的仓库或无法核实的配置沿用原目录范围。只凭目录同名或远端地址相同不会合并。已删除的工作树或损坏的关联无法自动补入。需要查旧会话时可明确指定旧目录，或用 `workspace_aliases` 列出这些路径。
+- 使用软链接路径，或在不区分大小写的文件系统上使用大小写不同的路径时，Engram 同时匹配指定根目录的传入路径和真实路径。单工作树查询在两种路径下都排除已核实的嵌套工作树。不会从真实路径反查未知的软链接。
+- 同一条 CLI 命令复用 Git 登记信息。常驻 MCP 每次工具调用都会重新核对，增删工作树后无需重启。
+- 指定子目录时不向上查找仓库。别名仍按配置的目录及其子目录匹配，路径片段仍按原规则匹配。
+- 只查一个工作树时，请用其根目录和 `--worktree-only`，这也会排除嵌套在其中的其他有效工作树。单次限定时须使用目录路径，不能用别名或片段。`search` 要同时指定 `--cwd`，普通 `search` 省略目录会跨项目搜索。翻页时保留原目录和工作树选项。待办检查点按解析出的目录集合区分，增加或移除工作树后可能需要重新保存检查点。
+- 自动识别不改写会话归属。手工记忆、`memory suggest`、`workspace` 和隐私过滤沿用原目录范围。`context --brief` 的 Git 和清单检查仍针对选定的本地目录。
+
 #### 判断是否需要检索
 
 `engram recall "翻译以下内容" --plan` 仅按问法和参数给出 JSON 建议，不打开知识库、不刷新索引。返回 `intent`、`max_tokens`、`reason` 和 `action`。遇到明确的历史问题、指定非自动意图或发言人时建议 `lookup`。仅处理本轮材料时可建议 `skip`，`check_context` 表示先判断已有证据是否足够。工具无法看到客户端的完整上下文。去掉 `--plan` 才会执行查询。此选项仅限 CLI，不能与 `--force-gate`、`--measure` 或 `--if-known` 同用。
@@ -232,12 +250,12 @@ engram savings --cwd /work/reader --query "登录态" --query "登录态" --quer
 `engram context --brief --cwd . --json` 或 `engram_context(brief=true, cwd="/work/reader")` 聚合多条会话。用 `items[].session_id` 和 `reference` 回查原文，`truncated` 表示预算未展示完整内容。仅显式选择该模式或统一入口的项目接续时核对本机目录。单目录下的 `Cargo.toml`、`package.json` 或 `pyproject.toml` 只读简单版本字段。Git 指标对应根目录的短提交号与 porcelain 变更条目数，未跟踪目录合计一条，忽略子模块。未读到的字段不作推断。
 
 ```bash
-engram context                                      # 当前目录下最近的工作
+engram context                                      # 当前项目最近的工作
 engram context "登录态 崩溃" --cwd /work/reader --max-tokens 1200
 engram context --cwd /work/reader --limit 3 --since 30d --agent codex --json
 ```
 
-- `engram context [query]` 默认用当前目录（`--cwd .`），按绝对路径匹配项目及其子目录。省略查询词时查看近期会话。指定查询后，只从该项目中找相关记录。没有命中时不会扩大到其他项目。
+- `engram context [query]` 默认用当前目录（`--cwd .`），遵循 [Git 工作树范围](#git-工作树范围)。省略查询词时查看近期会话。指定查询后，只从该项目中找相关记录。没有命中时不会扩大到其他项目。
 - `--limit` 默认 3，范围 1–8。`--since` 接受 `30d`、`2w`、`6m` 或日期。`--agent` 限定来源客户端。可选 `--max-tokens`、`--json` 和 `--force-gate`，见下方预算与门禁说明。
 - 优先核对用户修正、决策、待验证事项和产物。用会话 ID 追溯原文，避免将助手进度误当成最终结果。
 - 预算紧时给相关修正和结论留出更多篇幅，长回复按估算 token 预算优先摘取命中处。对于能识别出原请求和字段的连续更正，优先展示该字段的最新更正。单独询问字段或显式限定用户消息时也会追踪更正。遇到 `timeout/retry` 这样的多字段列表，单说“改为 8s”时不推断所指字段。明确说“将 timeout 改为 8s”后，紧接着的“改为 9s”沿用 timeout。用 `ThetaRead timeout` 或 `ThetaRead 的 timeout` 查询时，优先显示 timeout 的最新更正，并过滤只确认其他字段改值的答复。英文标识符按完整名称匹配，忽略大小写，`timeout` 和 `timeout_ms` 分开处理。决策查询按时间列出相关更正。若预算连完整命中词都放不下，则跳过该匹配摘录。同一目录内可合并同一发言角色的重复证据，保留展示条目的来源。普通 `context --json` 在预算内用 `folded_sources` 列出证据全部折叠的会话 ID，这些会话不计入 `archive_tokens`。若后续会话有不同摘录却因预算不足整条未显示，返回 `partial: true`，正文在空间足够时也会提示。需要逐条核对时用 `search` 和 `show`。
@@ -1065,6 +1083,8 @@ engram eval ~/engram-decisions.json --decisions --all-pages --strict --json
 
 `engram_recall`、`engram_context`（含 `brief=false`）、`engram_decisions` 和 `engram_inbox` 必须用项目根目录绝对路径或已配置的别名作为 `cwd`。传 `.`、相对目录或未配置的短名称会在自动刷新前返回 `-32602`。`engram_search` 仍允许路径片段，省略 `cwd` 时跨项目检索。
 
+这五个工具都支持可选布尔参数 `worktree_only`。例如 `engram_search(query="SQLite", cwd="/work/reader", worktree_only=true)` 只查指定工作树。详见 [Git 工作树范围](#git-工作树范围)。
+
 | 工具名 | 参数与返回内容 |
 |---|---|
 | `engram_status` | 无参数。返回 `server_version`、`skill_bundle`、`gate`、`has_unindexed_changes`、`health`、统计与客户端来源 |
@@ -1142,6 +1162,7 @@ CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输
   "sources": [],
   "sources_only": false,
   "codex_archived_sessions": false,
+  "worktree_only": false,
   "workspace_aliases": {
     "reader": ["/work/reader", "~/worktrees/reader-fix"]
   },
@@ -1172,6 +1193,8 @@ CLI 的 `show` 和 `read-topic` 支持人工检查时用 `--unlimited` 解除输
 
 `codex_archived_sessions` 默认关闭，开启后将 `~/.codex/archived_sessions/` 加入默认来源。`sources_only` 为 `true` 时仅使用显式来源。普通会话目录中的压缩日志无需开启此选项，详见 [Codex 来源说明](./clients.md#codex)。
 
-CLI 的 `context` 和 `search` 共用 `workspace_aliases`。上例中，`--cwd reader` 匹配两个目录及其子目录，`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。未配置别名的短名称按路径片段匹配，可能包含同名项目。在 MCP 中，只有 `engram_search` 支持这种片段匹配。
+设 `"worktree_only": true` 可关闭[工作树自动合并](#git-工作树范围)。MCP 单次传 `worktree_only=false` 不能解除此限制。无需重建索引，修改后重启常驻 MCP 服务。
+
+CLI 的 `context` 和 `search` 共用 `workspace_aliases`。上例中，`--cwd reader` 只匹配列出的两个目录及其子目录，不自动加入其他工作树。未配置别名的短名称按路径片段匹配，可能包含同名项目。在 MCP 中，只有 `engram_search` 支持这种片段匹配。
 
 别名不能含路径分隔符，英文字母不区分大小写。每个别名至少配置一个绝对路径或 `~/` 开头的路径。上例中的 `reader` 有两个根目录，手工绑定时需选定其中一个具体路径。修改别名无需重建索引，重启常驻 MCP 服务以加载新配置。

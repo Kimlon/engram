@@ -9,6 +9,7 @@ use crate::recall::{
 };
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -447,7 +448,9 @@ fn handle_rpc_inner(
                     ));
                 }
             };
-            dispatch_tool(cfg, kb_root, name, &args, refresh_count)
+            recall::with_worktree_snapshot(|| {
+                dispatch_tool(cfg, kb_root, name, &args, refresh_count)
+            })
         }
         other => Err(RpcError::new(
             JSONRPC_METHOD_NOT_FOUND,
@@ -797,6 +800,23 @@ fn measured_text(
     }
 }
 
+// Only called after checking the tool name and its argument allowlist.
+fn project_config<'a>(cfg: &'a Config, args: &Value) -> Result<Cow<'a, Config>, RpcError> {
+    if !flag(args, "worktree_only")? {
+        return Ok(Cow::Borrowed(cfg));
+    }
+    let cwd = req_nonempty_str(args, "cwd")?;
+    if crate::config::workspace_root(cwd).is_none() {
+        return Err(RpcError::new(
+            JSONRPC_INVALID_PARAMS,
+            "worktree_only requires an absolute cwd",
+        ));
+    }
+    let mut scoped = Cow::Borrowed(cfg);
+    scoped.to_mut().worktree_only = true;
+    Ok(scoped)
+}
+
 fn dispatch_tool(
     cfg: &Config,
     kb_root: &Path,
@@ -943,6 +963,7 @@ fn dispatch_tool(
                 args,
                 &[
                     "cwd",
+                    "worktree_only",
                     "intent",
                     "query",
                     "role",
@@ -952,6 +973,7 @@ fn dispatch_tool(
                     "if_known",
                 ],
             )?;
+            let cfg = &project_config(cfg, args)?;
             let (measure, known) = measurement(args)?;
             let cwd = req_nonempty_str(args, "cwd")?;
             project_directory(cfg, cwd)?;
@@ -1008,6 +1030,7 @@ fn dispatch_tool(
                     "since",
                     "agent",
                     "cwd",
+                    "worktree_only",
                     "tag",
                     "limit",
                     "offset",
@@ -1015,6 +1038,7 @@ fn dispatch_tool(
                     "force_gate",
                 ],
             )?;
+            let cfg = &project_config(cfg, args)?;
             let query = req_nonempty_str(args, "query")?.to_string();
             let role = search_role(args)?;
             let since = opt_str(args, "since")?;
@@ -1086,7 +1110,15 @@ fn dispatch_tool(
         "engram_context" | "engram_decisions" | "engram_inbox" => {
             let decisions = name == "engram_decisions";
             let inbox = name == "engram_inbox";
-            let shared: &[&str] = &["cwd", "since", "agent", "limit", "max_tokens", "force_gate"];
+            let shared: &[&str] = &[
+                "cwd",
+                "worktree_only",
+                "since",
+                "agent",
+                "limit",
+                "max_tokens",
+                "force_gate",
+            ];
             let specific: &[&str] = if decisions {
                 &[
                     "query", "deep", "status", "overview", "by_day", "kind", "kinds", "cursor",
@@ -1112,6 +1144,7 @@ fn dispatch_tool(
                 &["query", "brief", "measure", "if_known"]
             };
             validate_allowed_keys(args, &[shared, specific].concat())?;
+            let cfg = &project_config(cfg, args)?;
             let (measure, known) = measurement(args)?;
             let brief = flag(args, "brief")?;
             let cwd = req_nonempty_str(args, "cwd")?.to_owned();

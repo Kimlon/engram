@@ -237,7 +237,7 @@ fn manifest(dir: &Path) -> Option<(&'static str, String)> {
     None
 }
 
-fn git(dir: &Path) -> Option<Command> {
+pub(crate) fn git(dir: &Path) -> Option<Command> {
     if !dir.join(".git").exists() {
         return None;
     }

@@ -115,6 +115,7 @@ impl Case {
             "SELECT canonical_id, agent, cwd FROM sessions WHERE canonical_id IN (SELECT value FROM json_each(?1))")?;
         let mut rows = lookup.query([serde_json::to_string(&self.expected)?])?;
         let mut reason = "missing_target";
+        let matches = recall::history_matcher(cfg, self.cwd.as_deref().unwrap_or_default());
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let agent: String = row.get(1)?;
@@ -123,9 +124,7 @@ impl Case {
                 .agent
                 .as_ref()
                 .is_none_or(|a| agent.eq_ignore_ascii_case(a.trim()))
-                && self.cwd.as_ref().is_none_or(|w| {
-                    recall::workspace_matches(cfg, w, manual.get(&id).unwrap_or(&cwd))
-                })
+                && matches(manual.get(&id).unwrap_or(&cwd))
             {
                 return Ok("not_top5");
             }

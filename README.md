@@ -9,7 +9,9 @@
 
 *Local conversation search and project recall for 15+ AI clients, available as a Rust CLI and a stdio MCP server.*
 
-**Engram 2.7.3** 修复相邻凭据和手机号漏脱敏的问题，保护 `search --json` 返回的历史结论。MCP 项目查询会在刷新前核对项目范围。已有归档请先看[升级步骤](#从旧版升级)。
+**Engram 2.8.0** 自动识别 [Git 工作树](#git-工作树范围)。在工作树根目录运行 `engram recall`，可以接续同一仓库其他工作树的讨论。只想看当前工作树时，加上 `--worktree-only`。
+
+2.7.3 修复相邻凭据和手机号漏脱敏的问题，保护 `search --json` 返回的历史结论。MCP 项目查询会在刷新前核对项目范围。已有归档请先看[升级步骤](#从旧版升级)。
 
 2.7.2 加快建库、增量更新和常用词检索，缩小内置词典与程序体积，保留可独立阅读的 Markdown 快照。修复增量更新时跨会话引用可能漏脱敏的问题。
 
@@ -66,6 +68,8 @@ engram search "SQLITE_BUSY" --cwd .
 | 确认一句话是谁说的 | `engram show <会话ID> --at '<引用>'` | `engram_show`，传同一条结果的 `session_id` 和 `at` |
 
 默认知识库位于 `~/engram-kb`。**不带项目范围的 `search` 会搜索整个知识库**，限定当前项目请加 `--cwd .`。MCP 项目工具使用绝对目录或已配置的别名。项目内检索为空时不会自动扩大范围。
+
+在 Git 工作树根目录查询时，默认也能找到主工作树和其他关联工作树的会话。只查当前工作树可用 `engram recall --worktree-only`，详见[工作树范围](#git-工作树范围)。
 
 ---
 
@@ -136,10 +140,10 @@ engram search "SQLITE_BUSY" --cwd .
 | Linux x64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x64 | 本版暂未验证，建议暂缓升级 |
 
-以下以 macOS Apple Silicon 版 2.7.3 的文件名为例。请以发布页实际提供的版本和平台为准，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
+以下以 macOS Apple Silicon 版 2.8.0 的文件名为例。请以发布页实际提供的版本和平台为准，在下载目录中核对 SHA-256，显示 `OK` 后再解压。Linux 可用 `sha256sum`。
 
 ```bash
-archive=engram-v2.7.3-aarch64-apple-darwin.tar.gz
+archive=engram-v2.8.0-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
@@ -155,7 +159,7 @@ install -m 755 ./engram "$HOME/.local/bin/engram"
 
 ### 从源码编译
 
-需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.7.3`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
+需要 Rust 1.89 或更新版本。在源码根目录运行以下命令，本版预期输出 `engram 2.8.0`。已有旧版时，请在安装前先看[升级步骤](#从旧版升级)。
 
 ```bash
 cargo build --release --locked
@@ -174,6 +178,12 @@ install -m 755 target/release/engram ~/.local/bin/engram
 ---
 
 ## 从旧版升级
+
+### 从 2.7.3 升级到 2.8.0
+
+工作树范围在查询时识别，沿用 SQLite 结构版本 5，无需重建索引。更新 CLI 和各客户端的 Skill 与参考文档后，重启 MCP 并[核对版本](./references/clients.md#核对客户端版本)。
+
+如果各工作树需要分开查，在配置中设置 `"worktree_only": true`。查询范围变化后，`inbox --since-last` 可能需要重新保存检查点。更早版本升级时，请先核对下方对应版本的升级步骤。
 
 ### 从 2.7.2 升级到 2.7.3
 
@@ -420,7 +430,7 @@ engram install dsh
 
 ### 一次查询接续项目或查找历史
 
-在项目根目录运行 `engram recall`，先看上次做到了哪一步、用户改过哪些要求、还有什么待验证。默认范围是当前目录及其子目录。从别处运行时，用 `--cwd /work/reader` 指定项目根目录，也可以用[已配置的别名](#常用进阶配置与自定义)。
+在项目根目录运行 `engram recall`，先看上次做到了哪一步、用户改过哪些要求、还有什么待验证。从别处运行时，用 `--cwd /work/reader` 指定项目根目录，也可以用[已配置的别名](#常用进阶配置与自定义)。
 
 ```bash
 engram recall
@@ -431,6 +441,19 @@ engram recall "升级后保留原有文件" --intent search --cwd /work/reader
 ```
 
 默认的 `auto` 按中英文提问选择一种查询，并在结果中标明。也可用 `--intent` 指定 `resume`（接续）、`inbox`（待办）、`decisions`（决策）、`memory`（长期记忆）或 `search`（检索），此时问题只填主题。未命中时不会自动扩大项目范围或放宽匹配条件。
+
+### Git 工作树范围
+
+比如在主工作树讨论过 SQLite，后来切到另一个 Git worktree 修复问题。在新工作树根目录运行下面的命令，就能回查当时的讨论。
+
+```bash
+engram recall "为什么选择 SQLite"
+engram search "SQLite" --cwd . --worktree-only  # 仅查当前工作树
+```
+
+`recall`、`context`、`decisions`、`inbox` 和指定了 `--cwd` 的 `search` 通常查所选目录及其子目录。选中本机 Git 工作树根目录时，Engram 还会查同一仓库中仍可核实的其他工作树及其子目录。独立克隆即使同名或远端地址相同也不会自动合并。显式传入指向工作树根目录的软链接时，查询同时匹配传入路径和真实路径。指定子目录或配置的别名时按原范围查。
+
+只查一个工作树时，指定它的根目录并加 `--worktree-only`。这会排除嵌套在其中的其他有效工作树。MCP 对应 `worktree_only=true`，例如 `engram_recall` 传 `{"cwd":"/work/reader","worktree_only":true}`。单次限定范围时须用目录路径，不能用别名或片段。手工记忆、记忆候选、会话归属和隐私设置仍按原目录处理。详见[识别条件与限制](./references/commands.md#git-工作树范围)。
 
 ### 在 AI 客户端里提问
 
@@ -684,6 +707,7 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
   "sources": [],
   "sources_only": false,
   "codex_archived_sessions": false,
+  "worktree_only": false,
   "workspace_aliases": {
     "reader": ["/work/reader", "~/worktrees/reader-fix"]
   },
@@ -701,7 +725,8 @@ CLI 修改绑定后，使用同一知识库的 MCP 服务在下次查询时就�
 }
 ```
 
-- `workspace_aliases` 把一个别名映射到一个或多个项目根目录，无需重建索引。上例中 `engram context --cwd reader` 会合并两个目录及其子目录的记录。`--cwd /work/reader` 只匹配第一个目录及其子目录，不会命中 `/work/reader-old`。CLI 的 `context` 和 `search` 会把未配置别名的短名称按路径片段匹配，同名项目请用绝对路径。`workspace bind` 只能使用指向单个目录的别名。
+- 设 `"worktree_only": true` 可默认关闭工作树自动合并。无需重建索引，修改配置后重启常驻 MCP 服务。
+- `workspace_aliases` 把一个别名映射到一个或多个项目根目录，无需重建索引。上例中 `engram context --cwd reader` 只匹配列出的两个目录及其子目录，不自动加入其他工作树。CLI 的 `context` 和 `search` 会把未配置别名的短名称按路径片段匹配，同名项目请用绝对路径。`workspace bind` 只能使用指向单个目录的别名。
 - `domain_words` 可添加项目名、内部框架或专有名词，防止中文分词器切碎。
 - `synonyms` 可添加业务同义词组，用中文名检索英文代码会话。
 - `ENGRAM_CONFIG` 指定配置文件。未显式指定配置时，`ENGRAM_KB` 可覆盖默认知识库目录。也可直接传 `--kb` 指定目录。

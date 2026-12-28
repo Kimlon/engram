@@ -1,3 +1,6 @@
+mod worktrees;
+pub use worktrees::with_worktree_snapshot;
+
 use crate::bindings::Bindings;
 use crate::config::{workspace_root, Config};
 use crate::db::Database;
@@ -12,11 +15,24 @@ pub fn workspace_matches(cfg: &Config, filter: &str, cwd: &str) -> bool {
 pub(super) enum Workspace {
     All,
     Roots(Vec<String>),
+    Single {
+        roots: Vec<String>,
+        excluded: Vec<String>,
+    },
     Segment(String),
 }
 
 impl Workspace {
     pub(super) fn new(cfg: &Config, filter: &str) -> Self {
+        Self::resolve(cfg, filter, false)
+    }
+
+    /// Only session history expands. Local checks and manual memory remain literal.
+    pub(super) fn history(cfg: &Config, filter: &str) -> Self {
+        Self::resolve(cfg, filter, true)
+    }
+
+    fn resolve(cfg: &Config, filter: &str, history: bool) -> Self {
         let filter = filter.trim();
         if filter.is_empty() {
             return Self::All;
@@ -30,31 +46,73 @@ impl Workspace {
             return Self::Roots(paths.iter().filter_map(|p| workspace_root(p)).collect());
         }
         let path = filter.replace('\\', "/");
-        if matches!(path.as_str(), "." | "..") || path.starts_with("./") || path.starts_with("../")
+        let root = if matches!(path.as_str(), "." | "..")
+            || path.starts_with("./")
+            || path.starts_with("../")
         {
-            let root = std::env::current_dir()
+            std::env::current_dir()
                 .ok()
-                .and_then(|dir| workspace_root(dir.join(path).to_str()?));
-            return Self::Roots(root.into_iter().collect());
-        }
-        if path.starts_with('/')
+                .and_then(|dir| workspace_root(dir.join(path).to_str()?))
+        } else if path.starts_with('/')
             || path == "~"
             || path.starts_with("~/")
             || matches!(path.as_bytes(), [_, b':', b'/', ..])
         {
-            return Self::Roots(workspace_root(&path).into_iter().collect());
+            workspace_root(&path)
+        } else {
+            return Self::Segment(format!(
+                "/{}/",
+                path.trim_end_matches('/').to_ascii_lowercase()
+            ));
+        };
+        let Some(root) = root else {
+            return Self::Roots(Vec::new());
+        };
+        if !history {
+            return Self::Roots(vec![root]);
         }
-        Self::Segment(format!(
-            "/{}/",
-            path.trim_end_matches('/').to_ascii_lowercase()
-        ))
+        let Some(checkouts) = worktrees::checkouts(&root) else {
+            return Self::Roots(vec![root]);
+        };
+        let mut roots = if cfg.worktree_only {
+            vec![checkouts.current.clone()]
+        } else {
+            (*checkouts.roots).clone()
+        };
+        if root != checkouts.current {
+            roots.push(root);
+        }
+        if !cfg.worktree_only {
+            return Self::Roots(roots);
+        }
+
+        // Apply each nested checkout boundary in both the physical and the
+        // requested spelling. Never resolve paths from an archived session.
+        let mut excluded = Vec::new();
+        for peer in checkouts.roots.iter() {
+            let Some(relative) = peer.strip_prefix(&checkouts.current) else {
+                continue;
+            };
+            if !relative.is_empty() {
+                excluded.extend(roots.iter().map(|base| format!("{base}{relative}")));
+            }
+        }
+        if excluded.is_empty() {
+            Self::Roots(roots)
+        } else {
+            Self::Single { roots, excluded }
+        }
     }
 
-    fn matches(&self, cwd: &str) -> bool {
+    pub(super) fn matches(&self, cwd: &str) -> bool {
         match self {
             Self::All => true,
             Self::Roots(roots) => workspace_root(cwd)
                 .is_some_and(|path| roots.iter().any(|root| path.starts_with(root))),
+            Self::Single { roots, excluded } => workspace_root(cwd).is_some_and(|path| {
+                roots.iter().any(|root| path.starts_with(root))
+                    && !excluded.iter().any(|p| path.starts_with(p))
+            }),
             Self::Segment(segment) => {
                 format!("/{}/", cwd.replace('\\', "/").to_ascii_lowercase()).contains(segment)
             }
@@ -64,7 +122,9 @@ impl Workspace {
     pub(super) fn exact(&self, cwd: &str) -> bool {
         match self {
             Self::All => false,
-            Self::Roots(roots) => workspace_root(cwd).is_some_and(|path| roots.contains(&path)),
+            Self::Roots(roots) | Self::Single { roots, .. } => {
+                workspace_root(cwd).is_some_and(|path| roots.contains(&path))
+            }
             Self::Segment(segment) => cwd
                 .replace('\\', "/")
                 .trim_matches('/')

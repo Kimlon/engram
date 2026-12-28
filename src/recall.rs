@@ -34,8 +34,8 @@ pub(crate) use substring::blocks::{
 };
 
 use substring::{run_substring_fallback_candidates, Scan};
-pub use workspace::workspace_matches;
 use workspace::Workspace;
+pub use workspace::{with_worktree_snapshot, workspace_matches};
 
 // Build the optional ranking data at the same archive size on a fresh
 // import, on growth, and on a clean rebuild of an older database.
@@ -46,10 +46,20 @@ pub(crate) fn backfill_search_indexes(db: &Database, count: usize) -> Result<()>
     rank::backfill_search_projection(db, count)
 }
 
+/// Evaluate expected session identities with the same scope as search.
+pub fn history_matcher(cfg: &Config, filter: &str) -> impl Fn(&str) -> bool {
+    let workspace = Workspace::history(cfg, filter);
+    move |cwd| workspace.matches(cwd)
+}
+
 pub(crate) fn scope_key(cfg: &Config, scope: &str) -> String {
-    match Workspace::new(cfg, scope) {
+    match Workspace::history(cfg, scope) {
         Workspace::All => "all".into(),
         Workspace::Segment(name) => serde_json::json!(["segment", name]).to_string(),
+        Workspace::Single { roots, excluded } => match roots.as_slice() {
+            [root] => serde_json::json!(["single", root, excluded]).to_string(),
+            _ => serde_json::json!(["single", roots, excluded]).to_string(),
+        },
         Workspace::Roots(mut roots) => {
             roots.sort_unstable();
             roots.dedup();
@@ -832,7 +842,7 @@ fn search(
     let offset = opts.offset;
     let offset_sql = i64::try_from(offset).map_err(|_| anyhow::anyhow!("offset is too large"))?;
     let bindings = Bindings::load(&db)?;
-    let workspace = Workspace::new(cfg, opts.cwd.as_deref().unwrap_or_default());
+    let workspace = Workspace::history(cfg, opts.cwd.as_deref().unwrap_or_default());
     let filters = SearchFilters {
         range,
         agent: opts.agent.as_deref(),

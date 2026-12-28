@@ -1,7 +1,7 @@
 ---
 name: engram
 slug: engram
-version: 2.7.3
+version: 2.8.0
 license: MIT
 displayName: Engram · 印迹
 display_name: Engram · 印迹
@@ -15,6 +15,8 @@ when_to_use: 回顾旧项目、查历史记录或调整会话归属时。
 # Engram
 
 已有充分依据或只处理本轮材料时跳过检索。查项目历史先用 `engram_recall` 或 `engram recall`，工具会检查门禁。`engram_recall`、`engram_context`、`engram_decisions` 和 `engram_inbox` 的 `cwd` 须传项目根目录绝对路径或已配置的别名，不能传 `.`。省略 `query` 接续项目，也可传问题或指定 `intent` 和主题。只有用户明确同意才可跨项目检索。仍持有上次正文且需要复查时，若有 `measure=true` 返回的 `_meta.engram.fingerprint`，可传 `if_known`。收到未变提示时复用原文。没有原文时勿传。
+
+在 Git 工作树根目录查询历史，默认包含同一仓库的其他有效工作树。用户只要当前工作树时，传该根目录的绝对路径和 `worktree_only=true`（CLI 加 `--worktree-only`）。`engram_search` 也要传 `cwd`。若历史会话用软链接路径记录，传该软链接的绝对路径可同时匹配真实路径。翻页时保持相同范围。手工记忆和记忆候选仍按原目录核对。
 
 ## 门禁
 

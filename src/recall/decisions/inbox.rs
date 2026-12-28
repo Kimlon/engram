@@ -376,9 +376,17 @@ fn collect(
 // Relative paths and aliases resolve before hashing. A different project,
 // source or time filter must not learn about a missing mark in another scope.
 fn scope_key(cfg: &Config, opts: &SearchOptions) -> String {
-    let name = match Workspace::new(cfg, opts.cwd.as_deref().unwrap_or_default()) {
+    let name = match Workspace::history(cfg, opts.cwd.as_deref().unwrap_or_default()) {
         Workspace::All => String::new(),
         Workspace::Segment(s) => format!("segment:{s}"),
+        Workspace::Single { roots, excluded } => match roots.as_slice() {
+            [root] => format!("single:{root}\0{}", excluded.join("\0")),
+            _ => format!(
+                "single-alias:{}\0\0{}",
+                roots.join("\0"),
+                excluded.join("\0")
+            ),
+        },
         Workspace::Roots(mut roots) => {
             roots.sort();
             roots.dedup();
@@ -542,7 +550,7 @@ fn scan(
     let db = Database::open_readonly(root)?;
     db.ensure_consistent_for_read(root)?;
     let bindings = Bindings::load(&db)?;
-    let workspace = Workspace::new(cfg, opts.cwd.as_deref().unwrap_or_default());
+    let workspace = Workspace::history(cfg, opts.cwd.as_deref().unwrap_or_default());
     let filters = SearchFilters {
         range,
         agent: opts.agent.as_deref(),

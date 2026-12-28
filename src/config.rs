@@ -146,6 +146,9 @@ pub struct Config {
     /// Query-time names for explicit workspace roots. No index rebuild needed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workspace_aliases: BTreeMap<String, Vec<String>>,
+    /// Restrict Git history queries to the selected checkout.
+    #[serde(default)]
+    pub worktree_only: bool,
     #[serde(default)]
     pub gate: GateConfig,
     #[serde(default)]
@@ -168,6 +171,7 @@ impl Default for Config {
             domain_words: Vec::new(),
             synonyms: Vec::new(),
             workspace_aliases: BTreeMap::new(),
+            worktree_only: false,
             gate: GateConfig::default(),
             read_hint: ReadHintConfig::default(),
             clustering: ClusterConfig::default(),
@@ -239,6 +243,20 @@ impl Config {
 
     pub fn load(path: Option<&Path>) -> Result<Self> {
         Self::load_with_mode(path, false)
+    }
+
+    /// A per-request restriction must never turn into a global or segment search.
+    pub fn restrict_to_worktree(&mut self, cwd: &str) -> Result<()> {
+        let path = cwd.trim().replace('\\', "/");
+        if workspace_root(&path).is_none()
+            && !matches!(path.as_str(), "." | "..")
+            && !path.starts_with("./")
+            && !path.starts_with("../")
+        {
+            bail!("--worktree-only requires --cwd with a directory path");
+        }
+        self.worktree_only = true;
+        Ok(())
     }
 
     pub fn validate(&mut self) -> Result<()> {

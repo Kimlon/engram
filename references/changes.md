@@ -80,3 +80,4 @@
 - **2.7.3** 修复相邻 AWS 访问密钥 ID、Telegram 机器人令牌和手机号漏脱敏的问题。`search --json` 对旧库的结论也会再次脱敏。沿用 SQLite 结构版本 5，升级后首次构建按新规则重新核对归档。
   - MCP 项目查询统一校验目录或别名，标明休眠自动刷新可能写入知识库。`engram_refresh` 和 `engram_related` 按完整记录控制成功结果大小，保留可解析的 JSON 和省略提示。
   - 收紧归档写入路径和 SQLite 只读检查。限制 OpenCode 和 aider 的实际读取大小。WorkBuddy 与 CodeBuddy 安装器保留既有配置备份，备份失败时停止覆盖。
+- **2.8.0** 在 Git 工作树根目录查询时，自动纳入同一仓库其他有效工作树的会话。用 `--worktree-only` 或 MCP 参数 `worktree_only=true` 只查当前工作树。手工记忆、会话归属和隐私设置沿用原目录范围。从 2.7.3 升级无需重建索引。详见 [Git 工作树范围](./commands.md#git-工作树范围)。

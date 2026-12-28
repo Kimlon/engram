@@ -1,0 +1,136 @@
+# made by 100x verify mutate
+# command: cargo test --locked --test worktrees --test worktree_git --no-fail-fast
+# defect: src/recall/workspace/worktrees.rs:228 edit: Ignore all linked checkouts even after the registry checks succeed
+# exit: 101
+# digest: b77697f4245ecc1b
+FAIL  worktrees. a planted defect made the check fail at src/recall/workspace/worktrees.rs:228: edit: Ignore all linked checkouts even after the registry checks succeed (exit 101)
+Compiling engram v2.7.3 (<project>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.01s
+     Running tests/worktree_git.rs (target/debug/build/engram/4a0390c5d1a325b3/out/worktree_git-4a0390c5d1a325b3)
+
+running 1 test
+test real_git_paths_and_live_registrations ... FAILED
+
+failures:
+
+---- real_git_paths_and_live_registrations stdout ----
+
+thread 'real_git_paths_and_live_registrations' (20996111) panicked at tests/worktree_git.rs:113:9:
+assertion `left == right` failed: projects/Main, worktree_only=false
+  left: ["base", "nested"]
+ right: ["base", "nested", "peer"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    real_git_paths_and_live_registrations
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+error: test failed, to rerun pass `--test worktree_git`
+     Running tests/worktrees.rs (target/debug/build/engram/db94b79ec394d075/out/worktrees-db94b79ec394d075)
+
+running 10 tests
+test mcp_checks_tool_and_allowed_keys_before_worktree_arguments ... ok
+test mcp_scope_is_per_call_and_validated ... FAILED
+test git_roots_share_only_registered_checkouts ... FAILED
+test explicit_bindings_win_and_config_cannot_be_widened_by_a_call ... FAILED
+test eval_diagnoses_misses_in_the_same_scope_as_search ... FAILED
+test cli_resume_preview_and_fingerprint_use_the_selected_scope ... FAILED
+test checkpoints_follow_the_resolved_set_of_checkouts ... FAILED
+test stale_and_one_way_links_do_not_widen_scope ... FAILED
+test bare_or_redirected_repository_does_not_expose_its_parent ... ok
+test reuse_git_configuration_within_a_command ... ok
+
+failures:
+
+---- mcp_scope_is_per_call_and_validated stdout ----
+
+thread 'mcp_scope_is_per_call_and_validated' (20996219) panicked at tests/worktrees.rs:210:13:
+assertion `left == right` failed: engram_search: 命中 2 个会话（17 ms）｜主词：archiveprobe、archive、probe｜同义扩展：知识库、档案、engram
+
+1. [T3:FTS | score 0.0000] ArchiveProbe task (`codex`)
+   2025-12-06 13:46 ｜ 2 msgs ｜ ~19 tok ｜ id=`codex:task`
+   cwd: <tmp>/.tmpOybNas/task A
+   topics: ArchiveProbe
+   matched: archiveprobe, archive, probe
+   location: prompt #0 @ char 0~c98e20d432f80f04
+   [prompt] > ArchiveProbe task
+
+2. [T3:FTS | score 0.0000] ArchiveProbe child (`codex`)
+   2025-12-06 13:46 ｜ 2 msgs ｜ ~20 tok ｜ id=`codex:child`
+   cwd: <tmp>/.tmpOybNas/task A/src
+   topics: ArchiveProbe
+   matched: archiveprobe, archive, probe
+   location: prompt #0 @ char 0~380f71f185708fdd
+   [prompt] > ArchiveProbe child
+
+使用 `engram show <id> --at '<location>'` 回查原文，或用 `--mode conclusions` 查看结论。（2026-12-28 17:41）
+
+  left: false
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- git_roots_share_only_registered_checkouts stdout ----
+
+thread 'git_roots_share_only_registered_checkouts' (20996217) panicked at tests/worktrees.rs:137:9:
+assertion `left == right` failed: task A
+  left: ["child", "task"]
+ right: ["child", "main", "nested", "task"]
+
+---- explicit_bindings_win_and_config_cannot_be_widened_by_a_call stdout ----
+
+thread 'explicit_bindings_win_and_config_cannot_be_widened_by_a_call' (20996216) panicked at tests/worktrees.rs:274:5:
+assertion `left == right` failed
+  left: ["nested"]
+ right: ["child", "near", "nested", "task"]
+
+---- eval_diagnoses_misses_in_the_same_scope_as_search stdout ----
+
+thread 'eval_diagnoses_misses_in_the_same_scope_as_search' (20996215) panicked at tests/worktrees.rs:340:5:
+assertion `left == right` failed
+  left: String("out_of_scope")
+ right: "ok"
+
+---- cli_resume_preview_and_fingerprint_use_the_selected_scope stdout ----
+
+thread 'cli_resume_preview_and_fingerprint_use_the_selected_scope' (20996214) panicked at tests/worktrees.rs:237:5:
+项目接续 · context --brief
+本地核对 · package.json 1.2.3 · 工作区变更 1 项
+历史摘录，尚未核对当前实现和验证结果。
+- 待核实 [2025-12-06 13:46 · codex:child · assistant #0 @ char 0~d7144a852686f96f] ArchiveProbe child 真机重启尚未验证。
+- 最近请求 [2025-12-06 13:46 · codex:child · prompt #0 @ char 0~380f71f185708fdd] ArchiveProbe child
+- 待核实 [2025-12-06 13:46 · codex:task · assistant #0 @ char 0~4229722c1396eb5b] ArchiveProbe task 真机重启尚未验证。
+- 最近请求 [2025-12-06 13:46 · codex:task · prompt #0 @ char 0~c98e20d432f80f04] ArchiveProbe task
+
+
+---- checkpoints_follow_the_resolved_set_of_checkouts stdout ----
+
+thread 'checkpoints_follow_the_resolved_set_of_checkouts' (20996213) panicked at tests/worktrees.rs:354:5:
+assertion `left == right` failed
+  left: Bool(false)
+ right: true
+
+---- stale_and_one_way_links_do_not_widen_scope stdout ----
+
+thread 'stale_and_one_way_links_do_not_widen_scope' (20996221) panicked at tests/worktrees.rs:164:5:
+assertion `left == right` failed
+  left: ["main", "nested"]
+ right: ["child", "main", "nested", "task"]
+
+
+failures:
+    checkpoints_follow_the_resolved_set_of_checkouts
+    cli_resume_preview_and_fingerprint_use_the_selected_scope
+    eval_diagnoses_misses_in_the_same_scope_as_search
+    explicit_bindings_win_and_config_cannot_be_widened_by_a_call
+    git_roots_share_only_registered_checkouts
+    mcp_scope_is_per_call_and_validated
+    stale_and_one_way_links_do_not_widen_scope
+
+test result: FAILED. 3 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+error: test failed, to rerun pass `--test worktrees`
+error: 2 targets failed:
+    `--test worktree_git`
+    `--test worktrees`
