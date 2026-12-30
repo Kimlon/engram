@@ -1959,14 +1959,24 @@ pub(crate) fn run_locked(
         );
     }
 
+    // Reapplying rules to a masked cwd cannot restore its original value.
+    // On an upgrade, reparse only affected sources under the new global
+    // redactor. Offline sources keep their cached, sanitized records.
+    let masked_workspaces = if redact_rules_changed && !use_staging && !file_cache.is_empty() {
+        db.sources_with_masked_workspace()?
+    } else {
+        HashSet::new()
+    };
     let mut dirty_files: Vec<(String, PathBuf, String)> = Vec::new();
     let mut files_skipped_cached = 0usize;
     for item in &all_files {
         if !use_staging {
-            if let Some(cached) = file_cache.get(item.1.to_string_lossy().as_ref()) {
+            let path = item.1.to_string_lossy();
+            if let Some(cached) = file_cache.get(path.as_ref()) {
                 if cached.dep_sig == item.2
                     && cached.agent == item.0
                     && cached.parser_ver == adapters::parser_version(&item.0)
+                    && !masked_workspaces.contains(path.as_ref())
                 {
                     files_skipped_cached += 1;
                     continue;

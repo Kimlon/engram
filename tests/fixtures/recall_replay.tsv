@@ -1,0 +1,101 @@
+# id	query	evidence (or outside-only fact)	decoy (history: second source)	curated rewrites separated by |
+exact01	SQLITE_BUSY_SNAPSHOT	SQLITE_BUSY_SNAPSHOT 要先结束读事务，再重新获取快照。	SQLITE_BUSY 出现在并发写入时。
+exact02	HTTP 425	HTTP 425 由代理拒绝提前数据触发。	HTTP 429 达到租户限流阈值。
+exact03	ReportQueue.flushPending	ReportQueue.flushPending 在退出前持久化未发请求。	ReportQueue.flush 清空调试缓冲。
+exact04	log_sampling_ratio	生产环境 log_sampling_ratio 设成百分之一。	测试环境 log_sampling 采全量。
+exact05	CedarIndex v3.2.1	CedarIndex v3.2.1 已撤回壳层变更。	CedarIndex v3.2.0 已发布。
+exact06	镜像源优先级	镜像源优先级采用实测延迟排序。	镜像源证书每季度轮换。
+exact07	月报导出路径	月报导出路径由系统文件选择器决定。	周报导出路径写到文档目录。
+exact08	X-Trace-Parent	网关保留 X-Trace-Parent 串联跨服务请求。	X-Trace-Id 只用于单个请求。
+exact09	ChunkReader::rewind	ChunkReader::rewind 要同时清理预读队列。	ChunkReader::read 采用环形缓冲区。
+exact10	0xC013	错误码 0xC013 代表外设没有响应。	错误码 0xC031 是无效设备号。
+exact11	未归档草稿	未归档草稿保留九十天。	未归档附件保留两周。
+exact12	useLegacyClock	useLegacyClock 已被单调时钟替换。	useLegacyClockForTests 仅用于集成测试。
+exact13	min-ios-version	min-ios-version 固定为十六。	min-macos-version 计划下月调整。
+exact14	AtlasWorker 重启间隔	AtlasWorker 重启间隔固定为十五秒。	AtlasWorker 心跳间隔采用一分钟。
+exact15	可见性继承	可见性继承以最近的父目录为准。	可见性设置允许个人覆盖。
+paraphrase01	用户登录态丢了怎么办	认证会话失效后要求重新登录。	用户登录态图标改成灰色。	认证会话失效
+paraphrase02	检索结果慢怎么分析	Search latency 必须分开记录冷启动和热查询。	检索结果按文档分组。	搜索延迟|search latency
+paraphrase03	如何避免相同事件被发两遍	事件投递通过幂等键去重。	相同界面的按钮使用统一色板。	事件投递 去重
+paraphrase04	手机断网时能不能继续看文章	离线阅读只支持已下载的正文。	手机断网时隐藏在线人数。	离线阅读
+paraphrase05	哪里能看到以前删掉的照片	相册回收站里的图片三十天内可以还原。	照片水印可以在设置页关闭。	相册回收站
+paraphrase06	请问复制文件时如何处理重名	文件名冲突时给副本添加顺序号。	复制文件时显示来源路径。	文件名冲突
+paraphrase07	用户换设备后收藏夹是否保留	书签通过账号跨端同步。	用户换设备后需要重新匹配蓝牙。	书签 跨端同步
+paraphrase08	为什么滚动列表时掉帧	列表卡顿来自主线程解码大图。	滚动列表时隐藏悬浮菜单。	列表卡顿
+paraphrase09	运行日志怎么降低磁盘占用	日志轮转时压缩旧文件。	磁盘占用按目录显示。	日志轮转
+paraphrase10	程序退出后再打开还在原处吗	应用重启后恢复上次阅读进度。	程序退出后断开网络连接。	阅读进度 恢复
+paraphrase11	任务挂了是怎么重跑的	后台作业失败后按指数退避重试。	任务挂起时保留当前输入。	后台作业失败 重试
+paraphrase12	同步数据谁先谁后	同步顺序以服务端序列号为准。	同步数据传输时启用压缩。	同步顺序
+paraphrase13	找回忘掉的登录口令	重置密码需要验证注册邮箱。	登录口令禁止使用空白字符。	重置密码
+paraphrase14	怎么把操作界面换成英文	语言切换入口放在个人偏好设置。	操作界面支持高对比度。	语言切换
+paraphrase15	批量导入能同时跑几个	批处理并发上限是四个工作线程。	批量导入支持暂停。	批处理 并发上限
+symptom01	Excel 打开后客户 ID 从 00123 变成 123	会员编号导出时按文本存储，保留前导零。	Excel 打开时冻结首行。	编号导出 前导零|表格 文本格式
+symptom02	两台设备同时编辑同一条笔记，该留哪份	同步冲突优先采用远端记录。	设备编辑页按名称排序。	多端同步冲突
+symptom03	点完确定报错就退回上一页，怎么改	提交异常后保留确认弹窗并允许手动重试。	上一页的导航栏改成透明。	提交失败 重试|确认弹窗
+symptom04	一到半夜就少了最后几条	日报统计的时区必须跟随业务所在地。	只显示列表最后几条消息。	日报统计 时区
+symptom05	放到后台再切回来，刚填的内容空了	表单草稿应在应用失活前落盘。	后台切换后更新在线状态。	表单草稿
+symptom06	刚发出的消息一会在上面一会在下面	聊天排序采用服务器分配的递增游标。	消息长按菜单支持上下移动。	聊天排序
+symptom07	照片明明是竖着拍的，预览却横着	缩略图生成必须应用 EXIF 方向标记。	照片预览支持双击放大。	缩略图 方向|EXIF
+symptom08	扫出来的东西都是方块	条码解析的字符集统一为 UTF-8。	方块图案是主题背景。	条码 字符集
+symptom09	进度条卡在百分之九十九	大文件传输结束前还需完成服务端校验。	进度条统一用蓝色。	文件传输 校验
+symptom10	手指抬起后画面还在来回抖	拖拽手势结束时应取消弹簧动画。	画面抖动滤镜只支持视频。	拖拽手势 动画
+symptom11	已经看过了，角上还是有个红点	未读计数要等回执送达才清空。	红点主题不使用渐变。	未读计数
+symptom12	人名只剩下前半截	联系人昵称显示宽度按字素簇计算。	人名索引使用拼音首字母。	联系人昵称 显示
+symptom13	选了周日却跑到下周一	日历控件以本地午夜作为日期边界。	周日不发运营邮件。	日历 日期边界
+symptom14	拔掉耳机后突然没声音了	音频路由变化需要重新激活播放会话。	耳机连接时显示电量。	音频路由
+symptom15	浏览器刷新一下就要重新输验证码	站点认证凭据的 Cookie 路径应覆盖根目录。	验证码输入框支持粘贴。	认证 Cookie 路径
+symptom16	网页往回走又多了一条一样的记录	表单发送成功后采用重定向避免重复提交。	网页首页展示浏览记录。	表单 重复提交
+symptom17	电脑合盖再打开，倒计时好像没走	睡眠唤醒时根据截止时间重新计算剩余时长。	电脑合盖时停止动画。	睡眠唤醒 截止时间
+symptom18	换到深色以后文字看不清	夜间模式需要校验前景和背景的对比度。	深色图标已经交付。	夜间模式 对比度
+symptom19	第三页和第四页最上面是同一个人	分页查询应增加唯一主键作为次级排序条件。	第四页增加帮助链接。	分页 排序
+symptom20	明明拖到末尾了，松开又跳回开头	播放器定位完成前禁止旧进度回调覆盖目标位置。	末尾字幕有额外空行。	播放器 定位
+history01	OrbitCache	最终决定，OrbitCache 采用分层缓存。	OrbitCache 低内存场景尚未验证。
+history02	晨报推送	最终决定，晨报推送采用本地时间。	晨报推送真机测试通过。
+history03	MintParser	已实现 MintParser 空字段兼容。	MintParser 混合编码尚未验证。
+history04	云端相册	最终决定，云端相册采用增量上传。	云端相册断点续传测试通过。
+history05	WavePanel	最终决定，WavePanel 采用固定高度。	WavePanel 横屏布局仍需验证。
+history06	任务清理	已实现任务清理的预览功能。	任务清理取消操作尚未验证。
+history07	SlopeWorker	已实现 SlopeWorker 批量消费。	SlopeWorker 并发测试通过。
+history08	报告模板	最终决定，报告模板采用只读快照。	报告模板迁移仍需验证。
+history09	PetalMap	最终决定，PetalMap 采用离线瓦片。	PetalMap 北极区域尚未验证。
+history10	本地词典	已实现本地词典热切换。	本地词典并发查询测试通过。
+history11	AmberPrint	已实现 AmberPrint 双面打印。	AmberPrint 空纸盒场景待验证。
+history12	通知中心	最终决定，通知中心采用分组展示。	通知中心键盘导航尚未验证。
+history13	LanternLink	已实现 LanternLink 跨进程跳转。	LanternLink 集成测试通过。
+history14	年度总结	最终决定，年度总结采用滚动十二个月。	年度总结跨年测试通过。
+history15	SatinTable	最终决定，SatinTable 采用虚拟滚动。	SatinTable 超长文本尚未验证。
+update01	PineBackup	最终决定，PineBackup 默认开启。	改一下，PineBackup 默认关闭。
+update02	导出编码	最终决定，导出编码采用 GBK。	更正，导出编码改为 UTF-8。
+update03	HillTheme	最终决定，HillTheme 采用蓝色。	撤回之前的决定，HillTheme 改成灰色。
+update04	队列长度	最终决定，队列长度采用十六条。	改一下，队列长度改成三十二条。
+update05	SpringWatch	最终决定，SpringWatch 默认关闭。	更正，SpringWatch 默认开启。
+update06	上传策略	最终决定，上传策略采用串行。	改一下，上传策略改为并行。
+update07	BridgeIcon	最终决定，BridgeIcon 采用圆角。	撤回之前的决定，BridgeIcon 改用直角。
+update08	页面缩放	最终决定，页面缩放采用百分之八十。	改一下，页面缩放改回原始比例。
+update09	LoomNotify	最终决定，LoomNotify 默认开启。	更正，LoomNotify 默认关闭。
+update10	计量单位	最终决定，计量单位采用英里。	撤回之前的决定，计量单位改为公里。
+update11	CascadeLayout	最终决定，CascadeLayout 采用单列。	改一下，CascadeLayout 改成双列。
+update12	文件命名	最终决定，文件命名采用日期前缀。	更正，文件命名改为项目名开头。
+update13	ReedImport	最终决定，ReedImport 默认关闭。	改一下，ReedImport 默认开启。
+update14	封面裁剪	最终决定，封面裁剪采用正方形。	撤回之前的决定，封面裁剪改成原图比例。
+update15	HaloQueue	最终决定，HaloQueue 采用先进先出。	更正，HaloQueue 改用优先级调度。
+distractor01	retry_after_ms	retry_after_ms 按毫秒计算。	retry_after 按秒计算。	重试等待
+distractor02	灯塔项目的构建通过了吗	灯塔项目构建失败，仍需排查。	灯塔项目的构建通过了吗？	灯塔项目 构建结果
+distractor03	Alto 状态码 409	Alto 状态码 409 需要重新加载文档。	Alto 状态码 410 应删除文档。	Alto 冲突
+distractor04	下载权限 macOS	下载权限 macOS 版本需要选取目录。	下载权限 iOS 版本只允许写入沙盒。	桌面 下载权限
+distractor05	发票模板的页脚	发票模板的页脚包含归档编号。	发票模板的页眉只能显示日期。	发票模板 底部
+distractor06	松林 4.6.2 发布了吗	松林 4.6.2 发布失败，已回滚。	松林 4.6.1 发布成功。	松林 发布结果
+distractor07	NodeFerry 真机	NodeFerry 真机尚未验证。	NodeFerry 模拟器测试通过。	NodeFerry 测试
+distractor08	蓝牙配对超时	蓝牙配对超时设为二十秒。	蓝牙连接超时设为五秒。	蓝牙 超时
+distractor09	仓库扫描排除 tests/fixtures	仓库扫描排除 tests/fixtures 内的生成文件。	仓库扫描包含 tests/fixture 的原始数据。	仓库扫描 测试目录
+distractor10	字幕偏移量 负值	字幕偏移量允许负值提前展示。	字幕偏移量正值表示延迟。	字幕偏移量 方向
+absent01	CobaltBeacon	CobaltBeacon 采用定时广播。	设备列表支持按连接时间排序。	SaffronBeacon
+absent02	瓷器釉色	瓷器釉色以窑温为准。	陶片数量由馆员登记。	釉面光泽
+absent03	CopperTile	CopperTile 使用六边形。	拼图使用圆角矩形。	AzureMosaic
+absent04	黑洞成像	黑洞成像记录由天文台提供。	镜头焦距来自设备参数。	引力透镜
+absent05	DeltaOrchid	DeltaOrchid 每月浇水。	花园平面图放在展厅。	DeltaFern
+absent06	珊瑚礁群落	珊瑚礁群落需要长期观测。	水族馆另设夜间照明。	礁石生态
+absent07	BorealComet	BorealComet 记录彗尾长度。	流星雨按月份展示。	NorthernComet
+absent08	异步导出退款明细	异步导出退款明细需要财务授权。	异步导出收货明细只限采购员。	退款明细
+absent09	GroveMenu 深色主题	GroveMenu 深色主题支持纯黑背景。	GroveMenu 的高对比度按钮已完成。	GroveMenu 夜间配色
+absent10	文档水印透明度	文档水印透明度固定为百分之四十。	文档水印字体需要单独配置。	水印 不透明度

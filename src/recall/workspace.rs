@@ -119,6 +119,12 @@ impl Workspace {
         }
     }
 
+    /// A single-root alias is just as specific as its absolute path. A
+    /// multi-root alias or a peer checkout needs an explicit source label.
+    pub(super) fn only_root(&self, cwd: &str) -> bool {
+        matches!(self, Self::Roots(roots) if roots.len() == 1) && self.exact(cwd)
+    }
+
     pub(super) fn exact(&self, cwd: &str) -> bool {
         match self {
             Self::All => false,

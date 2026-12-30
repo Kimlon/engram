@@ -10,22 +10,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  TARGET: aarch64-apple-darwin
 
 jobs:
   build:
-    name: Test & Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      # Windows remains in CI, but is not a release target pending validation.
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+    name: Test & Build aarch64-apple-darwin
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -34,54 +24,62 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
           components: rustfmt, clippy
+
+      - name: Verify Apple Silicon host and Rust toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ env.TARGET }}
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
 
       - name: Run integration & unit tests
-        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+        run: cargo test --locked --no-fail-fast --target "$TARGET"
 
       - name: Verify embedded tokenizer models
-        if: runner.os == 'Linux'
         run: python3 verify/repack.py
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
 
-      - name: Check version and smoke test the release binary
+      - name: Check architecture and versions, then run benchmark smoke test
         shell: bash
         run: |
-          binary="./target/${{ matrix.target }}/release/engram"
-          test "$("$binary" --version)" = "engram ${GITHUB_REF_NAME#v}"
+          binary="./target/$TARGET/release/engram"
+          version="${GITHUB_REF_NAME#v}"
+          test "$(lipo -archs "$binary")" = arm64
+          test "$("$binary" --version)" = "engram $version"
+          test "$(sed -n 's/^version: //p' SKILL.md)" = "$version"
           "$binary" bench --sessions 100
 
       - name: Package verified archive
         shell: bash
         run: |
-          STAGE="engram-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          STAGE="engram-${GITHUB_REF_NAME}-${TARGET}"
           mkdir "${STAGE}" "${STAGE}/references"
-          cp "target/${{ matrix.target }}/release/engram" "${STAGE}/"
+          cp "target/$TARGET/release/engram" "${STAGE}/"
           cp README.md LICENSE SKILL.md "${STAGE}/"
           cp references/*.md "${STAGE}/references/"
           COPYFILE_DISABLE=1 tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+          shasum -a 256 "${STAGE}.tar.gz" > SHA256SUMS.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ASSET }}
-          path: ${{ env.ASSET }}
+          name: engram-apple-silicon
+          path: |
+            engram-${{ github.ref_name }}-${{ env.TARGET }}.tar.gz
+            SHA256SUMS.txt
           if-no-files-found: error
 
   publish:
@@ -89,31 +87,28 @@ jobs:
     needs: build
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
-      - name: Download all artifacts
+      - name: Download verified archive and checksum
         uses: actions/download-artifact@v4
         with:
+          name: engram-apple-silicon
           path: dist
-          merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Verify Apple Silicon archive
         working-directory: dist
         shell: bash
         run: |
-          targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu)
-          archives=(*.tar.gz)
-          test "${#archives[@]}" -eq "${#targets[@]}"
-          for target in "${targets[@]}"; do
-            test -s "engram-${GITHUB_REF_NAME}-${target}.tar.gz"
-          done
-          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          test "$(uname -m)" = arm64
+          archive="engram-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          test -s "$archive"
+          shasum -a 256 "$archive" | cmp - SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" "dist/engram-${GITHUB_REF_NAME}-${TARGET}.tar.gz" dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Engram ${GITHUB_REF_NAME}" \
             --generate-notes

@@ -81,3 +81,8 @@
   - MCP 项目查询统一校验目录或别名，标明休眠自动刷新可能写入知识库。`engram_refresh` 和 `engram_related` 按完整记录控制成功结果大小，保留可解析的 JSON 和省略提示。
   - 收紧归档写入路径和 SQLite 只读检查。限制 OpenCode 和 aider 的实际读取大小。WorkBuddy 与 CodeBuddy 安装器保留既有配置备份，备份失败时停止覆盖。
 - **2.8.0** 在 Git 工作树根目录查询时，自动纳入同一仓库其他有效工作树的会话。用 `--worktree-only` 或 MCP 参数 `worktree_only=true` 只查当前工作树。手工记忆、会话归属和隐私设置沿用原目录范围。从 2.7.3 升级无需重建索引。详见 [Git 工作树范围](./commands.md#git-工作树范围)。
+- **2.9.0** [`recall --rewrite` 和 `engram_recall` 的 `rewrites`](./commands.md#补查与任务回顾) 在首条证据不足或未命中时，用调用方提供的 1–2 种同主题问法补查一轮。显式选择 `intent=reflect` 可按事项核对历史决定、更正、验证记录与项目记忆。
+  - 询问具体对象的构建、编译或测试是否通过时，优先显示同一对象的结果原话，减少重复问句排在答复前面的情况。
+  - [`memory suggest --related`](./commands.md#并排核对不同表述) 只读当前快照，对照跨会话的相关用户原话，不合并或自动保存记忆。
+  - 修正 shell 中 `test "$PWD" = /目录` 导致其他会话的项目目录被误遮盖的问题。明确标记为密码的值仍会被全库遮盖。
+  - 本版预编译目标仅为 macOS Apple Silicon。从 2.8.0 升级沿用 SQLite 结构版本 5 和原记忆格式。首次建库会按新规则重新扫描原始来源。先[备份并在副本上预演](./commands.md#cli-命令)，更新 CLI 与各客户端 Skill、参考文档后，重启 MCP 并[核对版本](./clients.md#核对客户端版本)。

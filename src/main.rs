@@ -331,6 +331,9 @@ enum Commands {
         /// Search only this speaker's messages (requires a query and auto or search)
         #[arg(long, value_enum)]
         role: Option<Role>,
+        /// Alternative wording for a weak or empty search (repeat at most twice)
+        #[arg(long = "rewrite", value_name = "QUERY")]
+        rewrites: Vec<String>,
         /// Estimated text budget (default 2000 for decisions, 1200 otherwise)
         #[arg(long)]
         max_tokens: Option<usize>,
@@ -1142,6 +1145,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             plan,
             measurement,
             query,
+            rewrites,
             cwd,
             worktree_only,
             intent,
@@ -1161,7 +1165,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 intent,
                 role,
                 max_tokens.map(|n| n.min(12000)),
-            )?;
+            )?
+            .with_rewrites(rewrites)?;
             if plan {
                 return print_receipt(&request.plan(intent != recall::Intent::Auto));
             }

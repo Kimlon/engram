@@ -225,6 +225,55 @@ fn mcp_scope_is_per_call_and_validated() {
 }
 
 #[test]
+fn follow_up_search_and_reflection_use_the_same_checkout_scope_as_the_request() {
+    let f = Fixture::new();
+    for (args, mut params) in [
+        (
+            &["recall", "平板黑屏", "--rewrite", "ArchiveProbe main"][..],
+            json!({"query":"平板黑屏","rewrites":["ArchiveProbe main"]}),
+        ),
+        (
+            &["recall", "ArchiveProbe", "--intent", "reflect"],
+            json!({"query":"ArchiveProbe","intent":"reflect"}),
+        ),
+    ] {
+        params["cwd"] = json!(f.root.join("task A"));
+        for only in [false, true, false] {
+            let mut options = args.to_vec();
+            if only {
+                options.push("--worktree-only");
+            }
+            let cli = f.cli("task A", &options);
+            assert!(cli.status.success(), "{cli:?}");
+            let text = String::from_utf8(cli.stdout).unwrap();
+            params["worktree_only"] = json!(only);
+            let result = handle_rpc_checked(
+                &f.cfg,
+                Path::new(&f.cfg.kb_root),
+                "tools/call",
+                &json!({"name":"engram_recall","arguments":params}),
+            )
+            .unwrap();
+            assert_eq!(
+                result["content"][0]["text"].as_str().unwrap().trim_end(),
+                text.trim_end()
+            );
+            assert_eq!(text.contains("codex:main"), !only, "{text}");
+            assert!(
+                !text.contains("codex:other") && !text.contains("codex:near"),
+                "{text}"
+            );
+            if !only {
+                assert!(
+                    text.contains(f.root.join("main").to_str().unwrap()),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_resume_preview_and_fingerprint_use_the_selected_scope() {
     let f = Fixture::new();
     fs::write(f.root.join("task A/package.json"), r#"{"version":"1.2.3"}"#).unwrap();

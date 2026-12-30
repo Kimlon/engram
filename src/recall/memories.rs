@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
+mod related;
 mod rules;
 use rules::RuleFile;
 pub use rules::RuleReview;
@@ -363,6 +364,29 @@ impl FoldedQuotes {
     }
 }
 
+pub(super) fn active_line(r: &Record, cwd: &str) -> String {
+    let scope = if r.cwd == cwd {
+        String::new()
+    } else {
+        format!("{} · ", r.cwd)
+    };
+    let decay = r
+        .decay_type
+        .map(|kind| format!(" · 失效因素 {}", kind.label()))
+        .unwrap_or_default();
+    let review = r
+        .review_hint()
+        .map(|hint| format!(" · {hint}"))
+        .unwrap_or_default();
+    format!(
+        "- {scope}{} · {}{decay}{review} · {} [{}]\n",
+        r.key,
+        r.text,
+        r.updated_at.with_timezone(&chrono::Local).date_naive(),
+        r.id
+    )
+}
+
 pub(super) fn confirmed(
     records: &[Record],
     cwd: &str,
@@ -397,26 +421,7 @@ pub(super) fn confirmed(
             folded += 1;
             continue;
         }
-        let scope = if r.cwd == cwd {
-            String::new()
-        } else {
-            format!("{} · ", r.cwd)
-        };
-        let decay = r
-            .decay_type
-            .map(|kind| format!(" · 失效因素 {}", kind.label()))
-            .unwrap_or_default();
-        let review = r
-            .review_hint()
-            .map(|hint| format!(" · {hint}"))
-            .unwrap_or_default();
-        let line = format!(
-            "- {scope}{} · {}{decay}{review} · {} [{}]\n",
-            r.key,
-            r.text,
-            r.updated_at.with_timezone(&chrono::Local).date_naive(),
-            r.id
-        );
+        let line = active_line(r, cwd);
         let cost = est_tokens(&line);
         if used + cost + 40 <= budget {
             used += cost;

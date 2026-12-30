@@ -34,6 +34,9 @@ enum Edit {
         /// Review cross-session rules against a project file without writing or refreshing
         #[arg(long)]
         rules: bool,
+        /// Compare differently worded user quotes across sessions without refreshing
+        #[arg(long, conflicts_with = "rules")]
+        related: bool,
         /// Project-relative AGENTS.md or SKILL.md to compare (default: AGENTS.md)
         #[arg(long, requires = "rules", value_name = "PATH")]
         target: Option<String>,
@@ -161,6 +164,7 @@ impl MemoryArgs {
             Edit::Suggest {
                 since,
                 rules,
+                related,
                 target,
                 force_gate,
             } => {
@@ -169,17 +173,22 @@ impl MemoryArgs {
                     "missing --since value"
                 );
                 let range = recall::DecisionRange::parse(since.as_deref(), None)?;
-                let gate = if rules {
+                let gate = if rules || related {
                     recall::gate_for_snapshot(root, force_gate)?
                 } else {
                     recall::gate_for_read(cfg, root, force_gate, &mut 0)?
                 };
-                let _gate = match cli_gate_result(gate, true, &["suggestions"])? {
+                let list = if related { "pairs" } else { "suggestions" };
+                let _gate = match cli_gate_result(gate, true, &[list])? {
                     ControlFlow::Continue(lock) => lock,
                     ControlFlow::Break(code) => return Ok(code),
                 };
                 let target = rules.then_some(target.as_deref().unwrap_or("AGENTS.md"));
-                return print_receipt(&recall::suggest_in(cfg, root, cwd, range, target)?);
+                let suggestions = recall::suggest_in(cfg, root, cwd, range, target)?;
+                if related {
+                    return print_receipt(&recall::Suggestion::related(cfg, &suggestions));
+                }
+                return print_receipt(&suggestions);
             }
             Edit::Add(fields) => Action::Add(fields.into()),
             Edit::Replace { id, fields } => Action::Replace(id, fields.into()),

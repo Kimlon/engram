@@ -756,6 +756,10 @@ pub struct SearchPage {
     pub synonyms: Vec<String>,
     pub empty_hint: String,
     has_more: bool,
+    // Reuse the actual query expansion when checking a preview against
+    // the quoted message. Session-wide matches may span unrelated turns.
+    concepts: Vec<QueryConcept>,
+    direct_answer: bool,
 }
 
 impl SearchPage {
@@ -896,6 +900,8 @@ fn search(
             hits,
             primary: vec![],
             synonyms: vec![],
+            concepts: vec![],
+            direct_answer: false,
             has_more: false,
         });
     }
@@ -1441,6 +1447,9 @@ fn search(
         }
         page.truncate(limit);
     }
+    let direct_answer = page
+        .first()
+        .is_some_and(|r| answers.contains_key(&r.doc_id));
     let mut results = Vec::with_capacity(page.len());
     for rank in page {
         let Some(s) = sessions.remove(&rank.doc_id) else {
@@ -1588,6 +1597,8 @@ fn search(
         hits: results,
         primary: primary_terms,
         synonyms: synonym_terms,
+        concepts: groups,
+        direct_answer,
         has_more,
     })
 }

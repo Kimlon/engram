@@ -12,6 +12,8 @@ use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::path::Path;
 
+mod rewrite;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Intent {
@@ -21,6 +23,8 @@ pub enum Intent {
     Inbox,
     Search,
     Memory,
+    /// Review a topic's decisions, corrections and verification evidence
+    Reflect,
 }
 
 #[derive(Serialize)]
@@ -35,6 +39,7 @@ pub struct Request {
     intent: Intent,
     cwd: String,
     topic: String,
+    rewrites: Vec<(usize, String)>,
     role: Option<Role>,
     phrase: Option<InboxQuery>,
     budget: usize,
@@ -193,8 +198,9 @@ impl Request {
             (intent, query.to_string())
         };
         ensure!(
-            !matches!(intent, Intent::Search | Intent::Decisions) || !topic.is_empty(),
-            "a search or decision topic is required"
+            !matches!(intent, Intent::Search | Intent::Decisions | Intent::Reflect)
+                || !topic.is_empty(),
+            "a nonempty topic is required for search, decisions or reflect"
         );
         let budget = budget.unwrap_or(if intent == Intent::Decisions {
             super::decision_defaults(false).1
@@ -211,10 +217,37 @@ impl Request {
             intent,
             cwd,
             topic,
+            rewrites: Vec::new(),
             role,
             phrase,
             budget,
         })
+    }
+
+    /// Validate before taking the gate, so invalid input cannot trigger a refresh.
+    pub fn with_rewrites(mut self, queries: Vec<String>) -> Result<Self> {
+        ensure!(queries.len() <= 2, "at most two rewrites are allowed");
+        ensure!(
+            queries.is_empty() || self.intent == Intent::Search,
+            "rewrites require a search query"
+        );
+        self.rewrites.clear();
+        for (index, query) in queries.into_iter().enumerate() {
+            ensure!(
+                !query.trim().is_empty() && query.chars().count() <= 512,
+                "rewrite must contain 1 to 512 characters"
+            );
+            let term = query.trim();
+            if !self.topic.eq_ignore_ascii_case(term)
+                && !self
+                    .rewrites
+                    .iter()
+                    .any(|(_, q)| q.eq_ignore_ascii_case(term))
+            {
+                self.rewrites.push((index + 1, term.to_owned()));
+            }
+        }
+        Ok(self)
     }
 
     /// A routing hint only. Never suppress an explicit lookup or access the archive.
@@ -222,6 +255,7 @@ impl Request {
         let topic = self.topic.to_lowercase();
         let (action, reason) = if explicit_intent
             || self.role.is_some()
+            || !self.rewrites.is_empty()
             || self.intent != Intent::Search
             || super::snippet::speaker_query(&self.topic).is_some()
             || [
@@ -270,6 +304,7 @@ impl Request {
         let (header, limit) = match self.intent {
             Intent::Resume => ("项目接续 · context --brief\n", 4),
             Intent::Decisions => ("历史决策 · decisions\n", 6),
+            Intent::Reflect => ("任务回顾 · reflect\n", 8),
             Intent::Inbox => ("项目待办 · inbox --summary\n", inbox_defaults(false).0),
             Intent::Memory => ("长期记忆 · memory list\n", 0),
             Intent::Search => ("", 1),
@@ -318,6 +353,9 @@ impl Request {
                     sources.extend(report.source_ids().map(str::to_owned));
                     report.render(budget)
                 }
+                Intent::Reflect => {
+                    super::decisions::reflect(cfg, root, &opts, budget, &mut sources)?
+                }
                 Intent::Inbox => {
                     // Summary-only replies count returned text but have no
                     // full-archive baseline (see references/commands.md).
@@ -330,7 +368,15 @@ impl Request {
                     };
                     filtered_inbox_page(cfg, root, &opts, budget, filter, None)?.render(budget)
                 }
-                Intent::Search => preview(cfg, root, &opts, budget, &mut sources, &lock)?,
+                Intent::Search => preview(
+                    cfg,
+                    root,
+                    &opts,
+                    budget,
+                    &mut sources,
+                    &lock,
+                    Some(&self.rewrites),
+                )?,
             }
         };
         Ok(Answer {
@@ -350,7 +396,7 @@ pub fn search_preview(
     budget: usize,
 ) -> Result<String> {
     let lock = KbReadLock::acquire(root)?;
-    preview(cfg, root, opts, budget, &mut Vec::new(), &lock)
+    preview(cfg, root, opts, budget, &mut Vec::new(), &lock, None)
 }
 
 fn preview(
@@ -360,11 +406,31 @@ fn preview(
     budget: usize,
     sources: &mut Vec<String>,
     lock: &KbReadLock,
+    rewrites: Option<&[(usize, String)]>,
 ) -> Result<String> {
     let mut text = String::from("历史检索 · search\n");
     let (page, snapshot) = search_and_check(cfg, root, opts, lock, SearchMode::Preview);
     text.push_str(&snapshot?.notice());
     let page = page?;
+    if let Some(queries) = rewrites {
+        if rewrite::needs_evidence(opts, &page) {
+            if !queries.is_empty() {
+                let extra = rewrite::lookup(cfg, root, opts, &page, queries)?;
+                if !extra.is_empty() {
+                    return Ok(rewrite::render(
+                        text,
+                        extra,
+                        &super::Workspace::new(cfg, opts.cwd.as_deref().unwrap_or_default()),
+                        budget,
+                        sources,
+                    ));
+                }
+                text.push_str("证据不足，补查未果。\n");
+            } else if !page.hits.is_empty() {
+                text.push_str("证据不足，可补查一次。\n");
+            }
+        }
+    }
     let Some(hit) = page.hits.first() else {
         text.push_str(if opts.offset > 0 {
             "本页未命中。\n"
@@ -378,16 +444,7 @@ fn preview(
         }
         return Ok(enforce_token_budget(&text, budget));
     };
-    if hit.cwd.is_empty() && hit.original_cwd.is_some() {
-        text.push_str("通用对话（手动指定）\n");
-    } else if !hit.cwd.is_empty() && (opts.cwd.is_none() || hit.original_cwd.is_some()) {
-        let note = if hit.original_cwd.is_some() {
-            "（手动指定）"
-        } else {
-            ""
-        };
-        text.push_str(&format!("cwd: {}{note}\n", hit.cwd));
-    }
+    append_workspace(&mut text, hit, opts.cwd.is_none());
     if page.has_more {
         let next = opts.offset + 1;
         let role = opts.role.map(Role::label);
@@ -401,6 +458,28 @@ fn preview(
             ));
         }
     }
+    let quote_start = append_quote(&mut text, hit);
+    let (text, kept) = super::budgeted_text(&text, budget);
+    if (!hit.snippet.is_empty() || !hit.title.is_empty()) && kept > quote_start {
+        sources.push(hit.canonical_id.clone());
+    }
+    Ok(text)
+}
+
+fn append_workspace(text: &mut String, hit: &super::SearchHit, global: bool) {
+    if hit.cwd.is_empty() && hit.original_cwd.is_some() {
+        text.push_str("通用对话（手动指定）\n");
+    } else if !hit.cwd.is_empty() && (global || hit.original_cwd.is_some()) {
+        let note = if hit.original_cwd.is_some() {
+            "（手动指定）"
+        } else {
+            ""
+        };
+        text.push_str(&format!("cwd: {}{note}\n", hit.cwd));
+    }
+}
+
+fn append_quote(text: &mut String, hit: &super::SearchHit) -> usize {
     if hit.also_in_other_role {
         text.push_str("用户和助手均提到该原文。\n");
     }
@@ -419,9 +498,5 @@ fn preview(
     let quote_start = text.len();
     text.push_str(quote);
     text.push('\n');
-    let (text, kept) = super::budgeted_text(&text, budget);
-    if !quote.is_empty() && kept > quote_start {
-        sources.push(hit.canonical_id.clone());
-    }
-    Ok(text)
+    quote_start
 }

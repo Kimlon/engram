@@ -61,6 +61,9 @@ static PURPOSE: LazyLock<Regex> = LazyLock::new(|| {
 static CAPABILITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"识别|检测|检查出|支持|包括|覆盖|可以|可查|能查|列出|(?:能|可)发现").unwrap()
 });
+static CHECK_RESULT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:已(?:经)?|尚未|还没|未|没|没有)?(?:通过|成功|失败)了?(?:$|[。！\s])").unwrap()
+});
 
 // Check the predicate immediately following the subject. A leading comma
 // can introduce the result, but a later clause may concern another object.
@@ -74,6 +77,9 @@ fn status_matches(before: &str, after: &str, action: &str) -> bool {
         .unwrap_or_default();
     if state.contains(['?', '？']) || NON_ANSWER.is_match(before) || NON_ANSWER.is_match(state) {
         return false;
+    }
+    if action == "通过" && CHECK_RESULT.is_match(state) {
+        return true;
     }
     let Some(result) = RESULT.find(state) else {
         return false;
@@ -126,7 +132,21 @@ impl Question {
         if !(2..=80).contains(&subject.chars().count()) {
             return None;
         }
-        let pattern = subject
+        // A Chinese possessive between a named target and its check can
+        // be omitted in the answer. Never drop the check or qualifiers.
+        let check = if matches!(&kind, Kind::Status(action) if action == "通过") {
+            ["构建", "编译", "测试", "检查", "验证", "验收", "回归"]
+                .into_iter()
+                .find_map(|suffix| {
+                    let part = subject.strip_suffix(suffix)?.trim_end();
+                    let name = part.strip_suffix('的').unwrap_or(part).trim_end();
+                    (!name.is_empty()).then_some((name, suffix))
+                })
+        } else {
+            None
+        };
+        let name = check.map_or(subject, |(name, _)| name);
+        let mut pattern = name
             .split_whitespace()
             .map(|part| {
                 if VERSION.is_match(part) {
@@ -137,6 +157,10 @@ impl Question {
             })
             .collect::<Vec<_>>()
             .join(r"[ \t]*");
+        if let Some((_, suffix)) = check {
+            pattern.push_str(r"[ \t]*的?[ \t]*");
+            pattern.push_str(suffix);
+        }
         Some(Self {
             kind,
             subject: Regex::new(&format!("(?i){pattern}")).ok()?,

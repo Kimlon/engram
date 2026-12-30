@@ -368,6 +368,47 @@ fn natural_requirement_does_not_promote_a_repeated_question_or_a_quoted_answer()
 }
 
 #[test]
+fn check_questions_match_the_result_without_requiring_the_same_connective() {
+    for (query, expected, decoy) in [
+        (
+            "晨雾的构建通过了吗",
+            "晨雾构建失败，仍需排查。",
+            "晨雾的构建通过了吗？",
+        ),
+        (
+            "晨雾构建通过了吗？",
+            "晨雾的构建已通过。",
+            "如果晨雾的构建失败，请告知。",
+        ),
+        (
+            "Harbor 的测试通过了吗",
+            "Harbor 测试未通过。",
+            "Harbor 模拟器测试通过。",
+        ),
+        (
+            "Harbor 的编译通过了吗？",
+            "Harbor 的编译成功。",
+            "Harbor 的编译失败后尝试清理缓存。",
+        ),
+    ] {
+        let (_root, cfg) = archive(&[
+            ("actual", PROJECT, "检查结果", expected),
+            ("echo", PROJECT, "确认", decoy),
+            (
+                "neighbour",
+                PROJECT,
+                "确认",
+                "晨雾构建记录已保存，其他项目构建通过。",
+            ),
+        ]);
+        let results = hits(&cfg, query, None, 0, 5);
+        assert_eq!(results[0].id, "actual", "{query}: {results:?}");
+        assert!(results[0].snippet.contains(expected));
+        assert_eq!(hits(&cfg, query, None, 0, 1)[0].id, "actual");
+    }
+}
+
+#[test]
 fn natural_status_binds_the_predicate_to_its_subject_not_a_neighbour() {
     let cases = [
         ("Fjord 4.7.2，已撤回。", "new"),

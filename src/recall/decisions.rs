@@ -7,7 +7,7 @@ use crate::db::{Database, SourceRecordRow, StoredSession};
 use crate::extract::{self, est_tokens};
 use crate::model::{Phase, Role, Turn};
 use crate::redact::Redactor;
-use crate::tokenizer::{QueryConcept, Tokenizer};
+use crate::tokenizer::QueryConcept;
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use regex::Regex;
@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 
 mod inbox;
 mod pages;
+mod reflect;
 pub use inbox::{
     filtered_inbox_page, inbox_defaults, inbox_page, project_inbox, update_checkpoint,
     update_inbox, update_inbox_in_scope, ChangeReason, CheckpointReceipt, EmptyReason,
@@ -28,6 +29,7 @@ pub use inbox::{
 pub(crate) use inbox::{
     prepare_inbox_spans, refresh_inbox_spans, validate_checkpoints, validate_marks,
 };
+pub(super) use reflect::reflect;
 mod status;
 use pages::PageRequest;
 pub use pages::{DecisionCursor, DecisionPage};
@@ -1513,6 +1515,42 @@ pub fn all_decision_pages(
     trace(cfg, root, opts, budget, view, PageRequest::All, range)
 }
 
+// Both the timeline and the brief need the same winning messages and
+// correction links, before any page boundary or display budget is applied.
+fn collect_report(
+    cfg: &Config,
+    root: &Path,
+    opts: &SearchOptions,
+    range: DecisionRange,
+    status: bool,
+) -> Result<(DecisionReport, Topic)> {
+    let page = super::search(cfg, root, opts, super::SearchMode::Decisions(range))?;
+    let db = Database::open_readonly(root)?;
+    let topic = Topic {
+        raw: subject(&opts.query)
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .to_lowercase(),
+        groups: page.concepts,
+    };
+    let mut report = DecisionReport::new(cfg, root)?;
+    if !status && range.since.is_some() {
+        report.since = opts.since.as_deref().map(|s| s.trim().to_owned());
+    }
+    report.before = range.before.map(|end| end.date_naive());
+    for hit in page.hits {
+        if let Some(rec) = db.load_winning_source_record(&hit.canonical_id)? {
+            report.truncated |= rec.truncated_messages != 0 || rec.unsupported_messages != 0;
+            topic.collect(&rec, &hit.cwd, range, &mut report, status);
+        } else {
+            report.truncated = true;
+        }
+        report.candidates.push(hit.canonical_id);
+    }
+    Ok((report, topic))
+}
+
 fn trace(
     cfg: &Config,
     root: &Path,
@@ -1542,29 +1580,8 @@ fn trace(
         "before cannot be combined with status"
     );
     let _lock = KbReadLock::acquire(root)?;
-    let hits = super::search(cfg, root, opts, super::SearchMode::Decisions(range))?.hits;
-    let db = Database::open_readonly(root)?;
-    let tokenizer = Tokenizer::new(&cfg.domain_words, &cfg.synonyms);
-    let query = tokenizer.expand_query(subject(&opts.query));
-    let topic = Topic {
-        raw: query.raw.to_lowercase(),
-        groups: tokenizer.concepts(&query, opts.use_synonyms),
-    };
     let status = matches!(view, DecisionView::Status);
-    let mut report = DecisionReport::new(cfg, root)?;
-    if !status && range.since.is_some() {
-        report.since = opts.since.as_deref().map(|s| s.trim().to_owned());
-    }
-    report.before = range.before.map(|end| end.date_naive());
-    for hit in hits {
-        if let Some(rec) = db.load_winning_source_record(&hit.canonical_id)? {
-            report.truncated |= rec.truncated_messages != 0 || rec.unsupported_messages != 0;
-            topic.collect(&rec, &hit.cwd, range, &mut report, status);
-        } else {
-            report.truncated = true;
-        }
-        report.candidates.push(hit.canonical_id);
-    }
+    let (mut report, topic) = collect_report(cfg, root, opts, range, status)?;
     let mut kinds = match view {
         DecisionView::Overview | DecisionView::ByDay => {
             let mut overview = DecisionOverview {

@@ -32,6 +32,17 @@ fn compact_catalog_preserves_search_defaults_and_opt_in_guidance() {
     assert_eq!(search["limit"]["maximum"], 20);
     assert_eq!(search["offset"]["default"], 0);
     assert_eq!(search["use_synonyms"]["default"], true);
+    let recall = properties("engram_recall");
+    assert!(recall["intent"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("reflect")));
+    let rewrites = &recall["rewrites"];
+    assert_eq!(rewrites["type"], "array");
+    assert_eq!(rewrites["minItems"], 1);
+    assert_eq!(rewrites["maxItems"], 2);
+    assert_eq!(rewrites["items"]["type"], "string");
+    assert_eq!(rewrites["items"]["maxLength"], 512);
 
     let opt_in = |flag: &Value| {
         flag["description"]

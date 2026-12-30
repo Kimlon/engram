@@ -152,7 +152,7 @@ fn bilingual_questions_and_explicit_overrides_choose_one_scoped_route() {
 #[test]
 fn all_routes_respect_tiny_budgets_and_never_broaden_empty_results() {
     let a = Archive::new(true);
-    for intent in ["resume", "decisions", "inbox", "search"] {
+    for intent in ["resume", "decisions", "inbox", "search", "reflect"] {
         let miss = a.text(json!({"cwd":a.cwd,"query":"outside_only","intent":intent}));
         assert!(
             !miss.contains("codex:outside") && !miss.contains("默认开启"),
@@ -192,7 +192,7 @@ fn all_routes_respect_tiny_budgets_and_never_broaden_empty_results() {
 #[test]
 fn dormant_gate_blocks_all_routes_unless_explicitly_overridden() {
     let a = Archive::new(false);
-    for intent in ["auto", "resume", "decisions", "inbox", "search"] {
+    for intent in ["auto", "resume", "decisions", "inbox", "search", "reflect"] {
         let blocked = a.cli(&["recall", "CedarBoard", "--intent", intent, "--json"]);
         assert_eq!(blocked.status.code(), Some(3));
         let result: Value = serde_json::from_slice(&blocked.stdout).unwrap();
@@ -232,6 +232,8 @@ fn invalid_requests_are_rejected_before_any_dormant_refresh() {
         json!({"cwd":"undeclared"}),
         json!({"cwd":"cedar","intent":"missing"}),
         json!({"cwd":"cedar","intent":"decisions"}),
+        json!({"cwd":"cedar","intent":"reflect"}),
+        json!({"cwd":"cedar","intent":"reflect","query":"a","role":"prompt"}),
         json!({"cwd":"cedar","query":"为什么？"}),
         json!({"cwd":"cedar","intent":"search","query":" "}),
         json!({"cwd":"cedar","query":false}),
@@ -246,6 +248,7 @@ fn invalid_requests_are_rejected_before_any_dormant_refresh() {
     for args in [
         &["recall", "--intent", "decisions"][..],
         &["recall", "--intent", "search"],
+        &["recall", "--intent", "reflect"],
         &["recall", "--intent", "invalid"],
         &["recall", "--max-tokens", "0"],
         &["recall", "待办", "--any-term"],
@@ -496,6 +499,16 @@ fn masked_session_context_search_and_decisions_preserve_evidence_and_metering() 
     for (tool, flags, mut params) in [
         (
             "recall",
+            vec!["--intent", "reflect"],
+            json!({"intent":"reflect"}),
+        ),
+        (
+            "recall",
+            vec!["--rewrite", "IndigoCache"],
+            json!({"rewrites":["IndigoCache"]}),
+        ),
+        (
+            "recall",
             vec!["--intent", "decisions"],
             json!({"intent":"decisions"}),
         ),
@@ -507,8 +520,14 @@ fn masked_session_context_search_and_decisions_preserve_evidence_and_metering() 
             json!({"intent":"search"}),
         ),
     ] {
+        let rewrite = params.get("rewrites").is_some();
+        let query = if rewrite {
+            "存储时长"
+        } else {
+            "IndigoCache"
+        };
         let cli = |options: &[&str]| {
-            let out = a.cli(&[&[tool, "IndigoCache"][..], &flags, options].concat());
+            let out = a.cli(&[&[tool, query][..], &flags, options].concat());
             assert!(
                 out.status.success(),
                 "{tool} {flags:?}: {}",
@@ -530,11 +549,13 @@ fn masked_session_context_search_and_decisions_preserve_evidence_and_metering() 
             out
         };
         params["cwd"] = json!(a.cwd);
-        params["query"] = json!("IndigoCache");
+        params["query"] = json!(query);
         let plain = mcp(&params);
         let first = cli(&["--measure"]);
         let text = first["text"].as_str().unwrap();
         assert!(text.contains("IndigoCache"));
+        assert_eq!(text.contains("补充检索"), rewrite);
+        assert!(text.contains("@engram-"), "{text}");
         let usage = &first["usage"];
         assert_eq!(usage["sessions"], 1);
         assert_eq!(usage["archive_tokens"], tokens);
@@ -933,4 +954,220 @@ fn natural_release_question_cli_and_mcp_recover_the_latest_final_turn() {
     );
     assert!(!text.contains("已正式发布"));
     assert!(est_tokens(&text) <= 300);
+}
+
+#[test]
+fn weak_previews_get_one_scoped_second_chance_without_replacing_good_evidence() {
+    let a = Archive::new(true);
+    let q = "真机开机出现灰色遮罩，动画停在中间怎么办？";
+    let weak = a.text(json!({"cwd":"cedar","query":q}));
+    assert!(
+        weak.contains("证据不足，可补查一次") && weak.contains("真机重启"),
+        "{weak}"
+    );
+    let args = json!({"cwd":"cedar","query":q,"rewrites":["默认关闭","真机重启"], "measure":true});
+    let retry = a.call(args.clone()).unwrap();
+    let text = retry["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("补充检索") && text.contains("默认关闭"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("outside_only") && !text.contains("默认开启"),
+        "{text}"
+    );
+    assert_eq!(text.matches("codex:inside").count(), 1, "{text}");
+    assert_eq!(retry["_meta"]["engram"]["sessions"], 1);
+    let output = a.cli(&[
+        "recall",
+        q,
+        "--rewrite",
+        "默认关闭",
+        "--rewrite",
+        "真机重启",
+        "--measure",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["text"], text);
+    assert_eq!(receipt["usage"], retry["_meta"]["engram"]);
+    let mut repeated = args;
+    repeated["if_known"] = receipt["usage"]["fingerprint"].clone();
+    assert_eq!(
+        a.call(repeated).unwrap()["_meta"]["engram"]["unchanged"],
+        true
+    );
+    let exact = a.text(json!({"cwd":"cedar","query":"CedarBoard"}));
+    assert!(!exact.contains("证据不足"));
+    assert_eq!(
+        exact,
+        a.text(json!({"cwd":"cedar","query":"CedarBoard","rewrites":["真机重启"]}))
+    );
+}
+
+#[test]
+fn rewrites_keep_symbols_roles_and_project_filters_and_ignore_unsubstantiated_hints() {
+    let a = Archive::new(true);
+    let lookup = |q: &str, rewrite: &str| {
+        a.text(json!({"cwd":"cedar","query":q,"intent":"search","rewrites":[rewrite]}))
+    };
+    let found = lookup("平板黑屏", "真机重启");
+    let second =
+        a.text(json!({"cwd":"cedar","query":"平板黑屏","rewrites":["平板黑屏", "真机重启"]}));
+    assert!(second.contains("补充检索 #2"), "{second}");
+    let attempted = lookup("真机黑屏存储空间", "outside_only");
+    assert!(
+        attempted.contains("证据不足，补查未果") && !attempted.contains("可补查一次"),
+        "{attempted}"
+    );
+    assert!(
+        found.contains("补充检索") && found.contains("assistant #0"),
+        "{found}"
+    );
+    for (query, hint) in [
+        ("平板黑屏", "outside_only"),
+        ("平板黑屏", "真机 存储 陀螺仪"),
+        ("MapleWidget 黑屏", "真机重启"),
+        ("MapleWidget v1.2.3 黑屏", "CedarBoard"),
+        ("HTTP 503 下载失败", "真机重启"),
+        ("错误码 42 提交失败", "默认关闭"),
+        ("错误码 0042 和 42", "默认关闭"),
+        ("我之前要求平板黑屏", "真机重启"),
+    ] {
+        let text = lookup(query, hint);
+        assert!(
+            !text.contains("补充检索") && !text.contains("outside_only"),
+            "{text}"
+        );
+    }
+    let filtered =
+        a.text(json!({"cwd":"cedar","role":"prompt","query":"平板黑屏","rewrites":["真机重启"]}));
+    assert!(
+        filtered.contains("未命中") && !filtered.contains("真机重启"),
+        "{filtered}"
+    );
+    for budget in [1, 20, 45, 120] {
+        let result = a.call(json!({"cwd":"cedar","query":"平板黑屏","rewrites":["真机重启"],"max_tokens":budget,"measure":true})).unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.is_empty() && est_tokens(text) <= budget, "{text}");
+        assert_eq!(
+            result["_meta"]["engram"]["sessions"],
+            usize::from(text.contains("真机重启")),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("codex:inside"),
+            text.contains("真机重启"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn alternate_wording_cannot_substitute_a_different_file_or_version() {
+    let a = Archive::new(true);
+    session(
+        a.dir.path(),
+        "config",
+        &a.cwd,
+        "test/env.json 的通知权限会随版本 v1.2.3 恢复。",
+    );
+    run_build(&a.cfg, a.cfg.kb_root.as_ref(), &BuildOptions::default()).unwrap();
+    let retry = |query| {
+        a.text(json!({"cwd":"cedar","intent":"search","query":query,"rewrites":["通知权限"]}))
+    };
+    for query in [
+        "src/env.json 启动后黑屏",
+        "v1.2 启动后黑屏",
+        "E7 启动后黑屏",
+    ] {
+        let text = retry(query);
+        assert!(!text.contains("补充检索"), "{query}: {text}");
+    }
+    for query in ["test/env.json 启动后黑屏", "1.2.3 启动后黑屏"] {
+        let text = retry(query);
+        assert!(
+            text.contains("补充检索") && text.contains("codex:config"),
+            "{query}: {text}"
+        );
+    }
+}
+
+#[test]
+fn independent_rewrites_preserve_citations_and_count_only_visible_sources() {
+    let a = Archive::new(true);
+    session(
+        a.dir.path(),
+        "second",
+        &a.cwd,
+        "应用热启动后重新检查通知权限。",
+    );
+    run_build(&a.cfg, a.cfg.kb_root.as_ref(), &BuildOptions::default()).unwrap();
+    let params = json!({"cwd":"cedar","intent":"search","query":"再次进入被拦截",
+        "rewrites":["真机重启","热启动 通知权限"],"measure":true});
+    let result = a.call(params.clone()).unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(result["_meta"]["engram"]["sessions"], 2, "{text}");
+    assert!(
+        text.contains("codex:inside") && text.contains("codex:second"),
+        "{text}"
+    );
+    for line in text.lines().filter(|s| s.contains(" @ char ")) {
+        let fields: Vec<_> = line.split(" · ").collect();
+        let opened = a.cli(&["show", fields[1], "--at", fields[2]]);
+        assert!(
+            opened.status.success() && String::from_utf8_lossy(&opened.stdout).contains("已校验")
+        );
+    }
+    let mut limited = params;
+    limited["max_tokens"] = json!(est_tokens(text) - 1);
+    let shortened = a.call(limited).unwrap();
+    let body = shortened["content"][0]["text"].as_str().unwrap();
+    assert_eq!(shortened["_meta"]["engram"]["sessions"], 1, "{body}");
+    assert_eq!(body.matches(" @ char ").count(), 1);
+}
+
+#[test]
+fn invalid_rewrites_never_wake_a_dormant_archive() {
+    let a = Archive::new(false);
+    session(a.dir.path(), "new", &a.cwd, "测试待索引。");
+    for rewrites in [
+        json!(null),
+        json!("a"),
+        json!([]),
+        json!([null]),
+        json!([" "]),
+        json!(["a", "b", "c"]),
+        json!(["x".repeat(513)]),
+        json!(["ok", false]),
+    ] {
+        let params = json!({"cwd":"cedar","query":"平板黑屏","rewrites":rewrites});
+        assert_eq!(a.call(params.clone()).unwrap_err().code, -32602, "{params}");
+    }
+    for intent in ["decisions", "resume", "memory", "inbox", "reflect"] {
+        let bad = json!({"cwd":"cedar","intent":intent,"query":"真机","rewrites":["重启"]});
+        assert_eq!(a.call(bad).unwrap_err().code, -32602);
+    }
+    for args in [
+        &["recall", "--rewrite", "only"][..],
+        &["recall", "继续上次", "--rewrite", "only"],
+        &["recall", "test", "--rewrite", " "],
+        &[
+            "recall",
+            "test",
+            "--rewrite",
+            "a",
+            "--rewrite",
+            "b",
+            "--rewrite",
+            "c",
+        ],
+    ] {
+        let out = a.cli(args);
+        assert!(
+            !out.status.success() && out.status.code() != Some(3),
+            "{args:?}"
+        );
+    }
+    assert!(has_unindexed_changes(&a.cfg, a.cfg.kb_root.as_ref()).unwrap());
 }

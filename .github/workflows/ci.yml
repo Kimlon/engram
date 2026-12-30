@@ -6,17 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  TARGET: aarch64-apple-darwin
 
 jobs:
   test:
-    name: Test & Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: Test & Build (macos-latest)
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -25,32 +25,34 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ env.TARGET }}
           components: rustfmt, clippy
+
+      - name: Verify Apple Silicon host and Rust toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
 
       - name: Run integration & unit tests
-        run: cargo test --locked --no-fail-fast
+        run: cargo test --locked --no-fail-fast --target "$TARGET"
 
       - name: Verify embedded tokenizer models
-        if: runner.os == 'Linux'
         run: python3 verify/repack.py
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target "$TARGET"
 
-      - name: Run benchmark smoke test (Unix)
-        if: runner.os != 'Windows'
-        run: ./target/release/engram bench --sessions 100
-
-      - name: Run benchmark smoke test (Windows)
-        if: runner.os == 'Windows'
-        run: .\target\release\engram.exe bench --sessions 100
+      - name: Check architecture and run benchmark smoke test
+        run: |
+          binary="./target/$TARGET/release/engram"
+          test "$(lipo -archs "$binary")" = arm64
+          "$binary" bench --sessions 100

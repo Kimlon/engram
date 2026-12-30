@@ -966,6 +966,7 @@ fn dispatch_tool(
                     "worktree_only",
                     "intent",
                     "query",
+                    "rewrites",
                     "role",
                     "max_tokens",
                     "force_gate",
@@ -993,6 +994,23 @@ fn dispatch_tool(
                 None
             };
             let force = opt_bool(args, "force_gate", false)?;
+            let rewrites = match args.get("rewrites") {
+                None => Vec::new(),
+                Some(Value::Array(items)) if (1..=2).contains(&items.len()) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(str::to_owned).ok_or_else(|| {
+                            RpcError::new(JSONRPC_INVALID_PARAMS, "rewrites must contain strings")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(RpcError::new(
+                        JSONRPC_INVALID_PARAMS,
+                        "rewrites must be an array of one or two queries",
+                    ))
+                }
+            };
             let request = recall::Request::new_with_role(
                 cfg,
                 cwd,
@@ -1001,6 +1019,7 @@ fn dispatch_tool(
                 search_role(args)?,
                 budget,
             )
+            .and_then(|request| request.with_rewrites(rewrites))
             .map_err(|e| RpcError::new(JSONRPC_INVALID_PARAMS, e.to_string()))?;
             let _gate = match mcp_gate_guard(cfg, kb_root, force, refresh_count, "暂不查询项目")
             {

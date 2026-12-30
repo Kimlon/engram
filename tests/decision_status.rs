@@ -177,6 +177,177 @@ fn a_user_reversal_does_not_inherit_the_previous_choice_or_its_verification() {
 }
 
 #[test]
+fn reflection_keeps_the_reversal_with_its_sources_and_distinguishes_saved_memory() {
+    let dir = archive(&[
+        (
+            "initial",
+            0,
+            CHECK,
+            "最终决定，CedarLaunch 自动启动默认开启。",
+        ),
+        ("test", 10, CHECK, "CedarLaunch 自动启动验证通过。"),
+        (
+            "change",
+            20,
+            "撤回之前的决定，CedarLaunch 自动启动改为默认关闭。",
+            "收到。",
+        ),
+        (
+            "device",
+            30,
+            CHECK,
+            "CedarLaunch 真机重启尚未验证。CedarLaunch 模拟器重启验证通过。",
+        ),
+        ("unrelated", 40, CHECK, "最终决定，OtherPanel 默认开启。"),
+    ]);
+    cli(
+        &dir,
+        &[
+            "memory",
+            "--cwd",
+            CWD,
+            "add",
+            "autostart",
+            "CedarLaunch 自动启动默认开启。",
+            "--kind",
+            "rule",
+        ],
+    );
+    let memory = || cli(&dir, &["memory", "--cwd", CWD, "list"]);
+    let original = memory();
+    let text = cli(
+        &dir,
+        &[
+            "recall",
+            TOPIC,
+            "--intent",
+            "reflect",
+            "--cwd",
+            CWD,
+            "--measure",
+        ],
+    );
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["intent"], "reflect");
+    let text = body["text"].as_str().unwrap();
+    for expected in [
+        "更正前",
+        "用户修正",
+        "自动启动改为默认关闭",
+        "真机重启尚未验证",
+        "模拟器重启验证通过",
+        "记忆",
+        "取值不一致",
+        "codex:change",
+        "codex:initial",
+        "codex:device",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(
+        !text.contains("OtherPanel") && !text.contains("自动启动验证通过"),
+        "{text}"
+    );
+    assert_eq!(body["usage"]["sessions"], 3, "{body}");
+    let cfg = Config::load(Some(&dir.path().join("config.json"))).unwrap();
+    let rpc = handle_rpc_checked(&cfg, &dir.path().join("kb"), "tools/call",
+        &json!({"name":"engram_recall","arguments":{"cwd":CWD,"intent":"reflect","query":TOPIC,"measure":true}})).unwrap();
+    assert_eq!(rpc["content"][0]["text"], text);
+    assert_eq!(rpc["_meta"]["engram"], body["usage"]);
+    for event in status(&dir, &[])["events"].as_array().unwrap() {
+        let id = event["session_id"].as_str().unwrap();
+        if id != "codex:test" {
+            let reference = event["reference"].as_str().unwrap();
+            assert!(text.contains(reference), "{text}");
+            let opened = cli(&dir, &["show", id, "--at", reference]);
+            assert!(opened.contains("已校验") && opened.contains(event["text"].as_str().unwrap()));
+        }
+    }
+    assert_eq!(original, memory());
+}
+
+#[test]
+fn reflection_cannot_use_an_old_check_for_a_later_implementation() {
+    let dir = archive(&[
+        ("old", 0, CHECK, "CedarLaunch 真机重启验证通过。"),
+        ("new", 10, CHECK, "已修复 CedarLaunch 真机重启。"),
+    ]);
+    assert_history(
+        &status(&dir, &[]),
+        "reported_done",
+        &["真机重启验证通过", "已修复 CedarLaunch 真机重启"],
+    );
+    let text = cli(
+        &dir,
+        &["recall", TOPIC, "--intent", "reflect", "--cwd", CWD],
+    );
+    assert!(
+        text.contains("已报告实施") && text.contains("codex:new"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("codex:old") && !text.contains("重启验证通过"),
+        "{text}"
+    );
+}
+
+#[test]
+fn reflection_explains_its_session_limit_instead_of_claiming_all_history() {
+    let rows: Vec<_> = (0..9).map(|i| (format!("patch-{i}"), i * 10)).collect();
+    let entries: Vec<_> = rows
+        .iter()
+        .map(|(id, n)| (id.as_str(), *n, CHECK, "已修复 CedarLaunch 真机重启。"))
+        .collect();
+    let dir = archive(&entries);
+    let text = cli(
+        &dir,
+        &["recall", TOPIC, "--intent", "reflect", "--cwd", CWD],
+    );
+    assert!(
+        text.contains("8 个候选会话") && text.contains("--deep") && text.contains("已修复"),
+        "{text}"
+    );
+}
+
+#[test]
+fn reflection_does_not_resolve_tied_timestamps_or_clip_opposing_evidence() {
+    let dir = archive(&[
+        ("initial", 10, CHECK, "CedarLaunch 真机重启尚未验证。"),
+        ("pass", 10, CHECK, "CedarLaunch 真机重启验证通过。"),
+    ]);
+    for budget in [1, 21, 80, 160, 600] {
+        let report = cli(
+            &dir,
+            &[
+                "recall",
+                TOPIC,
+                "--intent",
+                "reflect",
+                "--cwd",
+                CWD,
+                "--measure",
+                "--max-tokens",
+                &budget.to_string(),
+            ],
+        );
+        let body: Value = serde_json::from_str(&report).unwrap();
+        let text = body["text"].as_str().unwrap();
+        assert!(
+            !text.is_empty() && engram::extract::est_tokens(text) <= budget,
+            "{text}"
+        );
+        let open = text.contains("尚未验证");
+        let closed = text.contains("真机重启验证通过");
+        assert_eq!(open, closed, "{text}");
+        assert_eq!(body["usage"]["sessions"], if open { 2 } else { 0 });
+        if budget == 600 {
+            assert!(open && text.contains("状态不确定"), "{text}");
+            assert!(!text.contains("更正前"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn same_turn_checks_stay_distinct_and_a_later_failure_reopens_one_check() {
     let dir = archive(&[
         ("first", 0, CHECK, "CedarLaunch 真机重启尚未验证。CedarLaunch 模拟器重启尚未验证。CedarLaunch 冷启动验证通过。"),

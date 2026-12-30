@@ -86,7 +86,7 @@ pub(super) fn subject(text: &str) -> String {
     topic.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn preference(text: &str) -> Option<bool> {
+pub(super) fn preference(text: &str) -> Option<bool> {
     let on = text.contains("默认开启") || text.contains("默认启用");
     let off = text.contains("默认关闭") || text.contains("默认禁用");
     (on != off).then_some(on)

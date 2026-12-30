@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{LazyLock, OnceLock};
 
-// v4 could miss the second of two values sharing a single delimiter.
-pub const REDACT_RULES_VERSION: &str = "5";
+// v5 promoted the path in a shell directory test to an archive-wide secret.
+pub const REDACT_RULES_VERSION: &str = "6";
 
 // Keep the negative filter and each lazily compiled rule on exactly the
 // same pattern strings. Most inputs never need the individual matchers.
@@ -399,6 +399,22 @@ fn looks_like_real_secret(v: &str) -> bool {
     v.len() >= 8 || char_class_count(v) >= 3
 }
 
+// The password finder can match the PWD portion of `test "$PWD" = /dir`.
+// Exclude only a shell comparison from global collection. Keep masking the
+// original line, and let actual credentials in any other message win.
+fn shell_directory_test(text: &str, value: regex::Match<'_>) -> bool {
+    if !value.as_str().starts_with('/') {
+        return false;
+    }
+    static TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[\s;|&(`"'])(?:test|\[{1,2})[ \t]+"\$PWD"[ \t]+=[ \t]+["']?\z"#).unwrap()
+    });
+    // Bound the lookbehind even when a log line contains many assignments.
+    let prefix = &text[..value.start()];
+    let start = prefix.char_indices().rev().nth(64).map_or(0, |(i, _)| i);
+    TEST.is_match_at(prefix, start)
+}
+
 /// Shared predicate for KV values so `redact_inplace` and `scan` have 100% identical semantics.
 fn should_redact_kv_value(val: &str, quoted: bool, trailing: &str) -> bool {
     if is_already_masked(val) {
@@ -605,7 +621,7 @@ impl Redactor {
         for cap in captures!(FINDER_EN_QUOTED_RE) {
             if let Some(m) = cap.get(1) {
                 let v = m.as_str().trim();
-                if looks_like_real_secret(v) {
+                if looks_like_real_secret(v) && !shell_directory_test(text, m) {
                     self.secrets.insert(v.to_string());
                 }
             }
@@ -619,7 +635,7 @@ impl Redactor {
                 let v = m
                     .as_str()
                     .trim_matches(|c: char| ".,;:，。）)【】[]\"'`".contains(c));
-                if looks_like_real_secret(v) {
+                if looks_like_real_secret(v) && !shell_directory_test(text, m) {
                     self.secrets.insert(v.to_string());
                 }
             }
@@ -1114,6 +1130,37 @@ fn url_encode_secret(s: &str) -> String {
 #[cfg(test)]
 mod compiled_tests {
     use super::{line_may_contain_secret_context, Redactor};
+
+    #[test]
+    fn shell_pwd_tests_do_not_poison_workspace_names() {
+        let dir = "/Users/demo/Documents/QuartzBox";
+        for check in [
+            format!(r#"test "$PWD" = {dir}"#),
+            format!("cd /work && test \"$PWD\" = \"{dir}\"\n"),
+            format!(r#"[ "$PWD" = '{dir}' ]"#),
+            format!(r#"[[ "$PWD" = {dir} ]]"#),
+        ] {
+            let mut r = Redactor::new();
+            r.collect(&check);
+            r.finalize();
+            assert_eq!(r.redact(dir), dir, "{check}");
+            // The comparison remains masked in its own message. A separate
+            // credential label still protects every other occurrence.
+            assert!(!r.redact(&check).contains(dir));
+            r.collect(&format!("password={dir}"));
+            r.finalize();
+            assert_eq!(r.redact(dir), "***");
+        }
+        let spaced = "/Users/demo/Project Files/example";
+        let mut r = Redactor::new();
+        r.collect(&format!(r#"test "$PWD" = "{spaced}""#));
+        assert_eq!(r.redact(spaced), spaced);
+        for key in ["pwd", "PWD", "MYSQL_PWD", "password", "token", "api_key"] {
+            let mut r = Redactor::new();
+            r.collect(&format!(r#"{key}="{dir}""#));
+            assert_eq!(r.redact(dir), "***", "{key}");
+        }
+    }
 
     #[test]
     fn cold_filter_covers_every_rule_including_unicode_variants() {
